@@ -10,6 +10,8 @@
 //! All requests are polled each frame; the bundle is assembled when every
 //! pending request has completed.
 
+use crate::net_port::{NetPoll, NetPort, PlyNet};
+
 use crate::borders::Ring;
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
@@ -25,15 +27,25 @@ const MAPSERVER: &str = "https://mapservices.weather.noaa.gov/tropical/rest/serv
 /// NHC active storms JSON API.
 const CURRENT_STORMS_URL: &str = "https://www.nhc.noaa.gov/CurrentStorms.json";
 
+/// IDs owned by phase one, including GIS requests reused by phase two.
+pub fn phase_one_net_ids() -> [String; 5] {
+    [
+        NET_ID_CURRENT_STORMS.to_owned(),
+        format!("{NET_ID_GIS_PREFIX}5"),
+        format!("{NET_ID_GIS_PREFIX}6"),
+        format!("{NET_ID_GIS_PREFIX}7"),
+        format!("{NET_ID_GIS_PREFIX}8"),
+    ]
+}
+
 /// Net request IDs for phase-1 requests.
 pub const NET_ID_CURRENT_STORMS: &str = "nhc-current-storms";
 pub const NET_ID_GIS_PREFIX: &str = "nhc-gis-"; // + layer number
 
-fn fire_gis_layer(layer: u32) {
-    use ply_engine::prelude::net;
+fn fire_gis_layer(net: &mut impl NetPort, layer: u32) {
     let id = format!("{NET_ID_GIS_PREFIX}{layer}");
     let url = format!("{MAPSERVER}/{layer}/query?where=1%3D1&outFields=*&f=geojson");
-    net::get(&id, &url, |c| c);
+    net.get(&id, &url, &[]);
 }
 
 // ── Data types ──────────────────────────────────────────────────────────
@@ -154,6 +166,13 @@ pub struct NhcBundle {
     pub most_likely_arrival: Vec<ArrivalTimeContour>,
 }
 
+/// A validated open line or closed ring from a KML contour.
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+pub struct ContourPath {
+    pub points: Ring,
+    pub closed: bool,
+}
+
 /// A wind speed probability contour from a KMZ file.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct WindProbContour {
@@ -165,8 +184,9 @@ pub struct WindProbContour {
     pub prob_high: u32,
     /// Wind threshold in knots (34, 50, or 64).
     pub threshold_kt: u32,
-    /// Polygon rings for this contour.
-    pub rings: Vec<Ring>,
+    /// Paths for this contour.
+    #[serde(default)]
+    pub paths: Vec<ContourPath>,
 }
 
 /// An arrival-time contour from a KMZ file.
@@ -174,8 +194,9 @@ pub struct WindProbContour {
 pub struct ArrivalTimeContour {
     /// Human-readable label (e.g. "Mon 8 am", "Tue 2 pm").
     pub label: String,
-    /// Polygon or line rings.
-    pub rings: Vec<Ring>,
+    /// Paths for this contour.
+    #[serde(default)]
+    pub paths: Vec<ContourPath>,
 }
 
 // ── CurrentStorms.json parsing ──────────────────────────────────────────
@@ -552,90 +573,243 @@ pub fn extract_kml_from_kmz(bytes: &[u8]) -> Result<String> {
 
 /// Parse wind probability contours from KML content.
 pub fn parse_wind_prob_kml(kml: &str, threshold_kt: u32) -> Vec<WindProbContour> {
-    let mut contours = Vec::new();
-
-    let mut search_start = 0;
-    while let Some(pm_start) = kml[search_start..].find("<Placemark>") {
-        let abs_start = search_start + pm_start;
-        let Some(pm_end) = kml[abs_start..].find("</Placemark>") else {
-            break;
-        };
-        let abs_end = abs_start + pm_end + "</Placemark>".len();
-        let placemark = &kml[abs_start..abs_end];
-        search_start = abs_end;
-
-        let Some(name) = extract_xml_text(placemark, "name") else {
-            continue;
-        };
-        let name = name.trim().to_string();
-        if name.is_empty() {
-            continue;
-        }
-
-        let (prob_low, prob_high) = parse_prob_range(&name);
-        let rings = extract_kml_rings(placemark);
-        if rings.is_empty() {
-            continue;
-        }
-
-        contours.push(WindProbContour {
-            label: name,
-            prob_low,
-            prob_high,
-            threshold_kt,
-            rings,
-        });
-    }
-
-    contours
+    parse_kml_placemarks(kml)
+        .into_iter()
+        .filter_map(|pm| {
+            let label = pm.name.filter(|s| !s.is_empty())?;
+            if pm.paths.is_empty() {
+                return None;
+            }
+            let (prob_low, prob_high) = parse_prob_range(&label);
+            Some(WindProbContour {
+                label,
+                prob_low,
+                prob_high,
+                threshold_kt,
+                paths: pm.paths,
+            })
+        })
+        .collect()
 }
 
 /// Parse arrival time contours from KML content.
 pub fn parse_arrival_kml(kml: &str) -> Vec<ArrivalTimeContour> {
-    let mut contours = Vec::new();
-
-    let mut search_start = 0;
-    while let Some(pm_start) = kml[search_start..].find("<Placemark>") {
-        let abs_start = search_start + pm_start;
-        let Some(pm_end) = kml[abs_start..].find("</Placemark>") else {
-            break;
-        };
-        let abs_end = abs_start + pm_end + "</Placemark>".len();
-        let placemark = &kml[abs_start..abs_end];
-        search_start = abs_end;
-
-        // NHC arrival time KML placemarks often lack a <name> element;
-        // the label is embedded in the <description> CDATA instead.
-        // Fall back to stripping HTML from the description, then to an
-        // empty string so the contour is still drawn.
-        let label = extract_xml_text(placemark, "name")
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                extract_xml_text(placemark, "description")
-                    .map(|s| strip_html(&s).trim().to_string())
-                    .filter(|s| !s.is_empty())
+    parse_kml_placemarks(kml)
+        .into_iter()
+        .filter_map(|pm| {
+            if pm.paths.is_empty() {
+                return None;
+            }
+            let label = pm
+                .name
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    pm.description
+                        .map(|s| {
+                            let text = strip_html(&s)
+                                .replace("&nbsp;", " ")
+                                .replace("&amp;", "&")
+                                .replace("&lt;", "<")
+                                .replace("&gt;", ">")
+                                .replace("&quot;", "\"");
+                            text.split_whitespace().collect::<Vec<_>>().join(" ")
+                        })
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_default();
+            Some(ArrivalTimeContour {
+                label,
+                paths: pm.paths,
             })
-            .unwrap_or_default();
-
-        let rings = extract_kml_rings(placemark);
-        if rings.is_empty() {
-            continue;
-        }
-
-        contours.push(ArrivalTimeContour { label, rings });
-    }
-
-    contours
+        })
+        .collect()
 }
 
-/// Extract the text content of an XML element.
-fn extract_xml_text(xml: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let start = xml.find(&open)? + open.len();
-    let end = xml[start..].find(&close)?;
-    Some(xml[start..start + end].to_string())
+#[derive(Default)]
+struct KmlPlacemark {
+    name: Option<String>,
+    description: Option<String>,
+    paths: Vec<ContourPath>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum KmlFrame {
+    Placemark,
+    Name,
+    Description,
+    LineString,
+    LinearRing,
+    Coordinates,
+    Other,
+}
+
+fn parse_kml_placemarks(kml: &str) -> Vec<KmlPlacemark> {
+    use xml::reader::{ParserConfig, XmlEvent};
+    const MAX_DEPTH: usize = 128;
+    let parser = ParserConfig::new()
+        .trim_whitespace(false)
+        .whitespace_to_characters(true)
+        .cdata_to_characters(true)
+        .ignore_comments(true)
+        .coalesce_characters(true)
+        .create_reader(kml.as_bytes());
+    let mut result = Vec::new();
+    let mut stack = Vec::new();
+    let mut depth = 0usize;
+    let mut skip = 0usize;
+    let mut current: Option<KmlPlacemark> = None;
+    let mut text = String::new();
+    let mut coordinates_valid = true;
+    for event in parser {
+        match event {
+            Ok(XmlEvent::StartElement { name, .. }) => {
+                depth += 1;
+                if depth > MAX_DEPTH {
+                    eprintln!("nhc: KML parse stopped: depth limit exceeded");
+                    break;
+                }
+                if skip == 0 && stack.last() == Some(&KmlFrame::Coordinates) {
+                    coordinates_valid = false;
+                    skip = 1;
+                    continue;
+                }
+                if skip > 0 {
+                    skip += 1;
+                    continue;
+                }
+                let supported = matches!(
+                    name.namespace.as_deref(),
+                    None | Some("http://www.opengis.net/kml/2.2")
+                        | Some("http://earth.google.com/kml/2.0")
+                        | Some("http://earth.google.com/kml/2.1")
+                        | Some("http://earth.google.com/kml/2.2")
+                );
+                if !supported || (name.local_name == "Placemark" && current.is_some()) {
+                    skip = 1;
+                    continue;
+                }
+                let parent = stack.last().copied();
+                let frame = match name.local_name.as_str() {
+                    "Placemark" => {
+                        current = Some(KmlPlacemark::default());
+                        KmlFrame::Placemark
+                    }
+                    "name" if parent == Some(KmlFrame::Placemark) => KmlFrame::Name,
+                    "description" if parent == Some(KmlFrame::Placemark) => KmlFrame::Description,
+                    "LineString" if current.is_some() => KmlFrame::LineString,
+                    "LinearRing" if current.is_some() => KmlFrame::LinearRing,
+                    "coordinates"
+                        if matches!(parent, Some(KmlFrame::LineString | KmlFrame::LinearRing)) =>
+                    {
+                        KmlFrame::Coordinates
+                    }
+                    _ => KmlFrame::Other,
+                };
+                if matches!(
+                    frame,
+                    KmlFrame::Name | KmlFrame::Description | KmlFrame::Coordinates
+                ) {
+                    text.clear();
+                }
+                if frame == KmlFrame::Coordinates {
+                    coordinates_valid = true;
+                }
+                stack.push(frame);
+            }
+            Ok(XmlEvent::Characters(s) | XmlEvent::CData(s) | XmlEvent::Whitespace(s))
+                if skip == 0 =>
+            {
+                if matches!(
+                    stack.last(),
+                    Some(KmlFrame::Name | KmlFrame::Description | KmlFrame::Coordinates)
+                ) {
+                    text.push_str(&s);
+                }
+            }
+            Ok(XmlEvent::EndElement { .. }) => {
+                depth = depth.saturating_sub(1);
+                if skip > 0 {
+                    skip -= 1;
+                    continue;
+                }
+                if let Some(frame) = stack.pop() {
+                    match frame {
+                        KmlFrame::Placemark => {
+                            if let Some(pm) = current.take() {
+                                result.push(pm);
+                            }
+                        }
+                        KmlFrame::Name => {
+                            if let Some(pm) = &mut current {
+                                pm.name = Some(text.trim().to_string());
+                            }
+                        }
+                        KmlFrame::Description => {
+                            if let Some(pm) = &mut current {
+                                pm.description = Some(text.clone());
+                            }
+                        }
+                        KmlFrame::Coordinates if coordinates_valid => {
+                            let closed = stack.last() == Some(&KmlFrame::LinearRing);
+                            if let Some(points) = parse_kml_coordinates(&text) {
+                                let mut distinct = Vec::new();
+                                for point in &points {
+                                    if !distinct.contains(&point) {
+                                        distinct.push(point);
+                                        if distinct.len() == 3 {
+                                            break;
+                                        }
+                                    }
+                                }
+                                if ((!closed && points.len() >= 2)
+                                    || (closed && distinct.len() >= 3))
+                                    && let Some(pm) = &mut current
+                                {
+                                    pm.paths.push(ContourPath { points, closed });
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok(XmlEvent::Doctype { .. }) => {
+                eprintln!("nhc: KML parse stopped: DOCTYPE is not supported");
+                break;
+            }
+            Err(e) => {
+                eprintln!("nhc: KML parse stopped: {e}");
+                break;
+            }
+            _ => {}
+        }
+    }
+    result
+}
+
+/// Reject the entire geometry on an invalid tuple, avoiding bridges across bad points.
+fn parse_kml_coordinates(text: &str) -> Option<Ring> {
+    text.split_ascii_whitespace()
+        .map(|tuple| {
+            let parts: Vec<_> = tuple.split(',').collect();
+            if !(2..=3).contains(&parts.len()) {
+                return None;
+            }
+            let lon: f64 = parts[0].parse().ok()?;
+            let lat: f64 = parts[1].parse().ok()?;
+            if !lon.is_finite()
+                || !lat.is_finite()
+                || !(-180.0..=180.0).contains(&lon)
+                || !(-90.0..=90.0).contains(&lat)
+            {
+                return None;
+            }
+            if parts.len() == 3 && !parts[2].parse::<f64>().ok()?.is_finite() {
+                return None;
+            }
+            Some((lat, lon))
+        })
+        .collect()
 }
 
 /// Parse a probability range string like "5-10", "<5%", ">90%".
@@ -661,42 +835,6 @@ fn parse_prob_range(s: &str) -> (u32, u32) {
         return (low, high);
     }
     (0, 0)
-}
-
-/// Extract polygon/line rings from a KML Placemark fragment.
-fn extract_kml_rings(placemark: &str) -> Vec<Ring> {
-    let mut rings = Vec::new();
-
-    let mut search = 0;
-    while let Some(coord_start) = placemark[search..].find("<coordinates>") {
-        let abs_start = search + coord_start + "<coordinates>".len();
-        let Some(coord_end) = placemark[abs_start..].find("</coordinates>") else {
-            break;
-        };
-        let abs_end = abs_start + coord_end;
-        let coords_str = &placemark[abs_start..abs_end];
-        search = abs_end + "</coordinates>".len();
-
-        let points: Vec<(f64, f64)> = coords_str
-            .split_whitespace()
-            .filter_map(|tuple| {
-                let parts: Vec<&str> = tuple.split(',').collect();
-                if parts.len() >= 2 {
-                    let lon: f64 = parts[0].trim().parse().ok()?;
-                    let lat: f64 = parts[1].trim().parse().ok()?;
-                    Some((lat, lon))
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        if points.len() >= 3 {
-            rings.push(points);
-        }
-    }
-
-    rings
 }
 
 // ── GeoJSON parsing helpers (MapServer) ──────────────────────────────────
@@ -1301,15 +1439,20 @@ impl NhcFetchState {
 
     /// Start a new fetch cycle (phase 1).  No-op if already fetching.
     pub fn start(&mut self) {
+        self.start_with(&mut PlyNet);
+    }
+
+    pub fn start_with(&mut self, net: &mut impl NetPort) {
         if self.is_fetching() {
             return;
         }
-        use ply_engine::prelude::net;
-        net::get(NET_ID_CURRENT_STORMS, CURRENT_STORMS_URL, |c| {
-            c.header("User-Agent", "rustywx/0.3")
-        });
+        net.get(
+            NET_ID_CURRENT_STORMS,
+            CURRENT_STORMS_URL,
+            &[("User-Agent", "rustywx/0.3")],
+        );
         for layer in [5, 6, 7, 8] {
-            fire_gis_layer(layer);
+            fire_gis_layer(net, layer);
         }
         self.phase = NhcFetchPhase::Phase1;
     }
@@ -1318,11 +1461,15 @@ impl NhcFetchState {
     /// for background parsing, a final bundle when complete, or `None` while
     /// network/background work is still in progress.
     pub fn poll(&mut self) -> Option<Result<NhcPoll>> {
+        self.poll_with(&mut PlyNet)
+    }
+
+    pub fn poll_with(&mut self, net: &mut impl NetPort) -> Option<Result<NhcPoll>> {
         let phase = std::mem::replace(&mut self.phase, NhcFetchPhase::Idle);
         match phase {
             NhcFetchPhase::Idle => None,
 
-            NhcFetchPhase::Phase1 => self.poll_phase1(),
+            NhcFetchPhase::Phase1 => self.poll_phase1(net),
 
             NhcFetchPhase::AwaitingMetadata => {
                 self.phase = NhcFetchPhase::AwaitingMetadata;
@@ -1339,7 +1486,7 @@ impl NhcFetchState {
                 gis_ww,
             } => {
                 self.poll_phase2(
-                    metas, pending, results, gis_cone, gis_track, gis_points, gis_ww,
+                    net, metas, pending, results, gis_cone, gis_track, gis_points, gis_ww,
                 );
                 None
             }
@@ -1349,44 +1496,51 @@ impl NhcFetchState {
         }
     }
 
-    fn poll_phase1(&mut self) -> Option<Result<NhcPoll>> {
-        use ply_engine::prelude::net;
-
-        // Check CurrentStorms.json.
-        let storms_resp = net::request(NET_ID_CURRENT_STORMS).and_then(|r| r.response());
-        let gis_cone = net::request(&format!("{NET_ID_GIS_PREFIX}7")).and_then(|r| r.response());
-        let gis_track = net::request(&format!("{NET_ID_GIS_PREFIX}6")).and_then(|r| r.response());
-        let gis_points = net::request(&format!("{NET_ID_GIS_PREFIX}5")).and_then(|r| r.response());
-        let gis_ww = net::request(&format!("{NET_ID_GIS_PREFIX}8")).and_then(|r| r.response());
-
-        // CurrentStorms.json must arrive before we can proceed to phase 2.
-        let storms_body = match storms_resp {
-            None => {
-                // Still pending — put the phase back and wait.
+    fn poll_phase1(&mut self, net: &mut impl NetPort) -> Option<Result<NhcPoll>> {
+        let storms = net.poll(NET_ID_CURRENT_STORMS);
+        let storms = match storms {
+            NetPoll::Pending | NetPoll::Missing => {
                 self.phase = NhcFetchPhase::Phase1;
                 return None;
             }
-            Some(Ok(resp)) => resp.text().to_string(),
-            Some(Err(e)) => {
+            NetPoll::Done(Ok(body)) => String::from_utf8(body).unwrap_or_default(),
+            NetPoll::Done(Err(e)) => {
                 self.phase = NhcFetchPhase::Error(format!("CurrentStorms.json: {e}"));
                 return None;
             }
         };
-
-        let response_body =
-            |response: Option<Result<std::sync::Arc<ply_engine::net::Response>, String>>| {
-                response
-                    .and_then(Result::ok)
-                    .map(|response| response.text().to_owned())
-            };
+        let body = |poll| match poll {
+            NetPoll::Done(Ok(bytes)) => Some(String::from_utf8(bytes).unwrap_or_default()),
+            _ => None,
+        };
         self.phase = NhcFetchPhase::AwaitingMetadata;
         Some(Ok(NhcPoll::Metadata(NhcMetadataBodies {
-            storms: storms_body,
-            gis_cone: response_body(gis_cone),
-            gis_track: response_body(gis_track),
-            gis_points: response_body(gis_points),
-            gis_ww: response_body(gis_ww),
+            storms,
+            gis_cone: body(net.poll(&format!("{NET_ID_GIS_PREFIX}7"))),
+            gis_track: body(net.poll(&format!("{NET_ID_GIS_PREFIX}6"))),
+            gis_points: body(net.poll(&format!("{NET_ID_GIS_PREFIX}5"))),
+            gis_ww: body(net.poll(&format!("{NET_ID_GIS_PREFIX}8"))),
         })))
+    }
+
+    /// Quietly abandon only cycles that depend on metadata parsing.
+    pub fn abandon_cycle_quietly(&mut self) -> bool {
+        self.abandon_cycle_quietly_with(&mut PlyNet)
+    }
+
+    pub fn abandon_cycle_quietly_with(&mut self, net: &mut impl NetPort) -> bool {
+        if matches!(
+            self.phase,
+            NhcFetchPhase::Phase1 | NhcFetchPhase::AwaitingMetadata
+        ) {
+            for id in phase_one_net_ids() {
+                net.cancel(&id);
+            }
+            self.phase = NhcFetchPhase::Idle;
+            true
+        } else {
+            false
+        }
     }
 
     /// Continue phase 2 after the background parser completes phase 1.
@@ -1398,10 +1552,28 @@ impl NhcFetchState {
         gis_points_val: Option<Value>,
         gis_ww_val: Option<Value>,
     ) {
+        self.accept_metadata_with(
+            &mut PlyNet,
+            metas,
+            gis_cone_val,
+            gis_track_val,
+            gis_points_val,
+            gis_ww_val,
+        );
+    }
+
+    pub fn accept_metadata_with(
+        &mut self,
+        net: &mut impl NetPort,
+        metas: Vec<StormMeta>,
+        gis_cone_val: Option<Value>,
+        gis_track_val: Option<Value>,
+        gis_points_val: Option<Value>,
+        gis_ww_val: Option<Value>,
+    ) {
         if !matches!(self.phase, NhcFetchPhase::AwaitingMetadata) {
             return;
         }
-        use ply_engine::prelude::net;
 
         // Build phase-2 pending requests.
         let mut pending: Vec<PendingRequest> = Vec::new();
@@ -1416,10 +1588,10 @@ impl NhcFetchState {
             (8, gis_ww_val.is_some()),
         ] {
             if !arrived {
-                // Refresh the request registration in case Ply evicted it
-                // while phase-1 metadata was being parsed off-thread.
-                fire_gis_layer(layer);
                 let net_id = format!("{NET_ID_GIS_PREFIX}{layer}");
+                if matches!(net.poll(&net_id), NetPoll::Missing) {
+                    fire_gis_layer(net, layer);
+                }
                 pending.push(PendingRequest {
                     net_id,
                     kind: PendingKind::GisLayer { layer },
@@ -1427,11 +1599,13 @@ impl NhcFetchState {
             }
         }
 
+        let mut earliest_fired = false;
+        let mut most_likely_fired = false;
         for meta in &metas {
             // Text products.
             for (title, url) in text_product_urls(meta) {
                 let net_id = format!("nhc-text-{}-{title}", meta.id);
-                net::get(&net_id, &url, |c| c.header("User-Agent", "rustywx/0.3"));
+                net.get(&net_id, &url, &[("User-Agent", "rustywx/0.3")]);
                 pending.push(PendingRequest {
                     net_id,
                     kind: PendingKind::TextProduct {
@@ -1446,7 +1620,7 @@ impl NhcFetchState {
             let images = construct_image_products(meta);
             for (i, img) in images.iter().enumerate() {
                 let net_id = format!("nhc-img-{}-{i}", meta.id);
-                net::get(&net_id, &img.url, |c| c);
+                net.get(&net_id, &img.url, &[]);
                 pending.push(PendingRequest {
                     net_id,
                     kind: PendingKind::Image {
@@ -1463,17 +1637,19 @@ impl NhcFetchState {
             // We'll deduplicate by checking if we already fired a request for
             // this threshold.
             // Earliest arrival (per storm).
-            if !meta.earliest_arrival_kmz.is_empty() {
+            if !earliest_fired && !meta.earliest_arrival_kmz.is_empty() {
+                earliest_fired = true;
                 let net_id = "nhc-kmz-earliest".to_string();
-                net::get(&net_id, &meta.earliest_arrival_kmz, |c| c);
+                net.get(&net_id, &meta.earliest_arrival_kmz, &[]);
                 pending.push(PendingRequest {
                     net_id,
                     kind: PendingKind::KmzEarliestArrival,
                 });
             }
-            if !meta.most_likely_arrival_kmz.is_empty() {
+            if !most_likely_fired && !meta.most_likely_arrival_kmz.is_empty() {
+                most_likely_fired = true;
                 let net_id = "nhc-kmz-mostlikely".to_string();
-                net::get(&net_id, &meta.most_likely_arrival_kmz, |c| c);
+                net.get(&net_id, &meta.most_likely_arrival_kmz, &[]);
                 pending.push(PendingRequest {
                     net_id,
                     kind: PendingKind::KmzMostLikelyArrival,
@@ -1496,7 +1672,7 @@ impl NhcFetchState {
 
             if let Some(url) = kmz_url {
                 let net_id = format!("nhc-kmz-windprob-{threshold_kt}");
-                net::get(&net_id, url, |c| c);
+                net.get(&net_id, url, &[]);
                 pending.push(PendingRequest {
                     net_id,
                     kind: PendingKind::KmzWindProb { threshold_kt },
@@ -1539,6 +1715,7 @@ impl NhcFetchState {
     #[allow(clippy::too_many_arguments)]
     fn poll_phase2(
         &mut self,
+        net: &mut impl NetPort,
         _metas: Vec<StormMeta>,
         mut pending: Vec<PendingRequest>,
         mut results: NhcBundle,
@@ -1547,18 +1724,16 @@ impl NhcFetchState {
         mut gis_points: Option<Value>,
         mut gis_ww: Option<Value>,
     ) {
-        use ply_engine::prelude::net;
-
         // Poll all pending requests.
         let mut still_pending = Vec::new();
         for req in pending.drain(..) {
-            let resp = net::request(&req.net_id).and_then(|r| r.response());
+            let resp = net.poll(&req.net_id);
             match resp {
-                None => {
+                NetPoll::Pending | NetPoll::Missing => {
                     // Still pending.
                     still_pending.push(req);
                 }
-                Some(Ok(r)) => {
+                NetPoll::Done(Ok(r)) => {
                     // Completed — process based on kind.
                     match req.kind {
                         PendingKind::TextProduct {
@@ -1566,7 +1741,11 @@ impl NhcFetchState {
                             title,
                             url,
                         } => {
-                            let product = parse_text_product(&title, &url, r.text());
+                            let product = parse_text_product(
+                                &title,
+                                &url,
+                                std::str::from_utf8(&r).unwrap_or(""),
+                            );
                             if let Some(entry) = results
                                 .text_products
                                 .iter_mut()
@@ -1578,7 +1757,7 @@ impl NhcFetchState {
                             }
                         }
                         PendingKind::Image { storm_id, index } => {
-                            let bytes = r.bytes().to_vec();
+                            let bytes = r;
                             if !bytes.is_empty()
                                 && let Some(entry) = results
                                     .image_products
@@ -1590,7 +1769,7 @@ impl NhcFetchState {
                             }
                         }
                         PendingKind::KmzWindProb { threshold_kt } => {
-                            match extract_kml_from_kmz(r.bytes()) {
+                            match extract_kml_from_kmz(&r) {
                                 Ok(kml) => {
                                     let contours = parse_wind_prob_kml(&kml, threshold_kt);
                                     match threshold_kt {
@@ -1605,7 +1784,7 @@ impl NhcFetchState {
                                 }
                             }
                         }
-                        PendingKind::KmzEarliestArrival => match extract_kml_from_kmz(r.bytes()) {
+                        PendingKind::KmzEarliestArrival => match extract_kml_from_kmz(&r) {
                             Ok(kml) => {
                                 results.earliest_arrival = parse_arrival_kml(&kml);
                             }
@@ -1613,18 +1792,17 @@ impl NhcFetchState {
                                 eprintln!("nhc: earliest arrival KMZ error: {e:#}");
                             }
                         },
-                        PendingKind::KmzMostLikelyArrival => {
-                            match extract_kml_from_kmz(r.bytes()) {
-                                Ok(kml) => {
-                                    results.most_likely_arrival = parse_arrival_kml(&kml);
-                                }
-                                Err(e) => {
-                                    eprintln!("nhc: most likely arrival KMZ error: {e:#}");
-                                }
+                        PendingKind::KmzMostLikelyArrival => match extract_kml_from_kmz(&r) {
+                            Ok(kml) => {
+                                results.most_likely_arrival = parse_arrival_kml(&kml);
                             }
-                        }
+                            Err(e) => {
+                                eprintln!("nhc: most likely arrival KMZ error: {e:#}");
+                            }
+                        },
                         PendingKind::GisLayer { layer } => {
-                            let parsed = parse_gis_layer(r.text()).ok();
+                            let parsed =
+                                parse_gis_layer(std::str::from_utf8(&r).unwrap_or("")).ok();
                             match layer {
                                 7 => gis_cone = parsed,
                                 6 => gis_track = parsed,
@@ -1635,7 +1813,7 @@ impl NhcFetchState {
                         }
                     }
                 }
-                Some(Err(e)) => {
+                NetPoll::Done(Err(e)) => {
                     // 404s are expected — not all products exist for every storm
                     // (e.g. Key Messages and Peak Surge are only for certain storms,
                     // Rainfall/WPC QPF is only for storms near the US coast).
@@ -2051,8 +2229,8 @@ mod tests {
         assert_eq!(contours[0].prob_low, 5);
         assert_eq!(contours[0].prob_high, 10);
         assert_eq!(contours[0].threshold_kt, 34);
-        assert_eq!(contours[0].rings.len(), 1);
-        assert_eq!(contours[0].rings[0].len(), 4); // 4 points (closed ring)
+        assert_eq!(contours[0].paths.len(), 1);
+        assert_eq!(contours[0].paths[0].points.len(), 4); // 4 points (closed ring)
     }
 
     #[test]
@@ -2064,11 +2242,85 @@ mod tests {
     }
 
     #[test]
-    fn extract_kml_rings_skips_short_coords() {
+    fn bare_coordinates_outside_geometry_are_ignored() {
         let placemark =
             r#"<Placemark><coordinates>-80.0,25.0,0 -81.0,26.0,0</coordinates></Placemark>"#;
-        let rings = extract_kml_rings(placemark);
+        let rings = parse_arrival_kml(placemark);
         assert!(rings.is_empty()); // only 2 points, need >= 3
+    }
+
+    #[test]
+    fn kml_namespace_geometry_and_decoding() {
+        let kml = r#"<kml xmlns="http://www.opengis.net/kml/2.2" xmlns:atom="http://www.w3.org/2005/Atom" xmlns:gx="http://www.google.com/kml/ext/2.2"><Document>
+        <Placemark id="x"><atom:author><atom:name>NHC</atom:name></atom:author><name><![CDATA[5-10%]]></name><MultiGeometry><LineString><coordinates>-80,25 -81,26</coordinates></LineString><Polygon><outerBoundaryIs><LinearRing><coordinates>-80,25 -81,26 -82,27 -80,25</coordinates></LinearRing></outerBoundaryIs></Polygon><gx:Track><gx:coord>1 2</gx:coord></gx:Track></MultiGeometry></Placemark>
+        <Placemark><name>&lt;5%</name><LineString><coordinates>-80,25 -81,26 -82,27</coordinates></LineString></Placemark>
+        <Placemark><name><![CDATA[>90%]]></name><LineString><coordinates>-80,25 -81,26</coordinates></LineString></Placemark></Document></kml>"#;
+        let c = parse_wind_prob_kml(kml, 34);
+        assert_eq!(c.len(), 3);
+        assert_eq!(
+            (c[0].label.as_str(), c[0].prob_low, c[0].prob_high),
+            ("5-10%", 5, 10)
+        );
+        assert_eq!((c[1].prob_low, c[1].prob_high), (0, 5));
+        assert_eq!((c[2].prob_low, c[2].prob_high), (90, 100));
+        assert!(!c[0].paths[0].closed);
+        assert!(c[0].paths[1].closed);
+        assert_eq!(c[0].paths[1].points.len(), 4);
+        let prefixed = r#"<kml:kml xmlns:kml="http://www.opengis.net/kml/2.2"><kml:Placemark id="x"><kml:name>Tue 8 AM</kml:name><kml:LineString><kml:coordinates>-80,25 -81,26</kml:coordinates></kml:LineString></kml:Placemark></kml:kml>"#;
+        assert_eq!(parse_arrival_kml(prefixed)[0].label, "Tue 8 AM");
+        let description = r#"<Placemark><description><![CDATA[ <td>Wed&nbsp;8&nbsp;AM</td> ]]></description><LineString><coordinates>-80,25 -81,26</coordinates></LineString></Placemark>"#;
+        assert_eq!(parse_arrival_kml(description)[0].label, "Wed 8 AM");
+    }
+
+    #[test]
+    fn kml_invalid_geometry_and_subtrees_are_isolated() {
+        let kml = r#"<kml><Placemark><name>A</name><LinearRing><coordinates>-80,25 -81,26 -82,27</coordinates></LinearRing><Placemark><LineString><coordinates>-80,25 -81,26</coordinates></LineString></Placemark></Placemark>
+        <Placemark><name>B</name><LineString><coordinates>-80,NaN,0 -81,26</coordinates></LineString></Placemark>
+        <Placemark><name>C</name><LineString><coordinates>-80,95,0 -81,26</coordinates></LineString></Placemark>
+        <Placemark><name>D</name><LineString><coordinates>-80,,0 -81,26</coordinates></LineString></Placemark>
+        <Placemark><name>E</name><LineString><coordinates>inf,25 -81,26</coordinates></LineString></Placemark>
+        <Placemark><name>F</name><MultiGeometry><LinearRing><coordinates>-80,25 -81,26 -82,27</coordinates></LinearRing><LineString><coordinates>-80,<b>25</b> -81,26</coordinates></LineString><LinearRing><coordinates>-80,25 -81,26 -80,25</coordinates></LinearRing></MultiGeometry></Placemark></kml>"#;
+        let c = parse_arrival_kml(kml);
+        assert_eq!(
+            c.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(),
+            ["A", "F"]
+        );
+        assert!(c.iter().all(|c| c.paths.len() == 1));
+    }
+
+    #[test]
+    fn kml_stops_at_truncation_and_doctype() {
+        let pm = "<Placemark><LineString><coordinates>-80,25 -81,26</coordinates></LineString></Placemark>";
+        let truncated = format!("<kml>{pm}{pm}<Placemark><LineString><coordinates>-80,");
+        assert_eq!(parse_arrival_kml(&truncated).len(), 2);
+        assert!(parse_arrival_kml(&format!("<!DOCTYPE kml><kml>{pm}</kml>")).is_empty());
+    }
+
+    #[test]
+    fn kml_depth_limit_stops_inside_ignored_foreign_subtree() {
+        let placemark = |label| {
+            format!(
+                "<Placemark><name>{label}</name><LineString><coordinates>-80,25 -81,26</coordinates></LineString></Placemark>"
+            )
+        };
+        let early = placemark("early");
+        let later = placemark("later");
+        let document = |depth: usize| {
+            format!(
+                "<kml xmlns:foreign=\"urn:foreign\">{early}{}{}{}</kml>",
+                "<foreign:x>".repeat(depth),
+                "</foreign:x>".repeat(depth),
+                later
+            )
+        };
+        let labels = |kml: &str| {
+            parse_arrival_kml(kml)
+                .into_iter()
+                .map(|contour| contour.label)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(labels(&document(1)), ["early", "later"]);
+        assert_eq!(labels(&document(130)), ["early"]);
     }
 
     #[test]
@@ -2208,9 +2460,9 @@ mod tests {
 </Placemark>"#;
         let contours = parse_arrival_kml(kml);
         assert_eq!(contours.len(), 1);
-        assert!(!contours[0].rings.is_empty());
+        assert!(!contours[0].paths.is_empty());
         // Label extracted from description HTML
-        assert!(contours[0].label.contains("Mon"));
+        assert_eq!(contours[0].label, "Mon 2 pm");
     }
 
     #[test]
@@ -2222,7 +2474,7 @@ mod tests {
         let contours = parse_arrival_kml(kml);
         assert_eq!(contours.len(), 1);
         assert!(contours[0].label.is_empty());
-        assert!(!contours[0].rings.is_empty());
+        assert!(!contours[0].paths.is_empty());
     }
 
     #[test]
@@ -2713,5 +2965,142 @@ mod tests {
             assert!(parsed[0].track.is_empty() && parsed[0].track_identity.is_none());
             tracks["features"].as_array_mut().unwrap().reverse();
         }
+    }
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+    use crate::net_port::FakeNet;
+
+    fn metadata(state: &mut NhcFetchState, net: &mut FakeNet) {
+        state.start_with(net);
+        net.respond(NET_ID_CURRENT_STORMS, NetPoll::Done(Ok(b"{}".to_vec())));
+        assert!(matches!(
+            state.poll_with(net),
+            Some(Ok(NhcPoll::Metadata(_)))
+        ));
+    }
+
+    #[test]
+    fn abandon_phase_one_and_awaiting_metadata_quietly() {
+        let mut net = FakeNet::default();
+        let mut state = NhcFetchState::new();
+        state.start_with(&mut net);
+        assert_eq!(net.fired.len(), 5);
+        assert!(state.poll_with(&mut net).is_none());
+        assert!(state.abandon_cycle_quietly_with(&mut net));
+        assert!(!state.is_fetching());
+        assert!(state.poll_with(&mut net).is_none());
+        assert_eq!(net.cancelled.len(), 5);
+        metadata(&mut state, &mut net);
+        assert!(state.abandon_cycle_quietly_with(&mut net));
+        assert!(net.live.is_empty());
+        assert_eq!(net.cancelled.len(), 10);
+        assert!(state.poll_with(&mut net).is_none());
+        assert!(!state.abandon_cycle_quietly_with(&mut net));
+    }
+
+    #[test]
+    fn handoff_preserves_live_and_cached_gis_and_recovers_eviction() {
+        let mut net = FakeNet::default();
+        let mut state = NhcFetchState::new();
+        metadata(&mut state, &mut net);
+        net.respond(
+            "nhc-gis-7",
+            NetPoll::Done(Ok(br#"{"features":[]}"#.to_vec())),
+        );
+        net.respond("nhc-gis-5", NetPoll::Done(Ok(b"stale".to_vec())));
+        net.evict("nhc-gis-5");
+        state.accept_metadata_with(&mut net, vec![], None, None, None, None);
+        assert_eq!(
+            net.fired.iter().filter(|(id, _)| id == "nhc-gis-7").count(),
+            1
+        );
+        assert_eq!(
+            net.fired.iter().filter(|(id, _)| id == "nhc-gis-6").count(),
+            1
+        );
+        assert_eq!(
+            net.fired.iter().filter(|(id, _)| id == "nhc-gis-5").count(),
+            2
+        );
+        assert!(matches!(net.poll("nhc-gis-5"), NetPoll::Pending));
+        assert!(state.poll_with(&mut net).is_none());
+        if let NhcFetchPhase::Phase2 {
+            pending, gis_cone, ..
+        } = &state.phase
+        {
+            assert!(gis_cone.is_some());
+            assert!(!pending.iter().any(|p| p.net_id == "nhc-gis-7"));
+            assert!(pending.iter().any(|p| p.net_id == "nhc-gis-6"));
+        } else {
+            panic!("expected phase 2");
+        }
+    }
+
+    #[test]
+    fn arrival_requests_use_first_eligible_storm_once() {
+        let mut net = FakeNet::default();
+        let mut state = NhcFetchState::new();
+        metadata(&mut state, &mut net);
+        let mut metas = parse_current_storms(
+            r#"{"activeStorms":[{"id":"al012026","binNumber":"AT1","name":"A","classification":"TS","intensity":"40","pressure":"1000","latitudeNumeric":1.0,"longitudeNumeric":2.0,"lastUpdate":""},{"id":"al022026","binNumber":"AT2","name":"B","classification":"TS","intensity":"40","pressure":"1000","latitudeNumeric":1.0,"longitudeNumeric":2.0,"lastUpdate":""},{"id":"al032026","binNumber":"AT3","name":"C","classification":"TS","intensity":"40","pressure":"1000","latitudeNumeric":1.0,"longitudeNumeric":2.0,"lastUpdate":""}]}"#,
+        )
+        .unwrap();
+        metas[1].earliest_arrival_kmz = "earliest-first".into();
+        metas[1].most_likely_arrival_kmz = "likely-first".into();
+        metas[2].earliest_arrival_kmz = "earliest-later".into();
+        metas[2].most_likely_arrival_kmz = "likely-later".into();
+        state.accept_metadata_with(&mut net, metas, None, None, None, None);
+        for (id, url) in [
+            ("nhc-kmz-earliest", "earliest-first"),
+            ("nhc-kmz-mostlikely", "likely-first"),
+        ] {
+            assert_eq!(
+                net.fired
+                    .iter()
+                    .filter(|(i, _)| i == id)
+                    .collect::<Vec<_>>(),
+                vec![&(id.to_string(), url.to_string())]
+            );
+            if let NhcFetchPhase::Phase2 { pending, .. } = &state.phase {
+                assert_eq!(pending.iter().filter(|p| p.net_id == id).count(), 1);
+            } else {
+                panic!("expected phase 2");
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_utf8_storms_uses_response_text_fallback() {
+        let mut net = FakeNet::default();
+        let mut state = NhcFetchState::new();
+        state.start_with(&mut net);
+        net.respond(NET_ID_CURRENT_STORMS, NetPoll::Done(Ok(vec![0xff])));
+        match state.poll_with(&mut net) {
+            Some(Ok(NhcPoll::Metadata(bodies))) => assert!(bodies.storms.is_empty()),
+            _ => panic!("expected metadata"),
+        }
+    }
+
+    #[test]
+    fn phase_two_survives_terminal_abandon_and_completes() {
+        let mut net = FakeNet::default();
+        let mut state = NhcFetchState::new();
+        metadata(&mut state, &mut net);
+        state.accept_metadata_with(&mut net, vec![], None, None, None, None);
+        assert!(state.is_fetching());
+        assert!(!state.abandon_cycle_quietly_with(&mut net));
+        assert!(state.poll_with(&mut net).is_none());
+        for id in phase_one_net_ids().iter().skip(1) {
+            net.respond(id, NetPoll::Done(Ok(br#"{"features":[]}"#.to_vec())));
+        }
+        assert!(state.poll_with(&mut net).is_none());
+        assert!(!state.abandon_cycle_quietly_with(&mut net));
+        assert!(matches!(
+            state.poll_with(&mut net),
+            Some(Ok(NhcPoll::Complete(_)))
+        ));
     }
 }

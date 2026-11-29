@@ -1,0 +1,16 @@
+# Exact expected files for a signed release rehearsal: "<build job> <file>".
+# @VERSION@ is replaced by the release version. No globs: a missing or extra
+# file fails the gate. The first 10 rows are the production asset set; the two
+# rehearsal-pubkey files exist only because rehearsal signs with a throwaway key.
+build-linux-x86_64 rustywx-@VERSION@-x86_64-unknown-linux-gnu.tar.gz
+build-linux-x86_64 rustywx-@VERSION@-x86_64.AppImage
+build-linux-x86_64 rustywx-@VERSION@-x86_64.AppImage.zsync
+build-linux-x86_64 rustywx-@VERSION@-x86_64.AppImage.sha256
+build-linux-x86_64 rehearsal-pubkey-x86_64.asc
+build-linux-aarch64 rustywx-@VERSION@-aarch64-unknown-linux-gnu.tar.gz
+build-linux-aarch64 rustywx-@VERSION@-aarch64.AppImage
+build-linux-aarch64 rustywx-@VERSION@-aarch64.AppImage.zsync
+build-linux-aarch64 rustywx-@VERSION@-aarch64.AppImage.sha256
+build-linux-aarch64 rehearsal-pubkey-aarch64.asc
+build-macos-aarch64 rustywx-@VERSION@-aarch64-apple-darwin.tar.gz
+build-windows-x86_64 rustywx-@VERSION@-x86_64-pc-windows-msvc.zip
