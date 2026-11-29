@@ -39,7 +39,9 @@ pub struct Alert {
     pub rings: Vec<Ring>,
 }
 
-/// Fire the NWS alerts fetch via Ply `net`. Idempotent.
+/// Fire the NWS alerts fetch via Ply `net`. Not idempotent: it cancels any
+/// cached entry with the same ID and starts a fresh request, so callers gate
+/// it with their own `fired` flag.
 pub fn fire_fetch() {
     fire_fetch_with(&mut PlyNet);
 }
@@ -77,7 +79,10 @@ pub fn poll_raw() -> Option<Result<String>> {
 pub fn poll_raw_with(net: &mut impl NetPort) -> Option<Result<String>> {
     match net.poll(NET_ID) {
         NetPoll::Pending | NetPoll::Missing => None,
-        NetPoll::Done(Ok(body)) => Some(Ok(String::from_utf8_lossy(&body).into_owned())),
+        NetPoll::Done(Ok(body)) => Some(
+            String::from_utf8(body)
+                .map_err(|e| anyhow!("NWS alerts response is not valid UTF-8: {e}")),
+        ),
         NetPoll::Done(Err(e)) => Some(Err(anyhow!("fetching NWS alerts: {e}"))),
     }
 }
@@ -346,6 +351,17 @@ pub fn hit_test<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_utf8_alert_body_is_an_error_not_lossy() {
+        let mut net = crate::net_port::FakeNet::default();
+        fire_fetch_with(&mut net);
+        net.respond(NET_ID, NetPoll::Done(Ok(vec![b'{', 0xff, b'}'])));
+        let err = poll_raw_with(&mut net).unwrap().unwrap_err().to_string();
+        assert!(err.contains("UTF-8"), "{err}");
+        net.respond(NET_ID, NetPoll::Done(Ok(b"{}".to_vec())));
+        assert_eq!(poll_raw_with(&mut net).unwrap().unwrap(), "{}");
+    }
 
     #[test]
     fn color_matches_common_events() {

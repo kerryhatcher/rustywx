@@ -422,6 +422,15 @@ impl ParseFrame {
                         self.pending_nhc = Some(bodies);
                     }
                 }
+                // The worker is gone for good: the terminal toast already
+                // fired once, so a queued cycle error stays quiet. A Phase 2
+                // `Complete` must still reach the caller.
+                Err(e) if avail == ParseAvailability::Terminal => {
+                    *fired = false;
+                    fx.push(FrameEffect::Log(format!(
+                        "startup phase=nhc_error_suppressed terminal=true error={e}"
+                    )));
+                }
                 other => {
                     *fired = false;
                     out = Some(other);
@@ -478,7 +487,11 @@ impl ParseFrame {
                 Admit::Rejected { .. } => unreachable!("payload kind is preserved"),
             }
         }
+        // `out` is applied by the caller after this returns (it installs the
+        // bundle that `has_bundle` reflects), so a terminal poll defers any
+        // refresh to the next frame instead of starting a redundant cycle.
         if !*fired
+            && out.is_none()
             && self.nhc_owner.is_none()
             && self.pending_nhc.is_none()
             && avail == ParseAvailability::Accepting
@@ -493,6 +506,7 @@ impl ParseFrame {
     }
 
     /// A-deck: availability-gated tick, then one parse admission.
+    #[allow(clippy::too_many_arguments)]
     pub fn adeck_step(
         &mut self,
         bg: &BackgroundWorkers,
@@ -562,7 +576,7 @@ fn take_if(slot: &mut Option<u64>, generation: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::background_work::{ParseFn, ParseSink, ParsedData};
+    use crate::background_work::{NhcMetadata, ParseFn, ParseSink, ParsedData};
     use crate::net_port::{FakeNet, NetPoll};
     use crate::nhc;
     use std::io::Write;
@@ -586,6 +600,7 @@ mod tests {
         adeck: AdeckFetcher,
         nhc: NhcFetchState,
         borders_loaded: bool,
+        has_bundle: bool,
         bf: bool,
         af: bool,
         nf: bool,
@@ -594,8 +609,11 @@ mod tests {
         t0: Instant,
         /// Release borders/alerts parse jobs (when gated).
         gate_b: mpsc::Sender<()>,
+        #[allow(dead_code)] // held so the alerts gate stays open for the rig's life
         gate_a: mpsc::Sender<()>,
         sig: Option<mpsc::Receiver<()>>,
+        /// Every payload the parse worker actually received, in order.
+        seen: Arc<Mutex<Vec<String>>>,
         /// Last field: senders above drop first so gated jobs unblock.
         rt: tokio::runtime::Runtime,
     }
@@ -608,7 +626,15 @@ mod tests {
         let (gate_b, rx_b) = mpsc::channel::<()>();
         let (gate_a, rx_a) = mpsc::channel::<()>();
         let (rx_b, rx_a) = (Mutex::new(rx_b), Mutex::new(rx_a));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_in = Arc::clone(&seen);
         let parse_fn: ParseFn = Arc::new(move |p| {
+            seen_in.lock().unwrap().push(match &p {
+                ParsePayload::Borders { states, .. } => format!("borders:{states}"),
+                ParsePayload::Alerts(a) => format!("alerts:{a}"),
+                ParsePayload::NhcMetadata { storms, .. } => format!("nhc:{storms}"),
+                ParsePayload::ADeck { storm_id, .. } => format!("adeck:{storm_id}"),
+            });
             if gated {
                 match p {
                     ParsePayload::Borders { .. } => {
@@ -621,7 +647,17 @@ mod tests {
                     _ => {}
                 }
             }
-            Ok(ParsedData::Alerts(Vec::new()))
+            Ok(match p {
+                ParsePayload::Borders { .. } => ParsedData::Borders(Vec::new()),
+                ParsePayload::NhcMetadata { .. } => ParsedData::NhcMetadata(NhcMetadata {
+                    metas: Vec::new(),
+                    gis_cone: None,
+                    gis_track: None,
+                    gis_points: None,
+                    gis_ww: None,
+                }),
+                _ => ParsedData::Alerts(Vec::new()),
+            })
         });
         let (sig_tx, sig_rx) = mpsc::channel();
         let sink: ParseSink = Arc::new(Mutex::new(Box::new(Signal(sig_tx))));
@@ -634,6 +670,7 @@ mod tests {
             adeck: AdeckFetcher::new(),
             nhc: NhcFetchState::new(),
             borders_loaded: false,
+            has_bundle: false,
             bf: false,
             af: false,
             nf: false,
@@ -643,6 +680,7 @@ mod tests {
             gate_b,
             gate_a,
             sig: Some(sig_rx),
+            seen,
         }
     }
 
@@ -684,7 +722,7 @@ mod tests {
                 &self.bg,
                 &mut self.nhc,
                 &mut self.net,
-                false,
+                self.has_bundle,
                 &mut self.nf,
                 &mut self.last_nhc,
                 300.0,
@@ -765,7 +803,7 @@ mod tests {
         r.nhc(now, 100.0);
         r.net.respond(
             nhc::NET_ID_CURRENT_STORMS,
-            NetPoll::Done(Ok(b"{}".to_vec())),
+            NetPoll::Done(Ok(b"{\"activeStorms\":[1]}".to_vec())),
         );
         // Frame F: drain sees Empty.
         let (d, _) = r.supervise(now, 100.0);
@@ -812,9 +850,27 @@ mod tests {
         // Parked NHC payload is admitted on the restarted worker, no refetch.
         r.nhc(now, 101.0);
         assert_eq!(r.frame.nhc_owner, Some(3));
-        r.borders(now);
+        assert!(r.borders(now).is_empty(), "applied borders never refetch");
         r.alerts(now, 101.0);
         assert_eq!(r.fired(), fired_before, "no network re-fire");
+        // The restarted worker parses the exact parked bytes and returns a
+        // typed NHC result for generation 3.
+        let mut got = Vec::new();
+        for _ in 0..500 {
+            got.extend(r.frame.drain(&mut r.bg).results);
+            if !got.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].generation, 3);
+        assert!(matches!(got[0].result, Ok(ParsedData::NhcMetadata(_))));
+        assert_eq!(
+            r.seen.lock().unwrap().last().map(String::as_str),
+            Some("nhc:{\"activeStorms\":[1]}")
+        );
+        assert!(r.frame.claim_nhc(3));
     }
 
     #[test]
@@ -829,6 +885,11 @@ mod tests {
         let fx = r.kill_and_supervise(now);
         assert!(logs(&fx).contains("outstanding=borders"));
         assert!(r.frame.borders_lost_refetch);
+        // Gate: if the overlay somehow loaded, nothing is lost to refetch.
+        r.borders_loaded = true;
+        assert!(r.borders(now).is_empty());
+        assert_eq!(r.fired(), 3);
+        r.borders_loaded = false;
         let fx = r.borders(now);
         assert!(logs(&fx).contains("borders_refetch_lost"));
         assert_eq!(
@@ -986,6 +1047,77 @@ mod tests {
             assert!(r.nhc(t, 1e6 + i as f64).1.is_none());
         }
         assert_eq!(r.fired(), fired, "no refresh after terminal");
+    }
+
+    /// Drive NHC to a real `Complete` poll on a healthy worker.
+    fn nhc_to_complete(r: &mut Rig, t: Instant) {
+        r.nhc(t, 1.0);
+        r.net.respond(
+            nhc::NET_ID_CURRENT_STORMS,
+            NetPoll::Done(Ok(b"{}".to_vec())),
+        );
+        r.nhc(t, 1.0);
+        assert_eq!(r.frame.nhc_owner, Some(1));
+        assert!(r.frame.claim_nhc(1));
+        r.nhc.accept_metadata_with(
+            &mut r.net,
+            vec![],
+            Some(serde_json::Value::Null),
+            Some(serde_json::Value::Null),
+            Some(serde_json::Value::Null),
+            Some(serde_json::Value::Null),
+        );
+    }
+
+    #[test]
+    fn nhc_complete_is_applied_before_any_refresh_fires() {
+        let mut r = rig(false);
+        let t = r.t0;
+        nhc_to_complete(&mut r, t);
+        let fired = r.fired();
+        // The caller has not installed the bundle yet (`has_bundle` false):
+        // the Complete frame must hand it over without starting a new cycle.
+        let (_, out) = r.nhc(t, 2.0);
+        assert!(matches!(out, Some(Ok(NhcPoll::Complete(_)))));
+        assert!(!r.nf);
+        assert_eq!(r.fired(), fired, "no redundant metadata request");
+        assert!(!r.nhc.is_fetching());
+        // Once the bundle is installed and fresh, no refresh follows either.
+        r.has_bundle = true;
+        let (_, out) = r.nhc(t, 3.0);
+        assert!(out.is_none());
+        assert_eq!(r.fired(), fired);
+    }
+
+    #[test]
+    fn terminal_queued_nhc_error_is_quiet_single_toast() {
+        let mut r = rig(false);
+        let mut t = r.t0;
+        for _ in 0..3 {
+            r.kill_and_supervise(t);
+            t += std::time::Duration::from_secs(31);
+        }
+        r.nhc(t, 1.0);
+        r.net.respond(
+            nhc::NET_ID_CURRENT_STORMS,
+            NetPoll::Done(Ok(b"{}".to_vec())),
+        );
+        r.nhc(t, 1.0);
+        assert_eq!(r.frame.nhc_owner, Some(1));
+        // The parse failure is queued on the state machine, then the worker
+        // is exhausted in the same frame.
+        assert!(r.frame.claim_nhc(1));
+        r.nhc.reject_metadata("boom".into());
+        let fx = r.kill_and_supervise(t);
+        assert_eq!(fx.iter().filter(|e| **e == FrameEffect::Toast).count(), 1);
+        assert!(r.nf, "queued error is still owned by the cycle");
+        let (fx, out) = r.nhc(t, 2.0);
+        assert!(out.is_none(), "no second Err/toast for the caller");
+        assert!(logs(&fx).contains("nhc_error_suppressed"), "{}", logs(&fx));
+        assert!(!r.nf && !r.nhc.is_fetching());
+        let fired = r.fired();
+        assert!(r.nhc(t, 1e6).1.is_none());
+        assert_eq!(r.fired(), fired);
     }
 
     #[test]

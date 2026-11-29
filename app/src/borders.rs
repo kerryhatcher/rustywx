@@ -32,8 +32,9 @@ pub const NET_ID_COUNTRY: &str = "borders-country";
 /// Storage key for the merged cached borders.
 const STORAGE_KEY: &str = "state_borders_v8";
 
-/// Fire all three border-fetch requests via Ply `net`. Idempotent — won't
-/// re-fire if a request with the same ID already exists.
+/// Fire all three border-fetch requests via Ply `net`. Not idempotent: each
+/// request cancels any cached entry with the same ID and starts a fresh one,
+/// so callers gate it with their own `fired` flag.
 pub fn fire_fetch_all() {
     fire_fetch_all_with(&mut PlyNet);
 }
@@ -93,15 +94,23 @@ pub fn poll_raw_with(net: &mut impl NetPort) -> Option<Result<(String, String, S
     let coast = done(net.poll(NET_ID_COAST))?;
     let country = done(net.poll(NET_ID_COUNTRY))?;
     Some(match (states, coast, country) {
-        (Ok(states), Ok(coast), Ok(country)) => Ok((
-            String::from_utf8_lossy(&states).into_owned(),
-            String::from_utf8_lossy(&coast).into_owned(),
-            String::from_utf8_lossy(&country).into_owned(),
-        )),
+        (Ok(states), Ok(coast), Ok(country)) => (|| {
+            Ok((
+                strict_utf8(states, "states")?,
+                strict_utf8(coast, "coastlines")?,
+                strict_utf8(country, "country lines")?,
+            ))
+        })(),
         (Err(e), _, _) => Err(anyhow!("fetching states: {e}")),
         (_, Err(e), _) => Err(anyhow!("fetching coastlines: {e}")),
         (_, _, Err(e)) => Err(anyhow!("fetching country lines: {e}")),
     })
+}
+
+/// Decode a response body strictly: malformed UTF-8 is an error, never lossy
+/// replacement, so a corrupt response cannot replace a valid overlay.
+fn strict_utf8(body: Vec<u8>, what: &str) -> Result<String> {
+    String::from_utf8(body).map_err(|e| anyhow!("{what} response is not valid UTF-8: {e}"))
 }
 
 #[cfg(test)]
@@ -120,6 +129,17 @@ mod transport_tests {
         assert_eq!(net.cancelled, [NET_ID_STATES, NET_ID_COAST, NET_ID_COUNTRY]);
         assert!(net.ignored.is_empty());
         assert!(poll_raw_with(&mut net).is_none());
+    }
+
+    #[test]
+    fn invalid_utf8_body_is_an_error_not_lossy() {
+        let mut net = FakeNet::default();
+        fire_fetch_all_with(&mut net);
+        net.respond(NET_ID_STATES, NetPoll::Done(Ok(b"{}".to_vec())));
+        net.respond(NET_ID_COAST, NetPoll::Done(Ok(vec![b'{', 0xff, b'}'])));
+        net.respond(NET_ID_COUNTRY, NetPoll::Done(Ok(b"{}".to_vec())));
+        let err = poll_raw_with(&mut net).unwrap().unwrap_err().to_string();
+        assert!(err.contains("coastlines") && err.contains("UTF-8"), "{err}");
     }
 }
 

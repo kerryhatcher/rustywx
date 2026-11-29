@@ -518,6 +518,7 @@ impl BackgroundWorkers {
     }
 
     /// Next-stage admission API; returns the original request on failure.
+    #[allow(clippy::result_large_err)]
     pub fn try_submit_parse(&self, request: ParseRequest) -> Result<(), ParseSubmitError> {
         #[cfg(test)]
         if let Some(hook) = self.pre_submit_hook.lock().unwrap().take() {
@@ -746,8 +747,7 @@ mod tests {
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let release_rx = Mutex::new(release_rx);
         let parse_fn: ParseFn = Arc::new(move |_| {
-            if let Ok(tx) = entered_tx.try_send(()) {
-                let _ = tx;
+            if entered_tx.try_send(()).is_ok() {
                 let _ = release_rx.lock().unwrap().recv();
             }
             Ok(ParsedData::Alerts(Vec::new()))
