@@ -23,8 +23,10 @@ create a DMG, or modify release workflows.
 Before production use, verify on macOS: lint the plist with `plutil`, launch a
 real staged binary in a graphical session, and confirm the CoreLocation prompt
 and location behavior. Test the hardened runtime with and without the location
-entitlement. A later native rehearsal must verify ad-hoc signing and its
-Gatekeeper rejection, and the DMG packaging flow. Developer ID signing,
+entitlement. The dedicated `macos-rehearsal.yml` workflow exercises native arm64 staging,
+ad-hoc signing, DMG readback, and reports the Gatekeeper assessment. Run it
+manually or by pushing the exact `rehearsal/wx48-macos` branch. Its ad-hoc
+identity is not a trusted production signature and it does not launch the app. Developer ID signing,
 notarization, stapling and native verification remain separate work; submitting
 to Apple discloses the binary and requires owner approval. No native behavior
 is established by the local fixture.
