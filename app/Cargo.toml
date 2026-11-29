@@ -39,6 +39,7 @@ objc2 = "0.6"
 objc2-core-location = { version = "0.3", features = ["CLLocation", "CLLocationManager"] }
 
 [dev-dependencies]
+fontdue = "=0.9.3"
 criterion = "0.5"
 
 [[bench]]
