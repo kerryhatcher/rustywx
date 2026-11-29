@@ -20,13 +20,15 @@
 //! never reads wall-clock time at all. `tick` also polls the transport
 //! before checking the deadline, so a response that finished this frame is
 //! always processed, never thrown away because the deadline also elapsed
-//! this frame.
+//! this frame. The app also drains parse results before calling `tick`, so a
+//! parse reply available at its watchdog deadline wins.
 //!
 //! `NetPort` is the transport boundary: the planned app-owned HTTP module
 //! can replace `PlyNet` without touching the parser, renderer, or scheduler.
 
-use crate::adeck::adeck_url;
+use crate::adeck::{GuidanceStore, InsertOutcome, StormGuidance, adeck_url};
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::time::{Duration, Instant};
 
 /// Refresh period while the overlay is on. A-decks fill in over hours; the
@@ -36,6 +38,8 @@ pub const REFRESH_SECS: f64 = 900.0;
 /// module docs). Ply net sets no HTTP timeout (review C3); a 350 KB file
 /// normally lands in a few seconds.
 pub const ATTEMPT_TIMEOUT_SECS: f64 = 60.0;
+/// Defensive deadline for a submitted parse whose worker reply is lost.
+pub const PARSE_TIMEOUT_SECS: f64 = 60.0;
 /// First retry delay; doubles per consecutive failure.
 pub const BACKOFF_BASE_SECS: f64 = 30.0;
 /// Cap for exponential backoff after a real (non-404) transport or parse
@@ -230,9 +234,14 @@ pub struct ParseOutcome {
 
 enum Phase {
     Idle,
-    InFlight { started_at: Instant },
+    InFlight {
+        started_at: Instant,
+    },
     Downloaded(Vec<u8>),
-    Parsing { generation: u64 },
+    Parsing {
+        generation: u64,
+        submitted_at: Instant,
+    },
 }
 
 struct Slot {
@@ -312,6 +321,17 @@ impl AdeckFetcher {
     /// Per-frame driver. `active` are `CurrentStorms.json` ids; unsupported
     /// ids are ignored. Never blocks: it only fires, polls, and cancels.
     pub fn tick(&mut self, active: &[String], net: &mut impl NetPort) -> TickReport {
+        let cutoff = self.clock.now();
+        self.tick_after_parse_drain(active, net, cutoff)
+    }
+
+    /// Use the pre-drain instant only for parse watchdog expiry.
+    pub fn tick_after_parse_drain(
+        &mut self,
+        active: &[String],
+        net: &mut impl NetPort,
+        parse_cutoff: Instant,
+    ) -> TickReport {
         let mut report = TickReport::default();
         let now = self.clock.now();
         let wanted: Vec<(String, String)> = active
@@ -391,6 +411,20 @@ impl AdeckFetcher {
                         }
                     }
                 }
+                Phase::Parsing {
+                    generation,
+                    submitted_at,
+                } if parse_cutoff
+                    .saturating_duration_since(submitted_at)
+                    .as_secs_f64()
+                    >= PARSE_TIMEOUT_SECS =>
+                {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "Warning: a-deck parse timed out storm={storm_id} generation={generation} after {PARSE_TIMEOUT_SECS} s"
+                    );
+                    record_failure(slot, now, true, false);
+                }
                 _ => {}
             }
         }
@@ -410,11 +444,18 @@ impl AdeckFetcher {
         if self.has_parsing() {
             return None;
         }
+        let submitted_at = self.clock.now();
         let (storm_id, slot) = self
             .slots
             .iter_mut()
             .find(|(_, s)| matches!(s.phase, Phase::Downloaded(_)))?;
-        match std::mem::replace(&mut slot.phase, Phase::Parsing { generation }) {
+        match std::mem::replace(
+            &mut slot.phase,
+            Phase::Parsing {
+                generation,
+                submitted_at,
+            },
+        ) {
             Phase::Downloaded(bytes) => Some((storm_id.clone(), bytes)),
             other => {
                 slot.phase = other;
@@ -426,7 +467,7 @@ impl AdeckFetcher {
     pub fn owns_generation(&self, generation: u64) -> bool {
         self.slots
             .values()
-            .any(|s| matches!(s.phase, Phase::Parsing { generation: g } if g == generation))
+            .any(|s| matches!(s.phase, Phase::Parsing { generation: g, .. } if g == generation))
     }
 
     /// True while any slot is in the shared parse queue (`Phase::Parsing`).
@@ -444,7 +485,7 @@ impl AdeckFetcher {
     pub fn parse_finished(&mut self, generation: u64, result: ParseResult) -> Option<ParseOutcome> {
         let now = self.clock.now();
         let (storm_id, slot) = self.slots.iter_mut().find(
-            |(_, s)| matches!(s.phase, Phase::Parsing { generation: g } if g == generation),
+            |(_, s)| matches!(s.phase, Phase::Parsing { generation: g, .. } if g == generation),
         )?;
         let show_toast = if result != ParseResult::Failed {
             slot.older_cycle_returned = result == ParseResult::RejectedOlder;
@@ -514,6 +555,28 @@ impl AdeckFetcher {
             Phase::Idle => SlotStatus::Idle,
         }
     }
+}
+
+/// Apply a worker reply only while its generation still owns a parse slot.
+pub fn apply_parse_result(
+    fetcher: &mut AdeckFetcher,
+    store: &mut GuidanceStore,
+    generation: u64,
+    mut guidance: StormGuidance,
+    fetched_at_unix: i64,
+) -> Option<InsertOutcome> {
+    if !fetcher.owns_generation(generation) {
+        return None;
+    }
+    guidance.fetched_at_unix = fetched_at_unix;
+    let outcome = store.insert(guidance, fetched_at_unix);
+    let result = match outcome {
+        InsertOutcome::RejectedOlder => ParseResult::RejectedOlder,
+        InsertOutcome::Unchanged => ParseResult::Unchanged,
+        InsertOutcome::Replaced => ParseResult::Accepted,
+    };
+    fetcher.parse_finished(generation, result);
+    Some(outcome)
 }
 
 #[cfg(test)]
@@ -592,6 +655,126 @@ mod tests {
 
     fn ids(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn downloaded_pair() -> (FakeClock, AdeckFetcher, FakeNet, Vec<String>) {
+        let clock = FakeClock::new();
+        let mut fetcher = AdeckFetcher::with_clock(clock.clone());
+        let mut net = FakeNet::default();
+        let active = ids(&["al092026", "ep182026"]);
+        fetcher.tick(&active, &mut net);
+        net.respond(AL, NetPoll::Done(Ok(vec![1])));
+        net.respond(EP, NetPoll::Done(Ok(vec![2])));
+        fetcher.tick(&active, &mut net);
+        (clock, fetcher, net, active)
+    }
+
+    #[test]
+    fn parse_watchdog_does_not_fire_before_timeout() {
+        let (clock, mut f, mut net, active) = downloaded_pair();
+        f.take_parse_job(1).unwrap();
+        clock.advance(Duration::from_millis(59_999));
+        f.tick(&active, &mut net);
+        assert!(f.has_parsing() && f.owns_generation(1));
+        assert_eq!(f.status("al092026"), SlotStatus::Parsing);
+    }
+
+    #[test]
+    fn parse_watchdog_expires_at_timeout_quietly() {
+        let (clock, mut f, mut net, active) = downloaded_pair();
+        f.take_parse_job(1).unwrap();
+        clock.advance(Duration::from_secs(60));
+        assert!(!f.tick(&active, &mut net).show_toast);
+        assert!(!f.has_parsing());
+        assert_eq!(f.status("al092026"), SlotStatus::Retrying { in_secs: 30 });
+        assert_eq!(f.slots["al092026"].failures, 1);
+    }
+
+    #[test]
+    fn result_at_deadline_wins_over_watchdog() {
+        let (clock, mut f, mut net, active) = downloaded_pair();
+        f.take_parse_job(1).unwrap();
+        clock.advance(Duration::from_secs(60));
+        assert!(f.parse_finished(1, ParseResult::Accepted).is_some());
+        f.tick(&active, &mut net);
+        assert_eq!(f.slots["al092026"].failures, 0);
+        assert!(matches!(f.slots["al092026"].phase, Phase::Idle));
+        assert!(f.slots["al092026"].next_due > clock.now());
+    }
+
+    #[test]
+    fn queued_result_survives_deadline_after_parse_drain() {
+        let (clock, mut f, mut net, active) = downloaded_pair();
+        f.take_parse_job(1).unwrap();
+        clock.advance(Duration::from_millis(59_999));
+        let cutoff = clock.now();
+        clock.advance(Duration::from_millis(2));
+        f.tick_after_parse_drain(&active, &mut net, cutoff);
+        assert!(f.owns_generation(1));
+        let guidance = StormGuidance {
+            storm_id: "al092026".into(),
+            init: 2026010100,
+            has_official: false,
+            tracks: vec![],
+            intensity: vec![],
+            fetched_at_unix: 0,
+        };
+        let mut store = GuidanceStore::default();
+        assert!(apply_parse_result(&mut f, &mut store, 1, guidance, 20).is_some());
+        assert!(store.get("al092026").is_some());
+    }
+
+    #[test]
+    fn expiry_unblocks_second_storm_and_rejects_late_result() {
+        let (clock, mut f, mut net, active) = downloaded_pair();
+        f.take_parse_job(1).unwrap();
+        clock.advance(Duration::from_secs(60));
+        f.tick(&active, &mut net);
+        assert!(!f.owns_generation(1));
+        assert_eq!(f.take_parse_job(2).unwrap().0, "ep182026");
+        assert_eq!(f.parse_finished(1, ParseResult::Accepted), None);
+        assert_eq!(f.parse_finished(1, ParseResult::Failed), None);
+        assert!(f.parse_finished(2, ParseResult::Accepted).is_some());
+        clock.advance(Duration::from_secs(30));
+        f.tick(&active, &mut net);
+        assert_eq!(net.fired.iter().filter(|(id, _)| id == AL).count(), 2);
+        net.respond(AL, NetPoll::Done(Ok(vec![3])));
+        f.tick(&active, &mut net);
+        assert_eq!(f.take_parse_job(3).unwrap().0, "al092026");
+        assert!(f.parse_finished(3, ParseResult::Accepted).is_some());
+    }
+
+    #[test]
+    fn downloaded_slot_is_never_expired() {
+        let (clock, mut f, mut net, active) = downloaded_pair();
+        clock.advance(Duration::from_secs(61));
+        f.tick(&active, &mut net);
+        assert_eq!(f.take_parse_job(1).unwrap().0, "al092026");
+    }
+
+    #[test]
+    fn expired_result_preserves_displayed_guidance() {
+        let (clock, mut f, mut net, active) = downloaded_pair();
+        let original = StormGuidance {
+            storm_id: "al092026".into(),
+            init: 2026010100,
+            has_official: false,
+            tracks: vec![],
+            intensity: vec![],
+            fetched_at_unix: 10,
+        };
+        let mut store = GuidanceStore::default();
+        store.insert(original.clone(), 10);
+        let revision = store.revision();
+        f.take_parse_job(1).unwrap();
+        clock.advance(Duration::from_secs(60));
+        f.tick(&active, &mut net);
+        let mut late = original.clone();
+        late.init = 2026010200;
+        late.has_official = true;
+        assert_eq!(apply_parse_result(&mut f, &mut store, 1, late, 20), None);
+        assert_eq!(store.get("al092026"), Some(&original));
+        assert_eq!(store.revision(), revision);
     }
 
     #[test]
