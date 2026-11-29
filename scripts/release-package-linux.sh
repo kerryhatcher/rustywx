@@ -5,7 +5,11 @@
 # files that manifest.rehearsal-signed.txt expects for this architecture.
 # The pins and commands mirror .github/workflows/release-please.yml.
 #
-# Usage: release-package-linux.sh ARCH TARGET VERSION OUTDIR   (ARCH: x86_64|aarch64)
+# The scripts and packaging files come from the helper tree (this checkout).
+# The binary, README, LICENSE and assets come from SOURCE_ROOT, a separate
+# checkout of the commit being rehearsed; it defaults to this checkout.
+#
+# Usage: [SOURCE_ROOT=DIR] release-package-linux.sh ARCH TARGET VERSION OUTDIR   (ARCH: x86_64|aarch64)
 set -euo pipefail
 
 [[ $# == 4 ]] || { echo 'usage: release-package-linux.sh ARCH TARGET VERSION OUTDIR' >&2; exit 2; }
@@ -22,10 +26,15 @@ esac
 [[ $target == "$arch-unknown-linux-gnu" ]] || { echo "target $target does not match arch $arch" >&2; exit 2; }
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "invalid version: $version" >&2; exit 2; }
 
-cd "$(dirname "${BASH_SOURCE[0]}")/.."
-[[ -x target/$target/release/rustywx ]] || { echo "missing target/$target/release/rustywx" >&2; exit 1; }
-mkdir -p "$outdir" .tools
+# Resolve every caller-relative path before changing directory.
+mkdir -p "$outdir"
 outdir=$(cd "$outdir" && pwd)
+helper_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+source_root=$(cd "${SOURCE_ROOT:-$helper_root}" && pwd) || { echo 'SOURCE_ROOT is not a directory' >&2; exit 2; }
+binary="$source_root/target/$target/release/rustywx"
+[[ -x $binary ]] || { echo "missing $binary" >&2; exit 1; }
+cd "$helper_root"
+mkdir -p .tools
 
 curl --fail --location --retry 3 --output .tools/linuxdeploy \
   "https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20240109-1/linuxdeploy-$arch.AppImage"
@@ -51,7 +60,7 @@ gpg --batch --armor --export "$fingerprint" >"$outdir/rehearsal-pubkey-$arch.asc
 APPIMAGE_GPG_KEY_ID=$fingerprint APPIMAGETOOL_SIGN_PASSPHRASE=$passphrase \
 LINUXDEPLOY="$PWD/.tools/linuxdeploy" APPIMAGETOOL="$PWD/.tools/appimagetool" \
   packaging/appimage/build-appimage.sh \
-    --binary "target/$target/release/rustywx" --version "$version" --arch "$arch" \
+    --binary "$binary" --version "$version" --arch "$arch" \
     --runtime-file .tools/runtime --output "$outdir/appimage"
 image="$outdir/appimage/rustywx-$version-$arch.AppImage"
 
@@ -59,8 +68,8 @@ APPIMAGE_GPG_FINGERPRINT=$fingerprint scripts/verify-appimage.sh "$image" "$arch
 
 stage="rustywx-$version-$target"
 rm -rf "$stage" && mkdir "$stage"
-cp "target/$target/release/rustywx" README.md LICENSE "$stage/"
-cp -R app/assets "$stage/assets"
+cp "$binary" "$source_root/README.md" "$source_root/LICENSE" "$stage/"
+cp -R "$source_root/app/assets" "$stage/assets"
 tar -czf "$outdir/$stage.tar.gz" "$stage"
 rm -rf "$stage"
 mv "$image" "$image.zsync" "$image.sha256" "$outdir/"

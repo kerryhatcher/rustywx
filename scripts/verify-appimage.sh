@@ -1,8 +1,14 @@
 #!/usr/bin/env bash
 # Standalone native diagnostics; unsigned mode is for disposable rehearsals.
+# Modes: unsigned | signed | static-signed. static-signed authenticates the
+# bytes (checksum, embedded signature, key, architecture, update info) without
+# extracting or executing the image; the release gate uses it on downloaded
+# assets. It needs APPIMAGE_TRUSTED_KEY, a file holding the one trusted public
+# key; signed mode takes the fingerprint from APPIMAGE_GPG_FINGERPRINT and the
+# caller's keyring instead.
 set -uo pipefail
-if [[ $# != 4 || ( $4 != unsigned && $4 != signed ) ]]; then
-  echo 'Usage: verify-appimage.sh APPIMAGE ARCH VERSION unsigned|signed' >&2; exit 2
+if [[ $# != 4 || ( $4 != unsigned && $4 != signed && $4 != static-signed ) ]]; then
+  echo 'Usage: verify-appimage.sh APPIMAGE ARCH VERSION unsigned|signed|static-signed' >&2; exit 2
 fi
 source_image=$(realpath "$1") || exit 2
 arch=$2 version=$3 mode=$4
@@ -10,7 +16,7 @@ arch=$2 version=$3 mode=$4
 scratch=$(mktemp -d) || exit 2
 here=$(dirname "${BASH_SOURCE[0]}")
 # The temporary keyring starts its own gpg-agent; stop it before deleting the keyring.
-trap 'GNUPGHOME="$scratch/keyring" gpgconf --kill gpg-agent >/dev/null 2>&1; rm -rf "$scratch"' EXIT
+trap 'GNUPGHOME="$scratch/keyring" gpgconf --kill gpg-agent >/dev/null 2>&1; GNUPGHOME="$scratch/trusted" gpgconf --kill gpg-agent >/dev/null 2>&1; rm -rf "$scratch"' EXIT
 # Stage a private snapshot of the image and its checksum once. Every later
 # check and every execution uses this copy, never the caller's path, so a
 # writable artifact directory cannot change the bytes after authentication.
@@ -32,7 +38,25 @@ checksum() {
   [[ ${actual%% *} == "$expected" ]]
 }
 update_info() { local output; output=$("$image" --appimage-updateinformation) && [[ $output == "gh-releases-zsync|kerryhatcher|rustywx|latest|$(basename "$source_image")" ]]; }
-signature_exit() { objcopy --dump-section .sha256_sig="$scratch/signature" --dump-section .sig_key="$scratch/key" "$image" /dev/null && [[ -s $scratch/signature && -s $scratch/key ]]; }
+# Static counterpart of update_info: read the section instead of running the image.
+update_info_static() {
+  python3 -I "$here/appimage-section.py" "$image" .upd_info "$scratch/upd_info" || return 1
+  [[ $(tr -d '\0' <"$scratch/upd_info") == "gh-releases-zsync|kerryhatcher|rustywx|latest|$(basename "$source_image")" ]]
+}
+# Trusted keyring: a private one built from APPIMAGE_TRUSTED_KEY, else the caller's.
+trusted_home=''
+use_trusted_key() {
+  local key=${APPIMAGE_TRUSTED_KEY:-} count
+  [[ -n $key && -f $key && ! -L $key ]] || { echo 'APPIMAGE_TRUSTED_KEY must name a regular file' >&2; return 1; }
+  mkdir -m 700 "$scratch/trusted" || return 1
+  trusted_home="$scratch/trusted"
+  GNUPGHOME=$trusted_home gpg --batch --import "$key" >/dev/null 2>&1 || { echo 'trusted key does not import' >&2; return 1; }
+  count=$(GNUPGHOME=$trusted_home gpg --batch --with-colons --list-keys | awk -F: '$1 == "pub" {n++} END {print n+0}')
+  [[ $count == 1 ]] || { echo 'trusted key file must hold exactly one primary key' >&2; return 1; }
+  APPIMAGE_GPG_FINGERPRINT=$(GNUPGHOME=$trusted_home gpg --batch --with-colons --fingerprint --list-keys | awk -F: '$1 == "fpr" {print $10; exit}')
+}
+tgpg() { if [[ -n $trusted_home ]]; then GNUPGHOME=$trusted_home gpg "$@"; else gpg "$@"; fi; }
+signature_exit() { python3 -I "$here/appimage-section.py" "$image" .sha256_sig "$scratch/signature" && python3 -I "$here/appimage-section.py" "$image" .sig_key "$scratch/key" && [[ -s $scratch/signature && -s $scratch/key ]]; }
 signature_grep() { grep -Fq -- 'BEGIN PGP SIGNATURE' "$scratch/signature"; }
 closure() {
   python3 "$here/appimage-closure.py" "$scratch/squashfs-root" "$arch" "$here/linuxdeploy-excludelist.txt"
@@ -40,10 +64,12 @@ closure() {
 # Static inventory only: DT_NEEDED names against bundled files. The native
 # smoke below is the only runtime evidence.
 verify_signature() {
-  local fingerprint=${APPIMAGE_GPG_FINGERPRINT:-} signing primary embedded
+  local fingerprint signing primary embedded
+  [[ -z ${APPIMAGE_TRUSTED_KEY:-} || -n $trusted_home ]] || use_trusted_key || return 1
+  fingerprint=${APPIMAGE_GPG_FINGERPRINT:-}
   [[ $fingerprint =~ ^[[:xdigit:]]{40,64}$ ]] || { echo 'APPIMAGE_GPG_FINGERPRINT is required' >&2; return 1; }
   python3 "$here/appimage-signature-digest.py" "$image" >"$scratch/digest" || return 1
-  gpg --batch --status-fd 1 --verify "$scratch/signature" "$scratch/digest" >"$scratch/gpg-status" 2>"$scratch/gpg-error" || { cat "$scratch/gpg-error" >&2; return 1; }
+  tgpg --batch --status-fd 1 --verify "$scratch/signature" "$scratch/digest" >"$scratch/gpg-status" 2>"$scratch/gpg-error" || { cat "$scratch/gpg-error" >&2; return 1; }
   read -r signing primary < <(awk '$1 == "[GNUPG:]" && $2 == "VALIDSIG" {print $3, $12; exit}' "$scratch/gpg-status")
   [[ -n $signing && -n $primary && ${primary^^} == ${fingerprint^^} ]] || return 1
   mkdir -m 700 "$scratch/keyring"
@@ -51,7 +77,7 @@ verify_signature() {
   embedded=$(GNUPGHOME="$scratch/keyring" gpg --batch --with-colons --fingerprint --list-keys | awk -F: '$1 == "pub" {n++} $1 == "fpr" && !f {f=$10} END {if (n == 1) print f}')
   [[ ${embedded^^} == ${primary^^} ]] || return 1
   # Compare canonical public key exports, including signing subkeys and bindings.
-  gpg --batch --export "$primary" >"$scratch/trusted-key" || return 1
+  tgpg --batch --export "$primary" >"$scratch/trusted-key" || return 1
   GNUPGHOME="$scratch/keyring" gpg --batch --export "$primary" >"$scratch/embedded-key" || return 1
   cmp -s "$scratch/trusted-key" "$scratch/embedded-key"
 }
@@ -65,12 +91,17 @@ smoke() {
 # Authentication is a hard gate: never execute an unauthenticated candidate.
 check sha256 checksum
 [[ $failed == 0 ]] || exit 1
-if [[ $mode == signed ]]; then
+if [[ $mode == signed || $mode == static-signed ]]; then
   check signature-exit signature_exit
   [[ $failed == 0 ]] || exit 1
   check signature-grep signature_grep
   check signature-verify verify_signature
   [[ $failed == 0 ]] || exit 1
+fi
+if [[ $mode == static-signed ]]; then
+  check architecture python3 "$here/appimage-closure.py" --elf "$image" "$arch"
+  check update-info-static update_info_static
+  exit "$failed"
 fi
 check architecture python3 "$here/appimage-closure.py" --elf "$image" "$arch"
 [[ $failed == 0 ]] || exit 1
