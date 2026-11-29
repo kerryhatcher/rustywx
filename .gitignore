@@ -10,3 +10,8 @@ ply-spike/target/
 /docs/research/Investigating the outer spiral tornado mechanism in Typhoon Mujigae
 # Extracted figure images from research PDFs — text .md tracked, images not
 /docs/research/media/
+
+# Sonar / coverage artifacts
+/.scannerwork
+/lcov.info
+/clippy-report.json
