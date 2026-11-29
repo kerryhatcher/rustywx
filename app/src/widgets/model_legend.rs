@@ -396,6 +396,11 @@ mod tests {
     use super::*;
     use ply_engine::math::Dimensions;
 
+    static MONO_FONT: FontAsset = FontAsset::Bytes {
+        file_name: "Inter-Regular.ttf",
+        data: include_bytes!("../../assets/fonts/Inter-Regular.ttf"),
+    };
+
     // Mirrors macroquad's zero-spacing measurement for the bundled legend fonts.
     fn real_measure(
         dyslexic: bool,
@@ -407,6 +412,11 @@ mod tests {
             include_bytes!("../../assets/fonts/Inter-Regular.ttf")
         };
         let regular = fontdue::Font::from_bytes(regular, fontdue::FontSettings::default()).unwrap();
+        let mono = fontdue::Font::from_bytes(
+            include_bytes!("../../assets/fonts/Inter-Regular.ttf") as &[u8],
+            fontdue::FontSettings::default(),
+        )
+        .unwrap();
         let symbols = fontdue::Font::from_bytes(
             include_bytes!("../../assets/fonts/SymbolsNerdFontMono-Regular.ttf") as &[u8],
             fontdue::FontSettings::default(),
@@ -419,6 +429,11 @@ mod tests {
                 .is_some_and(|asset| std::ptr::eq(asset, &SYMBOL_FONT))
             {
                 &symbols
+            } else if config
+                .font_asset
+                .is_some_and(|asset| std::ptr::eq(asset, &MONO_FONT))
+            {
+                &mono
             } else {
                 &regular
             };
@@ -817,7 +832,7 @@ mod tests {
                                 });
                         });
                 } else {
-                    map_slot(ui, loading, 0xFFFFFF, &SYMBOL_FONT, data.as_ref());
+                    map_slot(ui, loading, 0xFFFFFF, &MONO_FONT, data.as_ref());
                 }
                 ui.element()
                     .id("bottom-bar")
@@ -907,15 +922,13 @@ mod tests {
 
     #[test]
     fn measured_layout_tracks_wrap_resize_and_suppression() {
-        for loading in [false, true] {
+        for (dyslexic, loading) in [(false, false), (false, true), (true, false), (true, true)] {
             let mut ply = Ply::<ChartWidget>::new_headless(Dimensions::new(1200.0, 960.0));
-            ply.set_measure_text_function(|text, config| {
-                Dimensions::new(
-                    text.chars().count() as f32 * config.font_size as f32 * 0.5,
-                    config.font_size as f32 * 1.5,
-                )
-            });
-            let k = key(1200.0, 960.0);
+            ply.set_measure_text_function(real_measure(dyslexic, 1.0));
+            let k = ViewKey {
+                dyslexic,
+                ..key(1200.0, 960.0)
+            };
             let (prev, _, cmds, skel1) = frame(&mut ply, k, None, 40.0, loading, false);
             assert!(!has_legend(&cmds));
             let (prev, panel, cmds, skel2) = frame(&mut ply, k, prev, 40.0, loading, false);
@@ -923,6 +936,12 @@ mod tests {
             let panel = panel.unwrap();
             assert!(panel.y >= 48.0 && panel.y + panel.height <= 906.0);
             if loading {
+                assert!(cmds.iter().any(|command| matches!(
+                    &command.config,
+                    RenderCommandConfig::Text(text)
+                        if text.text == "Loading radar data…"
+                            && text.font_asset.is_some_and(|font| std::ptr::eq(font, &MONO_FONT))
+                )));
                 let (a, b) = (skel1.unwrap(), skel2.unwrap());
                 assert_eq!((a.x, a.y, a.width, a.height), (b.x, b.y, b.width, b.height));
             }
@@ -931,7 +950,10 @@ mod tests {
             let (prev, panel, cmds, _) = frame(&mut ply, k, prev, 70.0, loading, false);
             assert!(has_legend(&cmds));
             assert!(panel.unwrap().y >= 78.0);
-            let short = key(1200.0, 480.0);
+            let short = ViewKey {
+                dyslexic,
+                ..key(1200.0, 480.0)
+            };
             ply.set_layout_dimensions(Dimensions::new(short.w, short.h));
             let (prev, _, cmds, _) = frame(&mut ply, short, prev, 40.0, loading, false);
             assert!(!has_legend(&cmds));
@@ -942,7 +964,10 @@ mod tests {
             assert!(!has_legend(&cmds));
             assert!(cmds.iter().any(|c| c.id == Id::new("controls-bar").id));
             assert!(cmds.iter().any(|c| c.id == Id::new("bottom-bar").id));
-            let tiny = key(1200.0, 300.0);
+            let tiny = ViewKey {
+                dyslexic,
+                ..key(1200.0, 300.0)
+            };
             ply.set_layout_dimensions(Dimensions::new(tiny.w, tiny.h));
             let (prev, _, _, _) = frame(&mut ply, tiny, None, 210.0, loading, false);
             assert_eq!(decide(prev, tiny, false), None);

@@ -2107,80 +2107,41 @@ fn draw_model_tracks(
                 draw_line(w[0].0, w[0].1, w[1].0, w[1].1, under, outline);
             }
         }
-        // Dash phase accumulates across this track's whole polyline, in
-        // screen-space pixels, so the pattern doesn't visibly reset at
-        // every forecast point (review S11) — it's reset to 0.0 only once
-        // per track, here, not inside the loop below.
-        let mut dash_phase = 0.0_f32;
-        for (i, w) in pts.windows(2).enumerate() {
+        let segment_color = |i: usize| {
             let start = track.vmax_kt.get(i).copied().flatten();
             let end = track.vmax_kt.get(i + 1).copied().flatten();
             let [r, g, b, a] = adeck_style::segment_rgba(track.group, start, end);
-            let color = MacroquadColor::from_rgba(r, g, b, dim(a));
-            match style.dash {
-                None => {
-                    draw_line(w[0].0, w[0].1, w[1].0, w[1].1, style.width_px, color);
-                }
-                Some(pattern) => {
-                    let seg_len = ((w[1].0 - w[0].0).powi(2) + (w[1].1 - w[0].1).powi(2)).sqrt();
-                    if seg_len <= 0.0 || !seg_len.is_finite() {
-                        continue;
+            MacroquadColor::from_rgba(r, g, b, dim(a))
+        };
+        if let Some(pattern) = style.dash {
+            let rect = adeck_style::ClipRect {
+                x0: -margin,
+                y0: -margin,
+                x1: sw + margin,
+                y1: sh + margin,
+            };
+            let mut last_color = None;
+            adeck_style::for_each_clipped_dash(&pts, pattern, rect, |i, x0, y0, x1, y1| {
+                let color = match last_color {
+                    Some((last_i, color)) if last_i == i => color,
+                    _ => {
+                        let color = segment_color(i);
+                        last_color = Some((i, color));
+                        color
                     }
-                    let dx = (w[1].0 - w[0].0) / seg_len;
-                    let dy = (w[1].1 - w[0].1) / seg_len;
-                    // Clip to the viewport (plus margin) BEFORE dashing: a
-                    // segment thousands of screen pixels long off-screen
-                    // at high zoom must not cost anything beyond this one
-                    // check (review N1). The invisible lead-in and
-                    // trailing portions still advance the dash phase, via
-                    // O(1) modular math rather than a loop, so the
-                    // pattern stays continuous once the track re-enters
-                    // view.
-                    match adeck_style::clip_segment_to_rect(
-                        w[0].0,
-                        w[0].1,
-                        w[1].0,
-                        w[1].1,
-                        -margin,
-                        -margin,
-                        sw + margin,
-                        sh + margin,
-                    ) {
-                        None => {
-                            dash_phase =
-                                adeck_style::advance_dash_phase(pattern, dash_phase, seg_len);
-                        }
-                        Some((t0, t1)) => {
-                            let clip_start = t0 * seg_len;
-                            let clip_end = t1 * seg_len;
-                            let phase_at_start =
-                                adeck_style::advance_dash_phase(pattern, dash_phase, clip_start);
-                            let (spans, phase_after_visible) = adeck_style::dash_steps(
-                                pattern,
-                                phase_at_start,
-                                clip_end - clip_start,
-                            );
-                            let spans = adeck_style::cap_dash_spans(spans, clip_end - clip_start);
-                            for span in spans {
-                                let s = clip_start + span.start;
-                                let e = clip_start + span.end;
-                                draw_line(
-                                    w[0].0 + dx * s,
-                                    w[0].1 + dy * s,
-                                    w[0].0 + dx * e,
-                                    w[0].1 + dy * e,
-                                    style.width_px,
-                                    color,
-                                );
-                            }
-                            dash_phase = adeck_style::advance_dash_phase(
-                                pattern,
-                                phase_after_visible,
-                                seg_len - clip_end,
-                            );
-                        }
-                    }
-                }
+                };
+                draw_line(x0, y0, x1, y1, style.width_px, color);
+            });
+        } else {
+            for (i, w) in pts.windows(2).enumerate() {
+                draw_line(
+                    w[0].0,
+                    w[0].1,
+                    w[1].0,
+                    w[1].1,
+                    style.width_px,
+                    segment_color(i),
+                );
             }
         }
         if style.label
