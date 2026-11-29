@@ -1,4 +1,5 @@
 $ErrorActionPreference = 'Stop'
+if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted') { throw 'This rehearsal requires a GitHub-hosted runner' }
 $binary = Join-Path $env:GITHUB_WORKSPACE 'target/x86_64-pc-windows-msvc/release/rustywx.exe'
 $unsigned = Join-Path $env:RUNNER_TEMP 'wx48-unsigned.exe'
 $altered = Join-Path $env:RUNNER_TEMP 'wx48-altered.exe'
@@ -35,12 +36,12 @@ try {
     $certificate = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=wx48 ephemeral rehearsal' `
         -CertStoreLocation 'Cert:\CurrentUser\My' -KeyExportPolicy NonExportable -HashAlgorithm SHA256
     Write-Host 'Certificate created.'
-    $rootPath = "Cert:\CurrentUser\Root\$($certificate.Thumbprint)"
+    $rootPath = "Cert:\LocalMachine\Root\$($certificate.Thumbprint)"
     [IO.File]::WriteAllBytes($publicCertPath, $certificate.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert))
     Write-Host 'Importing temporary Root trust...'
-    & certutil.exe -user -f -addstore Root $publicCertPath | Out-Null
+    & certutil.exe -f -addstore Root $publicCertPath | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "Root import failed with exit code $LASTEXITCODE" }
-    if (-not (Test-Path -LiteralPath $rootPath)) { throw 'Generated certificate missing from CurrentUser Root' }
+    if (-not (Test-Path -LiteralPath $rootPath)) { throw 'Generated certificate missing from LocalMachine Root' }
     Write-Host 'Temporary Root trust verified.'
 
     Write-Host 'Signing binary...'
@@ -71,12 +72,12 @@ try {
     Write-Host 'Cleaning up temporary certificate and trust...'
     try {
         if ($null -ne $certificate) {
-            $rootPath = "Cert:\CurrentUser\Root\$($certificate.Thumbprint)"
+            $rootPath = "Cert:\LocalMachine\Root\$($certificate.Thumbprint)"
             if (Test-Path -LiteralPath $rootPath) {
-                & certutil.exe -user -f -delstore Root $certificate.Thumbprint | Out-Null
+                & certutil.exe -f -delstore Root $certificate.Thumbprint | Out-Null
                 if ($LASTEXITCODE -ne 0) { throw "Root removal failed with exit code $LASTEXITCODE" }
             }
-            if (Test-Path -LiteralPath $rootPath) { throw 'Generated certificate remains in CurrentUser Root' }
+            if (Test-Path -LiteralPath $rootPath) { throw 'Generated certificate remains in LocalMachine Root' }
         }
     } finally {
         try {
