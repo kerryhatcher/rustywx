@@ -100,10 +100,7 @@ pub fn adeck_net_id(storm_id: &str) -> String {
 /// ply-engine's own request thread collapses it to a plain `String` before
 /// the status code crosses into our `Result<Vec<u8>, String>` (review L4).
 fn is_not_found(error: &str) -> bool {
-    error
-        .strip_prefix("http status: ")
-        .and_then(|s| s.parse::<u16>().ok())
-        == Some(404)
+    error == "http status: 404"
 }
 
 /// Result of polling one request id.
@@ -257,19 +254,14 @@ struct Slot {
     older_cycle_returned: bool,
 }
 
-/// Count a failure for one slot: back off (or use the flat 404 cadence), go
-/// idle, and say whether to toast. `quiet` failures (404, or a parse
-/// failure) never toast and never arm the streak, so they can't suppress a
-/// later genuine failure's toast. `not_found` additionally switches this
-/// slot to the flat retry cadence and the `WaitingForGuidance` status, and
-/// does NOT bump `slot.failures` — a 404 isn't a failure in the backoff
-/// sense (it already gets its own flat cadence instead of backoff), so an
-/// invest that's 404'd for hours must not make the first genuine transport
-/// error afterward jump straight to `BACKOFF_CAP_SECS` as if it were the
-/// Nth consecutive real failure (review N11). `now` is the scheduler's
-/// current monotonic instant (never a wall clock).
+/// Schedule a retry and report whether to toast. A 404 resets the real
+/// failure streak and uses its own quiet, flat retry cadence. Other quiet
+/// failures do not arm the toast latch. `now` is the monotonic scheduler time.
 fn record_failure(slot: &mut Slot, now: Instant, quiet: bool, not_found: bool) -> bool {
-    if !not_found {
+    if not_found {
+        slot.failures = 0;
+        slot.toast_shown_in_streak = false;
+    } else {
         slot.failures = slot.failures.saturating_add(1);
     }
     slot.not_found = not_found;
@@ -849,6 +841,84 @@ mod tests {
     }
 
     #[test]
+    fn a_404_after_real_failures_resets_backoff_and_toast_latch() {
+        let clock = FakeClock::new();
+        let mut f = AdeckFetcher::with_clock(clock.clone());
+        let mut net = FakeNet::default();
+        let active = ids(&["al092026"]);
+        for (i, delay) in [30, 60, 120].into_iter().enumerate() {
+            f.tick(&active, &mut net);
+            net.respond(AL, NetPoll::Done(Err("http status: 500".into())));
+            assert_eq!(f.tick(&active, &mut net).show_toast, i == 0);
+            assert_eq!(f.slots["al092026"].failures, (i + 1) as u32);
+            clock.advance(Duration::from_secs(delay));
+        }
+        f.tick(&active, &mut net);
+        net.respond(AL, NetPoll::Done(Err("http status: 404".into())));
+        assert!(!f.tick(&active, &mut net).show_toast);
+        assert_eq!(f.slots["al092026"].failures, 0);
+        assert!(!f.slots["al092026"].toast_shown_in_streak);
+        assert_eq!(
+            f.status("al092026"),
+            SlotStatus::WaitingForGuidance {
+                in_secs: NOT_FOUND_RETRY_SECS as u32,
+            }
+        );
+        clock.advance(Duration::from_secs_f64(NOT_FOUND_RETRY_SECS));
+        f.tick(&active, &mut net);
+        net.respond(AL, NetPoll::Done(Err("http status: 500".into())));
+        assert!(f.tick(&active, &mut net).show_toast);
+        assert_eq!(
+            f.status("al092026"),
+            SlotStatus::Retrying {
+                in_secs: BACKOFF_BASE_SECS as u32,
+            }
+        );
+    }
+
+    #[test]
+    fn a_404_keeps_older_cycle_flag_until_accepted() {
+        let clock = FakeClock::new();
+        let mut f = AdeckFetcher::with_clock(clock.clone());
+        let mut net = FakeNet::default();
+        let active = ids(&["al092026"]);
+        f.tick(&active, &mut net);
+        net.respond(AL, NetPoll::Done(Ok(vec![0])));
+        f.tick(&active, &mut net);
+        f.take_parse_job(1).unwrap();
+        f.parse_finished(1, ParseResult::RejectedOlder);
+        assert_eq!(f.status("al092026"), SlotStatus::OlderCycleReturned);
+
+        let refresh = Duration::from_secs_f64(REFRESH_SECS + jitter_secs("al092026"));
+        clock.advance(refresh);
+        f.tick(&active, &mut net);
+        net.respond(AL, NetPoll::Done(Err("http status: 404".into())));
+        assert!(!f.tick(&active, &mut net).show_toast);
+        assert!(f.slots["al092026"].older_cycle_returned);
+        assert_eq!(
+            f.status("al092026"),
+            SlotStatus::WaitingForGuidance {
+                in_secs: NOT_FOUND_RETRY_SECS as u32,
+            }
+        );
+
+        clock.advance(Duration::from_secs_f64(NOT_FOUND_RETRY_SECS));
+        f.tick(&active, &mut net);
+        net.respond(AL, NetPoll::Done(Ok(vec![0])));
+        f.tick(&active, &mut net);
+        f.take_parse_job(2).unwrap();
+        f.parse_finished(2, ParseResult::RejectedOlder);
+        assert_eq!(f.status("al092026"), SlotStatus::OlderCycleReturned);
+        clock.advance(refresh);
+        f.tick(&active, &mut net);
+        net.respond(AL, NetPoll::Done(Ok(vec![0])));
+        f.tick(&active, &mut net);
+        f.take_parse_job(3).unwrap();
+        f.parse_finished(3, ParseResult::Accepted);
+        assert_eq!(f.status("al092026"), SlotStatus::Idle);
+    }
+
+    #[test]
     fn deadline_cancels_hung_request_and_retries() {
         let clock = FakeClock::new();
         let mut f = AdeckFetcher::with_clock(clock.clone());
@@ -1239,6 +1309,8 @@ mod tests {
     #[test]
     fn is_not_found_matches_ureqs_exact_status_format_only() {
         assert!(is_not_found("http status: 404"));
+        assert!(!is_not_found("http status: +404"), "a plus-prefixed status");
+        assert!(!is_not_found("http status: 0404"), "a zero-padded status");
         assert!(!is_not_found("http status: 403"), "a different status");
         assert!(!is_not_found("http status: 500"), "a server error");
         assert!(

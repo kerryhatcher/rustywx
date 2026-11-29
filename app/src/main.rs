@@ -3039,7 +3039,7 @@ async fn main() {
                                                     } => {
                                                         ui.text(
                                                             &format!(
-                                                                "No model guidance published yet, checking again in {in_secs} s"
+                                                                "Guidance temporarily unavailable on refresh; showing last cycle, checking again in {in_secs} s"
                                                             ),
                                                             |t| t.font_size(10).color(0x9E9590),
                                                         );
