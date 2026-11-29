@@ -10,10 +10,11 @@ Issue #46. One policy, the same commands locally and in CI.
 | `cargo deny --locked check` (advisories, bans, licenses, sources) | `just deny` | `cargo deny` | yes |
 | `cargo audit` judged against the policy | `just audit` (`just audit-offline` uses the local advisory DB) | `cargo audit` | yes |
 | Target dependency coverage | `just deny` | `cargo deny` | yes |
+| cargo-vet exemption policy and `cargo vet --locked` | `just vet` | `cargo vet` | yes |
 | Script unit tests | `just supply-chain-test` | `cargo deny` | yes |
 
 PR CI and the scheduled scan install the same pinned tools directly with
-`taiki-e/install-action` and run the same commands. There is no
+`taiki-e/install-action` (cargo-vet: see below) and run the same commands. There is no
 `cargo-deny-action`.
 
 ## Tool requirements
@@ -22,10 +23,11 @@ PR CI and the scheduled scan install the same pinned tools directly with
 |---|---|---|
 | `cargo-audit` | 0.22.2 | `ci.yml` audit job, `supply-chain.yml`, `just supply-chain-tools` |
 | `cargo-deny` | 0.20.2 | `ci.yml` deny job, `supply-chain.yml`, `just supply-chain-tools` |
+| `cargo-vet` | 0.10.4, SHA-256 `e367f8ac…cb032` | `.github/actions/install-cargo-vet`, `ci.yml` vet job, `supply-chain.yml`, `just supply-chain-tools` |
 | `python3` | 3.11 or newer (`tomllib`) | run as `python3 -I`; PyYAML is not needed |
 
-`advisory_policy.py audit|deny` check the installed version first and fail on a
-mismatch. `just supply-chain-tools` checks both.
+`advisory_policy.py audit|deny` and `vet_policy.py run` check the installed
+version first and fail on a mismatch. `just supply-chain-tools` checks all three.
 
 ## Fail-closed behaviour
 
@@ -108,5 +110,66 @@ owner=@handle; review-by=YYYY-MM-DDTHH:MM:SSZ; category=unmaintained; <rationale
 
 ## cargo-vet
 
-Not part of this stage. It is a separate stage, with its own pinned tool,
-imports and dated exemptions.
+Stage of issue #46, independent of the advisory stage above.
+
+**Tool.** The official `mozilla/cargo-vet` release v0.10.4 (2026-11-18). It is
+the newest release on GitHub but is not on crates.io (newest there is 0.10.3),
+and the pinned `taiki-e/install-action` only lists 0.10.0. So CI uses the local
+composite action `.github/actions/install-cargo-vet`, which downloads the
+x86_64 Linux release asset over HTTPS and checks a pinned SHA-256 before it
+runs. The digest equals the one GitHub publishes for that asset. That proves
+the bytes did not change after the pin; it is not an independent signature,
+and cargo-vet publishes none. Raising the version means updating the action,
+`VET_VERSION` in `scripts/vet_policy.py` and this page together.
+
+**Store.** `supply-chain/config.toml` is the real locked graph, written by
+`cargo vet init` with `Cargo.lock` unchanged and then `cargo vet prune
+--no-imports` (it dropped only the stale entry for our own crate, which is now
+`audit-as-crates-io = false`). cargo-vet resolves every target of the lock, so
+the Linux, macOS and Windows crates are all in it. `scripts/vet_policy.py`
+fails if sentinel crates of any shipped platform (the list in
+`scripts/check_target_deps.py`) lose their exemption.
+
+**Exemptions are review debt, not reviews.** There are 393, all
+`safe-to-deploy`, and `audits.toml` and `imports.lock` hold nothing: no audit
+was done or implied, nothing is imported from other organizations, and no
+`[[trusted]]` publisher is granted. cargo-vet has no expiry field, so each
+exemption states its debt in `notes`:
+
+```
+owner=@handle; review-by=YYYY-MM-DDTHH:MM:SSZ; <rationale>
+```
+
+All 393 are owned by `@kerryhatcher` and expire at **2027-05-31T00:00:00Z**
+(UTC; invalid from that instant). `scripts/vet_policy.py check` fails on a
+missing or malformed field, a past or more than 190 day away `review-by`, a
+duplicate, an unknown criteria, any `[imports.*]` or `[[trusted.*]]`, a lost
+target sentinel, and a count above `max-exemptions` in
+`supply-chain/policy.toml` (393: it may only shrink; raising it needs an
+owner-reviewed commit). A crate added to `Cargo.lock` without an exemption
+fails `cargo vet --locked` itself, and one added with `cargo vet add-exemption`
+fails the policy until an owner and date are written.
+
+**Renewal.** Replace an expiring exemption by auditing the crate
+(`cargo vet certify`) and removing the entry, or extend `review-by` in a commit
+that states why the crate is still unaudited. A warning appears 30 days before
+expiry; the weekly scan and the PR job both fail after it.
+
+**Where it runs.** `just vet`, the `cargo vet` job in `ci.yml` (not a required
+check) and the weekly `supply-chain.yml` scan, all through
+`python3 -I scripts/vet_policy.py run`, which fails closed if cargo-vet is
+killed, silent or does not print `Vetting Succeeded`.
+
+**Target check.** Besides the sentinel policy, removing the `objc2-core-location`
+(macOS) or `accesskit_windows` (Windows) exemption makes `cargo vet --locked`
+fail ("1 unvetted dependencies"), and `cargo vet suggest` lists `objc2*`,
+`accesskit_macos`, `accesskit_windows` and `accesskit_unix`. So the vet graph
+includes target-specific crates of all four shipped triples.
+
+**Limits.** Hosted runs have not happened. The download was verified on x86_64
+Linux only; the CI action supports only `ubuntu-latest`, and macOS or Windows
+contributors need to install cargo-vet 0.10.4 themselves. `cargo vet suggest
+--locked` panics in 0.10.4 (`src/storage.rs:837`); plain `cargo vet suggest`
+works. Imports are off because none were requested; that keeps the baseline
+fully unaudited and the exemption count high. `supply-chain/config.toml` is
+excluded from `typos` because it holds crate names.

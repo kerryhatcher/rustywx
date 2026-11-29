@@ -1,4 +1,4 @@
-"""Tests for scripts/advisory_policy.py and scripts/check_target_deps.py.
+"""Tests for scripts/advisory_policy.py, check_target_deps.py and vet_policy.py.
 
 Run: python3 -I -m unittest discover -s scripts/tests   (just supply-chain-test)
 """
@@ -24,6 +24,7 @@ def load(name):
 
 ap = load("advisory_policy")
 td = load("check_target_deps")
+vp = load("vet_policy")
 NOW = dt.datetime(2026, 11, 29, tzinfo=dt.timezone.utc)
 GOOD = "owner=@kerryhatcher; review-by=2027-02-28T00:00:00Z; category=unmaintained; rationale long enough to pass."
 
@@ -325,6 +326,100 @@ jobs:
         self.assertTrue(td.problems("aarch64-apple-darwin", {"accesskit_macos"}))
         self.assertTrue(td.problems("x86_64-unknown-linux-gnu", {"accesskit_unix", "accesskit_windows"}))
         self.assertTrue(td.problems("x86_64-pc-windows-msvc", {"accesskit_windows"}))  # windows-sys missing
+
+
+VET_NOTES = "owner=@kerryhatcher; review-by=2027-05-31T00:00:00Z; baseline review debt, not audited."
+
+
+def vet_store(exempt=None, ceiling=None, extra="", notes=VET_NOTES):
+    """Write a throwaway supply-chain store; default has every sentinel crate."""
+    names = exempt if exempt is not None else sorted(set().union(*vp.sentinels().values()))
+    cfg = '[cargo-vet]\nversion = "0.10"\n' + extra
+    for n in names:
+        cfg += f'\n[[exemptions.{n}]]\nversion = "1.0.0"\ncriteria = "safe-to-deploy"\nnotes = "{notes}"\n'
+    d = tempfile.TemporaryDirectory()
+    root = pathlib.Path(d.name)
+    (root / "supply-chain").mkdir()
+    (root / "supply-chain" / "config.toml").write_text(cfg)
+    cap = len(names) if ceiling is None else ceiling
+    (root / "supply-chain" / "policy.toml").write_text(f"max-exemptions = {cap}\n")
+    return d, root
+
+
+class VetPolicyTests(unittest.TestCase):
+    def run_check(self, now=NOW, **kw):
+        d, root = vet_store(**kw)
+        with d:
+            return vp.check(root, now)
+
+    def test_good_store_passes(self):
+        errs, warns, count = self.run_check()
+        self.assertEqual((errs, warns), ([], []))
+        self.assertEqual(count, len(set().union(*vp.sentinels().values())))
+
+    def test_expired_review_by_fails_at_the_instant(self):
+        at = dt.datetime(2027, 5, 31, tzinfo=dt.timezone.utc)
+        self.assertTrue(any("past review-by" in e for e in self.run_check(now=at)[0]))
+        self.assertEqual(self.run_check(now=at - dt.timedelta(seconds=1))[0], [])
+
+    def test_review_by_beyond_horizon_fails(self):
+        early = dt.datetime(2026, 10, 1, tzinfo=dt.timezone.utc)
+        self.assertTrue(any("days ahead" in e for e in self.run_check(now=early)[0]))
+
+    def test_warns_inside_window(self):
+        soon = dt.datetime(2027, 5, 15, tzinfo=dt.timezone.utc)
+        errs, warns, _ = self.run_check(now=soon)
+        self.assertEqual(errs, [])
+        self.assertEqual(len(warns), 1)
+
+    def test_missing_or_bad_notes_fail(self):
+        for notes in ("", "owner=@kerryhatcher; a rationale that is long enough",
+                      "review-by=2027-05-31T00:00:00Z; no owner but a long rationale",
+                      "owner=kerry; review-by=2027-05-31T00:00:00Z; handle lacks the at sign",
+                      "owner=@kerryhatcher; review-by=2027-05-31; date lacks UTC time of day",
+                      "owner=@kerryhatcher; review-by=2027-05-31T00:00:00Z; short"):
+            with self.subTest(notes=notes):
+                self.assertTrue(self.run_check(notes=notes)[0])
+
+    def test_growth_past_ceiling_fails(self):
+        self.assertTrue(any("max-exemptions" in e for e in self.run_check(ceiling=1)[0]))
+
+    def test_imports_and_trust_are_rejected(self):
+        for extra in ('\n[imports.mozilla]\nurl = "https://example.invalid/audits.toml"\n',
+                      '\n[[trusted.serde]]\ncriteria = "safe-to-deploy"\nuser-id = 1\nstart = "2026-01-01"\nend = "2026-12-01"\n'):
+            with self.subTest(extra=extra):
+                self.assertTrue(any("not allowed" in e for e in self.run_check(extra=extra)[0]))
+
+    def test_missing_target_sentinel_fails(self):
+        names = sorted(set().union(*vp.sentinels().values()) - {"objc2-core-location"})
+        self.assertTrue(any("objc2-core-location" in e for e in self.run_check(exempt=names)[0]))
+
+    def test_bad_criteria_and_duplicates_fail(self):
+        d, root = vet_store()
+        with d:
+            cfg = root / "supply-chain" / "config.toml"
+            cfg.write_text(cfg.read_text() + f'\n[[exemptions.accesskit_unix]]\nversion = "1.0.0"\ncriteria = "safe-to-everything"\nnotes = "{VET_NOTES}"\n')
+            errs = vp.check(root, NOW)[0]
+        self.assertTrue(any("duplicate" in e for e in errs))
+        self.assertTrue(any("criteria" in e for e in errs))
+
+    def test_unreadable_store_fails(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertTrue(vp.check(pathlib.Path(d), NOW)[0])
+
+    def test_committed_store_passes_today_and_expires(self):
+        errs, _, count = vp.check(vp.ROOT, NOW)
+        self.assertEqual(errs, [])
+        self.assertGreater(count, 0)
+        self.assertTrue(vp.check(vp.ROOT, dt.datetime(2027, 6, 1, tzinfo=dt.timezone.utc))[0])
+
+    def test_run_vet_fails_closed(self):
+        def fake(rc, out=""):
+            return mock.Mock(returncode=rc, stdout=out, stderr="")
+        for proc, ok in ((fake(0, "Vetting Succeeded (1 exempted)\n"), True), (fake(255, "Vetting Failed!\n"), False),
+                         (fake(0, ""), False), (fake(0, "all fine\n"), False), (fake(-15, ""), False)):
+            with self.subTest(rc=proc.returncode, out=proc.stdout), mock.patch.object(vp.subprocess, "run", return_value=proc):
+                self.assertEqual(vp.run_vet([]) == [], ok)
 
 
 if __name__ == "__main__":

@@ -39,9 +39,10 @@ test-doc:
 # category). The wrapper judges `cargo audit` against it and fails closed.
 # CI and the scheduled scan run these same recipes' commands.
 # Pinned tools (same pins as ci.yml and supply-chain.yml): cargo-audit 0.22.2,
-# cargo-deny 0.20.2, python3 >= 3.11 (tomllib). `just supply-chain-tools` checks them.
+# cargo-deny 0.20.2, cargo-vet 0.10.4, python3 >= 3.11 (tomllib). `just supply-chain-tools` checks them.
 supply-chain-tools:
     python3 -I scripts/advisory_policy.py tools
+    python3 -I scripts/vet_policy.py tools
 
 audit:
     python3 -I scripts/advisory_policy.py audit
@@ -52,6 +53,10 @@ audit-offline:
 deny:
     python3 -I scripts/advisory_policy.py deny
     python3 -I scripts/check_target_deps.py
+
+# cargo-vet: exemption policy (owner, UTC review-by, ceiling), then `cargo vet --locked`.
+vet:
+    python3 -I scripts/vet_policy.py run
 
 supply-chain-test:
     python3 -I -m unittest discover -s scripts/tests
@@ -85,7 +90,7 @@ pre-commit-install:
     pre-commit install --hook-type pre-push
 
 # ── Full CI suite (all checks in order) ─────────────────────────
-ci: fmt lint check test audit deny supply-chain-test gitleaks typos
+ci: fmt lint check test audit deny vet supply-chain-test gitleaks typos
     @echo ""
     @echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
     @echo "  All CI checks passed ✓"
