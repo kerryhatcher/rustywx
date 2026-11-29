@@ -43,7 +43,7 @@ release-evidence-test:
 # into a private root, e.g. `cargo install --locked --root DIR cargo-cyclonedx@0.5.7`.
 # Example: just release-sbom x86_64-unknown-linux-gnu 0.11.0 rustywx-0.11.0-x86_64-unknown-linux-gnu.tar.gz $(git rev-parse HEAD) out.cdx.json
 release-sbom target version subject source_sha out:
-    python3 -I scripts/release_sbom.py generate --root . --target {{target}} --version {{version}} --subject {{subject}} --source-sha {{source_sha}} --out {{out}}
+    python3 -I scripts/release_sbom.py generate --root . --target {{quote(target)}} --version {{quote(version)}} --subject {{quote(subject)}} --source-sha {{quote(source_sha)}} --out {{quote(out)}}
 
 # ── Security ────────────────────────────────────────────────────
 audit:

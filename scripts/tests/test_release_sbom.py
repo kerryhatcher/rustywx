@@ -91,6 +91,22 @@ class StampTests(unittest.TestCase):
         raw["metadata"]["component"]["description"] = f"built in {self.repo}"
         self.fails("build path appears", raw=raw)
 
+    def test_duplicate_reference_outside_components_rejected(self):
+        raw = self._rooted()
+        raw["services"] = [{"name": "duplicate", "bom-ref": SERDE}]
+        self.fails("duplicate bom-ref", raw=raw)
+
+    def test_dangling_output_symlink_remains_untouched(self):
+        target = self.out.with_name("should-not-exist.json")
+        try:
+            self.out.symlink_to(target)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlink creation unavailable")
+        with self.assertRaises(FileExistsError):
+            self.stamp(raw=self._rooted())
+        self.assertTrue(self.out.is_symlink())
+        self.assertFalse(target.exists())
+
     def test_negatives(self):
         def tool(v):
             def f(d):
@@ -133,7 +149,7 @@ class SourceTests(unittest.TestCase):
             (root / "Cargo.lock").write_bytes(b"lock\n")
             subprocess.run(["git", "add", "Cargo.lock"], cwd=root, check=True)
             subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
-                            "commit", "-qm", "fixture"], cwd=root, check=True)
+                            "-c", "commit.gpgsign=false", "commit", "-qm", "fixture"], cwd=root, check=True)
             sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
             rs.check_source(root, sha, b"lock\n")
             with self.assertRaisesRegex(rs.Fail, "Git HEAD"):

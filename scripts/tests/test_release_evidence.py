@@ -350,6 +350,10 @@ class BuildNegatives(Base):
                 "other symlink": ([(exe, R, 0o755, b"bin"), (f"{stem}/l", S, 0o777, b"")], "non-regular"),
                 "exe is dir": ([(exe, D, 0o755, b"")], "non-regular" if name == zp else "not a non-empty"),
                 "empty exe": ([(exe, R, 0o755, b"")], "not a non-empty"),
+                "file as parent": (
+                    [(exe, R, 0o755, b"bin"), (f"{exe}/extra", R, 0o644, b"x")],
+                    "both a file and a parent directory",
+                ),
                 "no exe": ([(f"{stem}/other", R, 0o755, b"bin")], "archive lacks"),
             }
             if name == tar:

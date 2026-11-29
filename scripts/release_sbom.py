@@ -119,10 +119,21 @@ def stamp(raw, *, root, lock, graph, target, version, subject, source_sha, out):
     need(got == graph, "SBOM components differ from the locked graph: only in SBOM "
          f"{sorted(got - graph)[:5]}, only in lock graph {sorted(graph - got)[:5]}")
 
-    doc = json.dumps(raw)
     base = str(root)
-    need(base not in doc.replace(f"file://{base}", ""), "build path appears outside bom-refs/purls")
-    doc = json.loads(doc.replace(f"file://{base}", "file://."))
+
+    def portable(value, field=None):
+        if isinstance(value, dict):
+            need(all(base not in key for key in value), "build path appears in a JSON key")
+            return {key: portable(item, key) for key, item in value.items()}
+        if isinstance(value, list):
+            return [portable(item, field) for item in value]
+        if isinstance(value, str):
+            if field in {"bom-ref", "purl", "ref", "dependsOn", "provides"}:
+                value = value.replace(f"file://{base}", "file://.")
+            need(base not in value, "build path appears outside recognised SBOM references")
+        return value
+
+    doc = portable(raw)
 
     subject_sha = hashlib.sha256(subject.read_bytes()).hexdigest()
     lock_sha = hashlib.sha256((root / "Cargo.lock").read_bytes()).hexdigest()
@@ -130,7 +141,8 @@ def stamp(raw, *, root, lock, graph, target, version, subject, source_sha, out):
              "rustywx:source-sha": source_sha, "rustywx:cargo-lock-sha256": lock_sha}
     doc["metadata"]["properties"] = [p for p in doc["metadata"].get("properties", []) if not p["name"].startswith("rustywx:")] \
         + [{"name": k, "value": v} for k, v in sorted(bound.items())]
-    out.write_bytes(RE.canonical(doc))
+    with out.open("xb") as output:
+        output.write(RE.canonical(doc))
     row = {"name": out.name, "target": target, "sbom_of": subject.name}
     try:
         RE.check_sbom(out, row, version, TOOL, subject_sha, source_sha, lock_sha)
@@ -154,7 +166,7 @@ def cmd_generate(a):
     need(TARGET_RE.match(a.target), f"bad target {a.target!r}")
     need(RE.VERSION_RE.match(a.version) and RE.HEX40.match(a.source_sha), "bad --version or --source-sha")
     RE.regular(subject, "subject")
-    need(not out.exists(), f"refusing to overwrite {out}")
+    need(not out.exists() and not out.is_symlink(), f"refusing to overwrite {out}")
     lock_path = root / "Cargo.lock"
     before = lock_path.read_bytes()
     check_source(root, a.source_sha, before)
@@ -163,7 +175,7 @@ def cmd_generate(a):
     graph = locked_graph(root, a.target)
     lock = lock_checksums(lock_path)
     tmp = root / "app" / "release-sbom-raw.json"
-    need(not tmp.exists(), f"stale {tmp}")
+    need(not tmp.exists() and not tmp.is_symlink(), f"stale {tmp}")
     try:
         run(["cargo", "cyclonedx", "--manifest-path", str(root / "app" / "Cargo.toml"), "--format", "json", "--target", a.target,
              "--spec-version", SPEC, "--override-filename", "release-sbom-raw"], root, "cargo cyclonedx")

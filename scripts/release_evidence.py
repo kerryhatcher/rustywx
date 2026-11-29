@@ -189,6 +189,10 @@ def load_manifest(path, version):
         need(subj["name"] in (stem + ".tar.gz", stem + ".zip", stem), f"{r['name']}: name does not match its subject {subj['name']}")
     need(sum(r["kind"] == "sbom" for r in rows) == N_SBOMS, f"manifest must list exactly {N_SBOMS} SBOMs")
     for r in rows:
+        if r["kind"] == "appimage-sha256":
+            image = by_name.get(r["name"].removesuffix(".sha256"))
+            need(image is not None and image["job"] == r["job"],
+                 f"{r['name']}: no matching AppImage in the build job")
         if r["kind"] == "appimage":
             need(r["name"] + ".cdx.json" in by_name, f"{r['name']}: no SBOM")
         if r["kind"] == "archive":
@@ -271,16 +275,20 @@ def check_archive(path, row, version):
     stem = re.sub(r"\.(tar\.gz|zip)$", "", what)
     exe = "rustywx.exe" if is_zip else "rustywx"
     want = f"{stem}/{exe}"
-    seen, exe_ok = set(), False
+    seen, regular_files, exe_ok = set(), set(), False
     try:
         if is_zip:
             with zipfile.ZipFile(path) as z:
-                need(z.testzip() is None, f"{what}: corrupt zip member")
                 for i in z.infolist():
                     key = safe_member(i.filename, stem, what)
                     need(key not in seen, f"{what}: duplicate member {key}")
                     seen.add(key)
                     need(not i.flag_bits & 0x1, f"{what}: encrypted member {key}")
+                    need(not i.flag_bits & 0x60, f"{what}: unsupported ZIP member flags for {key}")
+                    need(i.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED),
+                         f"{what}: unsupported ZIP compression for {key}")
+                    if not i.is_dir():
+                        regular_files.add(key)
                     unix = i.external_attr >> 16 if i.create_system == 3 else 0
                     if unix:
                         kind = stat.S_IFMT(unix)
@@ -288,6 +296,7 @@ def check_archive(path, row, version):
                     if key == want:
                         need(not i.is_dir() and i.file_size > 0, f"{what}: {want} is not a non-empty regular file")
                         exe_ok = True
+                need(z.testzip() is None, f"{what}: corrupt zip member")
         else:
             check_gzip(path, what)
             with tarfile.open(path, "r:gz") as t:
@@ -296,11 +305,16 @@ def check_archive(path, row, version):
                     need(key not in seen, f"{what}: duplicate member {key}")
                     seen.add(key)
                     need(m.isreg() or m.isdir(), f"{what}: non-regular member {key}")
+                    if m.isreg():
+                        regular_files.add(key)
                     if key == want:
                         need(m.isreg() and m.size > 0 and m.mode & 0o111, f"{what}: {want} is not a non-empty executable regular file")
                         exe_ok = True
-    except (tarfile.TarError, zipfile.BadZipFile, OSError, EOFError, zlib.error) as e:
+    except (tarfile.TarError, zipfile.BadZipFile, OSError, EOFError, UnicodeError, zlib.error) as e:
         raise Fail(f"{what}: unreadable archive ({e})") from None
+    for key in seen:
+        for parent in pathlib.PurePosixPath(key).parents:
+            need(str(parent) not in regular_files, f"{what}: member {parent} is both a file and a parent directory")
     need(exe_ok, f"{what}: archive lacks {want}")
 
 
@@ -369,6 +383,20 @@ def check_cdx_dependencies(deps, refs, root_ref, name):
     need(root_ref in seen, f"{name}: dependencies has no entry for the root component")
 
 
+def check_unique_bom_refs(doc, name):
+    refs, pending = set(), [doc]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, dict):
+            if "bom-ref" in node:
+                ref = str_field(node, "bom-ref", name)
+                need(ref not in refs, f"{name}: duplicate bom-ref {ref}")
+                refs.add(ref)
+            pending.extend(node.values())
+        elif isinstance(node, list):
+            pending.extend(node)
+
+
 def check_sbom(path, row, version, sbom_tool, subject_sha, source_sha, lock_sha):
     """Structural checks of the contract below. NOT full CycloneDX schema validation:
     no official CycloneDX validator or JSON Schema is run here, so a pass does not
@@ -379,6 +407,7 @@ def check_sbom(path, row, version, sbom_tool, subject_sha, source_sha, lock_sha)
     spec = doc.get("specVersion")
     need(isinstance(spec, str) and spec in CDX_SPECS, f"{name}: specVersion {spec!r} is not one of {sorted(CDX_SPECS)}")
     types = CDX_SPECS[spec]
+    check_unique_bom_refs(doc, name)
     need(set(doc) <= CDX_ROOT_KEYS, f"{name}: unknown top-level key {sorted(set(doc) - CDX_ROOT_KEYS)}")
     if "serialNumber" in doc:
         need(isinstance(doc["serialNumber"], str) and SERIAL_RE.match(doc["serialNumber"]), f"{name}: invalid serialNumber")
