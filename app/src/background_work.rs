@@ -9,7 +9,6 @@ use crate::borders::{self, Ring};
 use crate::model::{Product, SweepData};
 use crate::nhc::{self, StormMeta};
 use crate::scope::{self, QcConfig, QcReport};
-use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
@@ -156,10 +155,10 @@ pub enum ParsePayload {
     Alerts(String),
     NhcMetadata {
         storms: String,
-        gis_cone: Option<String>,
-        gis_track: Option<String>,
-        gis_points: Option<String>,
-        gis_ww: Option<String>,
+        gis_cone: nhc::GisPhase1,
+        gis_track: nhc::GisPhase1,
+        gis_points: nhc::GisPhase1,
+        gis_ww: nhc::GisPhase1,
     },
     /// One whole NHC phase-two batch: raw KMZ and GIS bytes with provenance.
     NhcPhase2(Arc<nhc::NhcPhase2Input>),
@@ -181,7 +180,7 @@ impl ParsePayload {
         }
     }
 
-    fn payload_size(&self) -> usize {
+    pub(crate) fn payload_size(&self) -> usize {
         match self {
             Self::Borders {
                 states,
@@ -196,11 +195,11 @@ impl ParsePayload {
                 gis_points,
                 gis_ww,
             } => {
-                storms.len()
-                    + gis_cone.as_ref().map_or(0, String::len)
-                    + gis_track.as_ref().map_or(0, String::len)
-                    + gis_points.as_ref().map_or(0, String::len)
-                    + gis_ww.as_ref().map_or(0, String::len)
+                let body = |g: &nhc::GisPhase1| match g {
+                    nhc::GisPhase1::Body(body) => body.len(),
+                    _ => 0,
+                };
+                storms.len() + body(gis_cone) + body(gis_track) + body(gis_points) + body(gis_ww)
             }
             Self::NhcPhase2(input) => {
                 let gis: usize = input
@@ -231,17 +230,17 @@ pub struct ParseRequest {
 
 pub struct NhcMetadata {
     pub metas: Vec<StormMeta>,
-    pub gis_cone: Option<Value>,
-    pub gis_track: Option<Value>,
-    pub gis_points: Option<Value>,
-    pub gis_ww: Option<Value>,
+    pub gis_cone: nhc::GisMeta,
+    pub gis_track: nhc::GisMeta,
+    pub gis_points: nhc::GisMeta,
+    pub gis_ww: nhc::GisMeta,
 }
 
 pub enum ParsedData {
     Borders(Vec<Ring>),
     Alerts(Vec<Alert>),
     NhcMetadata(NhcMetadata),
-    NhcPhase2(nhc::NhcPhase2Output),
+    NhcPhase2(Box<nhc::NhcPhase2Output>),
     ADeck(crate::adeck::StormGuidance),
 }
 
@@ -614,8 +613,19 @@ pub(crate) fn parse(payload: ParsePayload) -> Result<ParsedData, String> {
             gis_points,
             gis_ww,
         } => {
-            let parse_gis =
-                |body: Option<String>| body.and_then(|body| nhc::parse_gis_layer(&body).ok());
+            // A body that is not a FeatureCollection is a settled failure. It
+            // is never refetched or parsed a second time on the frame.
+            let parse_gis = |g: nhc::GisPhase1| match g {
+                nhc::GisPhase1::Body(body) => match nhc::parse_gis_layer(&body)
+                    .map_err(|e| format!("{e:#}"))
+                    .and_then(nhc::gis_feature_collection)
+                {
+                    Ok(value) => nhc::GisMeta::Parsed(value),
+                    Err(why) => nhc::GisMeta::Settled(nhc::LayerMiss::Failed(why)),
+                },
+                nhc::GisPhase1::Settled(miss) => nhc::GisMeta::Settled(miss),
+                nhc::GisPhase1::NotSettled => nhc::GisMeta::NotSettled,
+            };
             nhc::parse_current_storms(&storms)
                 .map(|metas| {
                     ParsedData::NhcMetadata(NhcMetadata {
@@ -628,7 +638,9 @@ pub(crate) fn parse(payload: ParsePayload) -> Result<ParsedData, String> {
                 })
                 .map_err(|e| format!("{e:#}"))
         }
-        ParsePayload::NhcPhase2(input) => Ok(ParsedData::NhcPhase2(nhc::parse_phase2(&input))),
+        ParsePayload::NhcPhase2(input) => {
+            Ok(ParsedData::NhcPhase2(Box::new(nhc::parse_phase2(&input))))
+        }
         ParsePayload::ADeck { storm_id, gz } => {
             crate::adeck::guidance_from_gzip(&storm_id, &gz, chrono::Utc::now().timestamp())
                 .map(ParsedData::ADeck)
@@ -933,6 +945,29 @@ mod tests {
             advisory: Some("5".into()),
             issued: Some("2026-09-01T15:00:00Z".into()),
         }
+    }
+
+    #[test]
+    fn metadata_parse_keeps_each_gis_outcome_typed() {
+        let Ok(ParsedData::NhcMetadata(meta)) = parse(ParsePayload::NhcMetadata {
+            storms: r#"{"activeStorms":[]}"#.into(),
+            gis_cone: nhc::GisPhase1::Body(r#"{"type":"FeatureCollection","features":[]}"#.into()),
+            gis_track: nhc::GisPhase1::Body(r#"{"error":{"code":400}}"#.into()),
+            gis_points: nhc::GisPhase1::Settled(nhc::LayerMiss::NotFound),
+            gis_ww: nhc::GisPhase1::NotSettled,
+        }) else {
+            panic!("metadata parse failed");
+        };
+        assert!(matches!(meta.gis_cone, nhc::GisMeta::Parsed(_)));
+        assert!(matches!(
+            meta.gis_track,
+            nhc::GisMeta::Settled(nhc::LayerMiss::Failed(_))
+        ));
+        assert!(matches!(
+            meta.gis_points,
+            nhc::GisMeta::Settled(nhc::LayerMiss::NotFound)
+        ));
+        assert!(matches!(meta.gis_ww, nhc::GisMeta::NotSettled));
     }
 
     #[test]

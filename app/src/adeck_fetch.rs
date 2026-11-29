@@ -104,9 +104,7 @@ pub fn adeck_net_id(storm_id: &str) -> String {
 /// response as an `Err` before `PlyNet` ever sees a `Response`, and
 /// ply-engine's own request thread collapses it to a plain `String` before
 /// the status code crosses into our `Result<Vec<u8>, String>` (review L4).
-fn is_not_found(error: &str) -> bool {
-    error == "http status: 404"
-}
+use crate::net_port::is_http_not_found as is_not_found;
 
 pub use crate::net_port::{NetPoll, NetPort, PlyNet};
 

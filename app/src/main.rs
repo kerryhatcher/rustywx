@@ -1187,6 +1187,15 @@ async fn main() {
                 parsed.generation,
                 parsed.elapsed.as_millis()
             );
+            // NHC metadata and phase-two results, and their current errors,
+            // go through the one shared apply; everything else falls through.
+            let parsed = match parse_frame.apply_nhc(&mut state.nhc_fetch, &mut ply_net, parsed) {
+                Ok(fx) => {
+                    apply_frame_effects(&mut state, now, fx);
+                    continue;
+                }
+                Err(parsed) => parsed,
+            };
             match parsed.result {
                 Ok(ParsedData::Borders(rings)) if parse_frame.claim_borders(parsed.generation) => {
                     borders::save_cached(&state.cache.storage(), &rings);
@@ -1210,23 +1219,6 @@ async fn main() {
                     );
                     state.alerts = alerts_list;
                     state.alerts_loaded = true;
-                }
-                Ok(ParsedData::NhcMetadata(metadata))
-                    if parse_frame.claim_nhc(parsed.generation) =>
-                {
-                    eprintln!(
-                        "startup phase=nhc_metadata_parse generation={} storms={} elapsed_ms={}",
-                        parsed.generation,
-                        metadata.metas.len(),
-                        parsed.elapsed.as_millis()
-                    );
-                    state.nhc_fetch.accept_metadata(
-                        metadata.metas,
-                        metadata.gis_cone,
-                        metadata.gis_track,
-                        metadata.gis_points,
-                        metadata.gis_ww,
-                    );
                 }
                 Ok(ParsedData::ADeck(guidance)) => {
                     let fetched_at_unix = chrono::Utc::now().timestamp();
@@ -1305,11 +1297,7 @@ async fn main() {
                 Err(error) => {
                     let borders_current = parse_frame.claim_borders(parsed.generation);
                     let alerts_current = parse_frame.claim_alerts(parsed.generation);
-                    let nhc_current = parse_frame.claim_nhc(parsed.generation);
-                    let current = borders_current || alerts_current || nhc_current;
-                    if nhc_current {
-                        state.nhc_fetch.reject_metadata(error.clone());
-                    }
+                    let current = borders_current || alerts_current;
                     if current {
                         eprintln!(
                             "Warning: background parse failed generation={}: {error}",
@@ -1391,7 +1379,8 @@ async fn main() {
         apply_frame_effects(&mut state, now, nhc_fx);
         if let Some(result) = nhc_result {
             match result {
-                Ok(nhc::NhcPoll::Metadata(_)) => {}
+                // `nhc_step` never returns these: it parks and admits them.
+                Ok(nhc::NhcPoll::Metadata(_) | nhc::NhcPoll::Phase2(_)) => {}
                 Ok(nhc::NhcPoll::Complete(mut bundle)) => {
                     // Queue owned bytes; decode happens off-thread and uploads
                     // are deterministically limited to one per frame below.
@@ -1417,7 +1406,7 @@ async fn main() {
                     if state.nhc_selected_storm >= storm_count && storm_count > 0 {
                         state.nhc_selected_storm = 0;
                     }
-                    state.nhc_bundle = Some(bundle);
+                    nhc::install_bundle(&mut state.nhc_bundle, bundle);
                 }
                 Err(e) => {
                     eprintln!("Warning: NHC fetch failed: {e:#}");

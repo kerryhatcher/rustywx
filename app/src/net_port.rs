@@ -1,5 +1,12 @@
 //! Shared transport for fixed-id HTTP requests.
 
+/// True only for ureq's exact 404 text. ply-engine collapses the status to a
+/// string before `PlyNet` sees it, so a looser substring match could misread
+/// any URL or body that happens to contain "404".
+pub(crate) fn is_http_not_found(error: &str) -> bool {
+    error == "http status: 404"
+}
+
 #[derive(Clone)]
 pub enum NetPoll {
     Pending,
