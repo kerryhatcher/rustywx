@@ -117,7 +117,7 @@ pub(crate) trait Clock {
     fn now(&self) -> Instant;
 }
 
-struct SystemClock;
+pub(crate) struct SystemClock;
 
 impl Clock for SystemClock {
     fn now(&self) -> Instant {
