@@ -35,3 +35,8 @@ rustywx fetches data over the network from public NOAA/NWS/NHC endpoints and the
 public `unidata-nexrad-level2` S3 bucket. It requires no credentials and stores
 no secrets. Reports involving parsing untrusted network responses (malformed
 Level II volumes, alert/tropical feeds) are in scope and especially welcome.
+
+## Dependency Checks
+
+Advisory exceptions, scan schedule and Dependabot policy are in
+[docs/supply-chain.md](docs/supply-chain.md).

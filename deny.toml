@@ -10,27 +10,23 @@ targets = [
 ]
 
 [advisories]
+# Fail closed on every informational category, not just the defaults.
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+# The ONLY advisory exception list. scripts/advisory_policy.py generates the
+# cargo-audit policy from it, so nothing else (Justfile, CI, pre-commit,
+# .cargo/audit.toml) may carry its own copy.
+# reason format (parsed, validated and expiry-checked by the script):
+#   owner=@handle; review-by=YYYY-MM-DDTHH:MM:SSZ; category=unmaintained; <why>
+# review-by is UTC; the exception is invalid from that instant. Renewal needs a
+# commit that re-states the rationale against the then-current lockfile.
 ignore = [
-    # ttf-parser 0.21.1 is unmaintained; transitive via ply-engine
-    # → macroquad-ply → fontdue. No fix available upstream until ply-engine
-    # updates its font rendering backend. Pinned in fontdue 0.9.3.
-    "RUSTSEC-2026-0192",
-    # zbus_names, zvariant, and zvariant_derive are unmaintained. All three
-    # are transitive via ply-engine → accesskit_unix → zbus, the Linux
-    # accessibility (AT-SPI) backend — not reachable on the macOS/Windows
-    # builds this app actually ships, and not a direct dependency we can
-    # swap out. Bumped to the latest available versions (zbus_names
-    # 4.3.5, zvariant/zvariant_derive 5.15.1); the advisories are against
-    # the crates' maintenance status, not a specific version, so no bump
-    # clears them.
-    "RUSTSEC-2026-0370",
-    "RUSTSEC-2026-0371",
-    "RUSTSEC-2026-0372",
-    # chrono is flagged unmaintained, all versions affected, no safe upgrade.
-    # It is a direct dependency and also pulled in by nexrad-data and
-    # nexrad-decode, so it cannot be swapped out quickly. Migrating to jiff
-    # or time is tracked separately; revisit when the nexrad crates move.
-    "RUSTSEC-2026-0543",
+    { id = "RUSTSEC-2026-0192", reason = "owner=@kerryhatcher; review-by=2027-02-28T00:00:00Z; category=unmaintained; ttf-parser 0.21.1 via ply-engine -> macroquad-ply -> fontdue 0.9.3, also held by our own fontdue =0.9.3 dev-dependency pin. Present in every shipped target. Revisit on a fontdue or macroquad-ply release." },
+    { id = "RUSTSEC-2026-0370", reason = "owner=@kerryhatcher; review-by=2027-02-28T00:00:00Z; category=unmaintained; zvariant 5.15.1 via ply-engine -> accesskit_unix 0.20 -> zbus 5.18 (AT-SPI). Linux only, but both Linux release artifacts (x86_64 and aarch64) ship it. Revisit on an accesskit_unix or zbus release." },
+    { id = "RUSTSEC-2026-0371", reason = "owner=@kerryhatcher; review-by=2027-02-28T00:00:00Z; category=unmaintained; zbus_names 4.3.5, same path and Linux-only scope as RUSTSEC-2026-0370. Revisit on an accesskit_unix or zbus release." },
+    { id = "RUSTSEC-2026-0372", reason = "owner=@kerryhatcher; review-by=2027-02-28T00:00:00Z; category=unmaintained; zvariant_derive 5.15.1, same path and Linux-only scope as RUSTSEC-2026-0370. Revisit on an accesskit_unix or zbus release." },
+    { id = "RUSTSEC-2026-0543", reason = "owner=@kerryhatcher; review-by=2027-02-28T00:00:00Z; category=unmaintained; chrono 0.4.45, a direct dependency and also required by nexrad-data and nexrad-decode (all targets). No migration issue exists yet; the owner must open one for the jiff or time move. Revisit on a nexrad release." },
 ]
 
 [licenses]

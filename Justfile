@@ -35,19 +35,22 @@ test-doc:
     cargo test --doc
 
 # ── Security ────────────────────────────────────────────────────
+# deny.toml holds the only advisory exception list (owner, UTC review-by,
+# category). The wrapper judges `cargo audit` against it and fails closed.
+# CI and the scheduled scan run these same recipes' commands.
 audit:
-    # RUSTSEC-2026-0192: ttf-parser 0.21.1 unmaintained, transitive via
-    # ply-engine -> macroquad-ply -> fontdue. No upstream fix available.
-    # RUSTSEC-2026-0370/0371/0372: zvariant/zbus_names/zvariant_derive
-    # unmaintained, transitive via ply-engine -> accesskit_unix -> zbus
-    # (Linux AT-SPI accessibility backend).
-    # RUSTSEC-2026-0543: chrono unmaintained (direct + nexrad crates).
-    # See deny.toml for the full rationale; kept in sync with it and CI's
-    # audit job here.
-    cargo audit --ignore RUSTSEC-2026-0192 --ignore RUSTSEC-2026-0370 --ignore RUSTSEC-2026-0371 --ignore RUSTSEC-2026-0372 --ignore RUSTSEC-2026-0543
+    python3 -I scripts/advisory_policy.py audit
+
+audit-offline:
+    python3 -I scripts/advisory_policy.py audit -- --no-fetch --stale
 
 deny:
-    cargo deny check
+    python3 -I scripts/advisory_policy.py check
+    cargo deny --locked check
+    python3 -I scripts/check_target_deps.py
+
+supply-chain-test:
+    python3 -I -m unittest discover -s scripts/tests
 
 # ── Secrets detection ───────────────────────────────────────────
 gitleaks:
@@ -78,7 +81,7 @@ pre-commit-install:
     pre-commit install --hook-type pre-push
 
 # ── Full CI suite (all checks in order) ─────────────────────────
-ci: fmt lint check test audit deny gitleaks typos
+ci: fmt lint check test audit deny supply-chain-test gitleaks typos
     @echo ""
     @echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
     @echo "  All CI checks passed ✓"

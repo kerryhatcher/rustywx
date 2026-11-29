@@ -82,12 +82,8 @@ repos:
     hooks:
       - id: cargo-audit
         name: cargo audit
-        # Ignores kept in sync with the Justfile's `audit` recipe and CI's
-        # audit job (RUSTSEC-2026-0192: ttf-parser, unmaintained; 0370/0371/
-        # 0372: zvariant/zbus_names/zvariant_derive, unmaintained, Linux
-        # AT-SPI accessibility backend; 0543: chrono, unmaintained — see
-        # deny.toml for the full rationale).
-        entry: cargo-audit audit --ignore RUSTSEC-2026-0192 --ignore RUSTSEC-2026-0370 --ignore RUSTSEC-2026-0371 --ignore RUSTSEC-2026-0372 --ignore RUSTSEC-2026-0543
+        # Exceptions live only in deny.toml; the script generates the policy.
+        entry: python3 -I scripts/advisory_policy.py audit
         language: system
         types: [rust]
         pass_filenames: false
@@ -97,7 +93,7 @@ repos:
     hooks:
       - id: cargo-deny
         name: cargo deny check
-        entry: cargo-deny check
+        entry: cargo-deny --locked check
         language: system
         types: [rust]
         pass_filenames: false
