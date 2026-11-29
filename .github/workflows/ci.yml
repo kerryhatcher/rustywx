@@ -210,3 +210,12 @@ jobs:
           name: wayland-runtime-logs
           path: artifacts/wayland
           if-no-files-found: warn
+
+  # ── Release gate and verifier fixtures ──────────────────────
+  release-scripts:
+    name: release script fixtures
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+      - run: scripts/test-release-gate.sh
+      - run: scripts/test-verify-appimage.sh

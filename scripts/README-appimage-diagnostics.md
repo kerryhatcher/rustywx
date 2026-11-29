@@ -8,11 +8,16 @@ containing the trusted public key. Set `GNUPGHOME` to an isolated directory for
 test keys. An unsigned run is only for local rehearsals. Every check reports
 `ok:` or `FAILED:`; the script exits nonzero if any check fails.
 
-The closure check inspects DT_NEEDED in the executable and bundled `.so` files.
+The verifier copies the image and its `.sha256` into a private 0700 snapshot
+once, then checks and runs only that copy. It requires `AppRun` to resolve,
+through any symlinks, to an executable regular file inside the extracted image.
+
+The dependency check is a static inventory, not a proof of closure. It inspects DT_NEEDED in the executable and bundled `.so` files.
 It accepts an empty `usr/lib` when every dependency is on the pinned linuxdeploy
-excludelist or explicitly excluded driver list. Libraries loaded dynamically
-with `dlopen` do not appear in DT_NEEDED; the native launch smoke helps detect
-missing runtime components. It is not a compatibility check for every Linux
+excludelist or explicitly excluded driver list. It matches names against bundled files
+and does not model loader search paths. Libraries loaded dynamically with
+`dlopen` do not appear in DT_NEEDED. Only the native launch smoke supplies
+runtime evidence, and only for the architecture it ran on. It is not a compatibility check for every Linux
 distribution or driver.
 
 For a separate application checkout, use `build-appimage.sh --source-root DIR`

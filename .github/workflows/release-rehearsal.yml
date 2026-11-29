@@ -1,0 +1,454 @@
+# Read-only native release rehearsal. Builds one exact, already-cut tag on all
+# four release targets, uploads immutable Actions artifacts, and runs the same
+# gate script that a later production path must use. It creates no release,
+# tag or upload to any release, publishes no crate and uses no secrets.
+# Not wired to release-please.yml.
+name: release-rehearsal
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Exact existing vX.Y.Z tag to rehearse (must contain the release scripts)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-rehearsal-${{ inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  # Pin the tag to one commit. Every later job checks out this SHA, not the tag.
+  resolve:
+    name: resolve tag
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      version: ${{ steps.tag.outputs.version }}
+      source_sha: ${{ steps.tag.outputs.source_sha }}
+    steps:
+      - name: Validate the tag name
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "not an exact vX.Y.Z tag" >&2; exit 1; }
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+      - id: tag
+        name: Check version agreement and helper files
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          PACKAGE_VERSION="$(awk -F '"' '/^version = / { print $2; exit }' app/Cargo.toml)"
+          MANIFEST_VERSION="$(awk -F '"' '/"app"/ { print $4; exit }' .release-please-manifest.json)"
+          test "$PACKAGE_VERSION" = "$VERSION"
+          test "$MANIFEST_VERSION" = "$VERSION"
+          for f in scripts/release-gate.sh scripts/release-package-linux.sh scripts/verify-appimage.sh \
+                   packaging/appimage/build-appimage.sh .github/release/manifest.rehearsal-signed.txt; do
+            test -f "$f" || { echo "tag $TAG lacks $f" >&2; exit 1; }
+          done
+          {
+            echo "tag=$TAG"
+            echo "version=$VERSION"
+            echo "source_sha=$(git rev-parse HEAD)"
+          } >> "$GITHUB_OUTPUT"
+
+  # Fault fixtures for the gate and the verifier's early checks.
+  fixtures:
+    name: gate and verifier fixtures
+    needs: resolve
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+        with:
+          ref: ${{ needs.resolve.outputs.source_sha }}
+          persist-credentials: false
+      - name: Confirm checkout is the locked source commit
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.resolve.outputs.source_sha }}
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+      - run: scripts/test-release-gate.sh
+      - run: scripts/test-verify-appimage.sh
+
+  build-linux-x86_64:
+    name: build (x86_64-unknown-linux-gnu)
+    needs: resolve
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      artifact-digest: ${{ steps.upload.outputs.artifact-digest }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+        with:
+          ref: ${{ needs.resolve.outputs.source_sha }}
+          persist-credentials: false
+      - name: Confirm checkout is the locked source commit
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.resolve.outputs.source_sha }}
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+      - name: Install Linux GUI/audio build deps and verifier tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libx11-dev \
+            libxi-dev \
+            libxcursor-dev \
+            libxrandr-dev \
+            libxinerama-dev \
+            libgl1-mesa-dev \
+            libasound2-dev \
+            libudev-dev \
+            appstream \
+            desktop-file-utils \
+            squashfs-tools \
+            xvfb \
+            zsync \
+            file \
+            gnupg \
+            xauth \
+            python3 \
+            libxkbcommon0
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9  # v1
+        with:
+          toolchain: stable
+          targets: x86_64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae  # v2
+        with:
+          key: rehearsal-x86_64-unknown-linux-gnu
+      # The tag's committed Cargo.lock is the lock. Nothing here updates it.
+      - name: Check the committed lock is current
+        shell: bash
+        run: cargo metadata --locked --format-version 1 >/dev/null
+      - name: Build
+        shell: bash
+        run: cargo build --release --locked -p rustywx --target x86_64-unknown-linux-gnu
+      - name: Check the build left Cargo.lock unchanged
+        shell: bash
+        run: git diff --exit-code -- Cargo.lock
+      - name: Package, sign with a throwaway key and verify natively
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: scripts/release-package-linux.sh x86_64 x86_64-unknown-linux-gnu "$VERSION" out
+      - name: Upload immutable artifact
+        id: upload
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6.0.0
+        with:
+          name: rehearsal-build-linux-x86_64
+          path: out
+          if-no-files-found: error
+          retention-days: 7
+
+  build-linux-aarch64:
+    name: build (aarch64-unknown-linux-gnu)
+    needs: resolve
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 60
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      artifact-digest: ${{ steps.upload.outputs.artifact-digest }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+        with:
+          ref: ${{ needs.resolve.outputs.source_sha }}
+          persist-credentials: false
+      - name: Confirm checkout is the locked source commit
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.resolve.outputs.source_sha }}
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+      - name: Install Linux GUI/audio build deps and verifier tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libx11-dev \
+            libxi-dev \
+            libxcursor-dev \
+            libxrandr-dev \
+            libxinerama-dev \
+            libgl1-mesa-dev \
+            libasound2-dev \
+            libudev-dev \
+            appstream \
+            desktop-file-utils \
+            squashfs-tools \
+            xvfb \
+            zsync \
+            file \
+            gnupg \
+            xauth \
+            python3 \
+            libxkbcommon0
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9  # v1
+        with:
+          toolchain: stable
+          targets: aarch64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae  # v2
+        with:
+          key: rehearsal-aarch64-unknown-linux-gnu
+      # The tag's committed Cargo.lock is the lock. Nothing here updates it.
+      - name: Check the committed lock is current
+        shell: bash
+        run: cargo metadata --locked --format-version 1 >/dev/null
+      - name: Build
+        shell: bash
+        run: cargo build --release --locked -p rustywx --target aarch64-unknown-linux-gnu
+      - name: Check the build left Cargo.lock unchanged
+        shell: bash
+        run: git diff --exit-code -- Cargo.lock
+      - name: Package, sign with a throwaway key and verify natively
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: scripts/release-package-linux.sh aarch64 aarch64-unknown-linux-gnu "$VERSION" out
+      - name: Upload immutable artifact
+        id: upload
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6.0.0
+        with:
+          name: rehearsal-build-linux-aarch64
+          path: out
+          if-no-files-found: error
+          retention-days: 7
+
+  build-macos-aarch64:
+    name: build (aarch64-apple-darwin)
+    needs: resolve
+    runs-on: macos-15
+    timeout-minutes: 60
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      artifact-digest: ${{ steps.upload.outputs.artifact-digest }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+        with:
+          ref: ${{ needs.resolve.outputs.source_sha }}
+          persist-credentials: false
+      - name: Confirm checkout is the locked source commit
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.resolve.outputs.source_sha }}
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9  # v1
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae  # v2
+        with:
+          key: rehearsal-aarch64-apple-darwin
+      # The tag's committed Cargo.lock is the lock. Nothing here updates it.
+      - name: Check the committed lock is current
+        shell: bash
+        run: cargo metadata --locked --format-version 1 >/dev/null
+      - name: Build
+        shell: bash
+        run: cargo build --release --locked -p rustywx --target aarch64-apple-darwin
+      - name: Check the build left Cargo.lock unchanged
+        shell: bash
+        run: git diff --exit-code -- Cargo.lock
+      - name: Package
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          STAGE="rustywx-${VERSION}-aarch64-apple-darwin"
+          mkdir -p "$STAGE" out
+          cp target/aarch64-apple-darwin/release/rustywx README.md LICENSE "$STAGE/"
+          cp -R app/assets "$STAGE/assets"
+          tar -czf "out/${STAGE}.tar.gz" "$STAGE"
+      - name: archive-smoke (unpack and check the executable format)
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir smoke
+          tar -xzf "out/rustywx-${VERSION}-aarch64-apple-darwin.tar.gz" -C smoke
+          file "smoke/rustywx-${VERSION}-aarch64-apple-darwin/rustywx" | grep -F 'Mach-O 64-bit executable arm64'
+      # No graphics context is guaranteed on hosted macOS runners. This is
+      # evidence only until the user approves a waiver or a real launch passes.
+      - name: launch-smoke (informational, not a gate)
+        continue-on-error: true
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          "smoke/rustywx-${VERSION}-aarch64-apple-darwin/rustywx" & pid=$!
+          sleep 10
+          kill -0 "$pid"
+          kill "$pid"
+      - name: Upload immutable artifact
+        id: upload
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6.0.0
+        with:
+          name: rehearsal-build-macos-aarch64
+          path: out
+          if-no-files-found: error
+          retention-days: 7
+
+  build-windows-x86_64:
+    name: build (x86_64-pc-windows-msvc)
+    needs: resolve
+    runs-on: windows-latest
+    timeout-minutes: 60
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      artifact-digest: ${{ steps.upload.outputs.artifact-digest }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+        with:
+          ref: ${{ needs.resolve.outputs.source_sha }}
+          persist-credentials: false
+      - name: Confirm checkout is the locked source commit
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.resolve.outputs.source_sha }}
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9  # v1
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae  # v2
+        with:
+          key: rehearsal-x86_64-pc-windows-msvc
+      # The tag's committed Cargo.lock is the lock. Nothing here updates it.
+      - name: Check the committed lock is current
+        shell: bash
+        run: cargo metadata --locked --format-version 1 >/dev/null
+      - name: Build
+        shell: bash
+        run: cargo build --release --locked -p rustywx --target x86_64-pc-windows-msvc
+      - name: Check the build left Cargo.lock unchanged
+        shell: bash
+        run: git diff --exit-code -- Cargo.lock
+      - name: Package
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $STAGE = "rustywx-$env:VERSION-x86_64-pc-windows-msvc"
+          New-Item -ItemType Directory -Path $STAGE, out | Out-Null
+          Copy-Item "target/x86_64-pc-windows-msvc/release/rustywx.exe" -Destination $STAGE
+          Copy-Item README.md,LICENSE -Destination $STAGE
+          Copy-Item -Recurse app/assets "$STAGE/assets"
+          Compress-Archive -Path $STAGE -DestinationPath "out/$STAGE.zip"
+      - name: archive-smoke (unpack and check the executable format)
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Expand-Archive "out/rustywx-$env:VERSION-x86_64-pc-windows-msvc.zip" -DestinationPath smoke
+          $exe = "smoke/rustywx-$env:VERSION-x86_64-pc-windows-msvc/rustywx.exe"
+          $head = [System.IO.File]::ReadAllBytes((Resolve-Path $exe).Path)[0..1]
+          if ($head[0] -ne 0x4D -or $head[1] -ne 0x5A) { throw 'rustywx.exe is not a PE file' }
+      # Hosted Windows runners may lack an OpenGL context. Evidence only until
+      # the user approves a waiver or a real launch passes.
+      - name: launch-smoke (informational, not a gate)
+        continue-on-error: true
+        shell: bash
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          "smoke/rustywx-${VERSION}-x86_64-pc-windows-msvc/rustywx.exe" & pid=$!
+          sleep 10
+          kill -0 "$pid"
+          kill "$pid"
+      - name: Upload immutable artifact
+        id: upload
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6.0.0
+        with:
+          name: rehearsal-build-windows-x86_64
+          path: out
+          if-no-files-found: error
+          retention-days: 7
+
+  gate:
+    name: release gate
+    if: ${{ always() }}
+    needs:
+      - resolve
+      - fixtures
+      - build-linux-x86_64
+      - build-linux-aarch64
+      - build-macos-aarch64
+      - build-windows-x86_64
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+        with:
+          ref: ${{ needs.resolve.outputs.source_sha || github.sha }}
+          persist-credentials: false
+      - name: Record needs
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          mkdir -p artifacts
+          printf '%s' "$NEEDS_JSON" > needs.json
+      # Download by artifact ID, never by name. The action verifies each
+      # archive against the digest the service recorded.
+      - name: Download build-linux-x86_64
+        if: ${{ needs.build-linux-x86_64.result == 'success' && needs.build-linux-x86_64.outputs.artifact-id != '' }}
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7.0.0
+        with:
+          artifact-ids: ${{ needs.build-linux-x86_64.outputs.artifact-id }}
+          path: artifacts/build-linux-x86_64
+          merge-multiple: true
+      - name: Download build-linux-aarch64
+        if: ${{ needs.build-linux-aarch64.result == 'success' && needs.build-linux-aarch64.outputs.artifact-id != '' }}
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7.0.0
+        with:
+          artifact-ids: ${{ needs.build-linux-aarch64.outputs.artifact-id }}
+          path: artifacts/build-linux-aarch64
+          merge-multiple: true
+      - name: Download build-macos-aarch64
+        if: ${{ needs.build-macos-aarch64.result == 'success' && needs.build-macos-aarch64.outputs.artifact-id != '' }}
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7.0.0
+        with:
+          artifact-ids: ${{ needs.build-macos-aarch64.outputs.artifact-id }}
+          path: artifacts/build-macos-aarch64
+          merge-multiple: true
+      - name: Download build-windows-x86_64
+        if: ${{ needs.build-windows-x86_64.result == 'success' && needs.build-windows-x86_64.outputs.artifact-id != '' }}
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7.0.0
+        with:
+          artifact-ids: ${{ needs.build-windows-x86_64.outputs.artifact-id }}
+          path: artifacts/build-windows-x86_64
+          merge-multiple: true
+      - name: Gate
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          SOURCE_SHA: ${{ needs.resolve.outputs.source_sha }}
+        run: |
+          status=0
+          scripts/release-gate.sh --mode rehearsal-signed --version "$VERSION" --tag "$TAG" \
+            --source-sha "$SOURCE_SHA" --needs needs.json --artifacts artifacts \
+            --manifest .github/release/manifest.rehearsal-signed.txt --out gate.json \
+            --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" || status=$?
+          if [ -f gate.json ]; then
+            { echo '### Release rehearsal gate'; echo '```json'; cat gate.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
+      - name: Upload gate record
+        if: ${{ always() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6.0.0
+        with:
+          name: rehearsal-gate
+          path: gate.json
+          if-no-files-found: warn
+          retention-days: 7

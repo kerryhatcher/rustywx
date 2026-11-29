@@ -17,9 +17,20 @@ def elf(path, arch):
         raise ValueError(f'{path}: incompatible ELF architecture')
 
 
+def apprun(root):
+    """AppRun must resolve, through any symlinks, to an executable regular file inside the image."""
+    root = Path(root).resolve(strict=True)
+    resolved = (root / 'AppRun').resolve(strict=True)
+    if not resolved.is_relative_to(root) or not resolved.is_file() or not os.access(resolved, os.X_OK):
+        raise ValueError('AppRun is not an executable regular file inside the image')
+
+
 def main():
     if sys.argv[1] == '--elf':
         elf(Path(sys.argv[2]), sys.argv[3])
+        return
+    if sys.argv[1] == '--apprun':
+        apprun(sys.argv[2])
         return
     root, arch, exclusions = Path(sys.argv[1]).resolve(), sys.argv[2], Path(sys.argv[3])
     lib = root / 'usr/lib'
