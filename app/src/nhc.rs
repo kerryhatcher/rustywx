@@ -1738,9 +1738,8 @@ fn settle_layer<T>(
 }
 
 /// Install a new bundle, retaining last good heavy layers under the bounded,
-/// compatible-only rule (see `settle_layer`). GIS is kept per storm and only
-/// when the whole GIS outcome failed: a track identity and a positive advisory
-/// must match a current storm. Cached and fresh fragments are never mixed.
+/// compatible-only rule (see `settle_layer`). GIS is never retained because
+/// the individual fragments do not carry verified advisory provenance.
 pub fn install_bundle(slot: &mut Option<NhcBundle>, mut new: NhcBundle) {
     let mut old = slot.take().unwrap_or_default();
     settle_layer(
@@ -1778,44 +1777,12 @@ pub fn install_bundle(slot: &mut Option<NhcBundle>, mut new: NhcBundle) {
         LayerOutcome::Fresh(_) => new.layer_state.gis.retained_cycles = 0,
         LayerOutcome::Absent => new.layer_state.gis = LayerState::default(),
         LayerOutcome::Failed { .. } => {
-            let state = &mut new.layer_state.gis;
-            let usable = old.layer_state.gis.data_source.is_some()
-                && old.layer_state.gis.retained_cycles < MAX_RETAINED_CYCLES;
-            let kept: Vec<StormGis> = if usable {
-                std::mem::take(&mut old.gis_storms)
-                    .into_iter()
-                    .filter(|storm| gis_storm_is_current(storm, &new.metas))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            if kept.is_empty() {
-                new.gis_storms.clear();
-                state.data_source = None;
-                state.retained_cycles = 0;
-            } else {
-                new.gis_storms = kept;
-                state.data_source = old.layer_state.gis.data_source.take();
-                state.retained_cycles = old.layer_state.gis.retained_cycles + 1;
-            }
+            new.gis_storms.clear();
+            new.layer_state.gis.data_source = None;
+            new.layer_state.gis.retained_cycles = 0;
         }
     }
     *slot = Some(new);
-}
-
-/// A cached storm stays only when its track identity names a current storm
-/// and both advisories are positively known and equal.
-fn gis_storm_is_current(storm: &StormGis, metas: &[StormMeta]) -> bool {
-    let Some(identity) = &storm.track_identity else {
-        return false;
-    };
-    let advisory = storm.advisory_num.trim();
-    !advisory.is_empty()
-        && metas.iter().any(|meta| {
-            storm_id_identity(&meta.id)
-                .is_some_and(|(basin, num)| basin == identity.basin && num == identity.storm_num)
-                && meta.advisory_num.trim() == advisory
-        })
 }
 
 // ── Fetch state machine ──────────────────────────────────────────────────
@@ -4176,22 +4143,14 @@ mod phase2_tests {
     }
 
     #[test]
-    fn failed_gis_keeps_only_matching_storm_and_advisory_within_bound() {
+    fn failed_gis_does_not_reuse_unverified_fragments_even_for_matching_track() {
         let mut slot = Some(gis_bundle("5", vec![meta("al022026", "5")]));
-        let before = slot.as_ref().unwrap().gis_storms.clone();
-        assert_eq!(before.len(), 1);
-        assert!(before[0].track_identity.is_some());
-        for cycle in 1..=2u8 {
-            install_bundle(&mut slot, failed_gis_bundle(vec![meta("al022026", "5")]));
-            let b = slot.as_ref().unwrap();
-            assert_eq!(b.gis_storms.len(), 1, "cycle {cycle}");
-            assert_eq!(b.gis_storms[0].track_identity, before[0].track_identity);
-            assert_eq!(b.layer_state.gis.retained_cycles, cycle);
-            assert_eq!(b.layer_state.gis.data_source, Some(gis_set_source()));
-        }
+        assert_eq!(slot.as_ref().unwrap().gis_storms.len(), 1);
         install_bundle(&mut slot, failed_gis_bundle(vec![meta("al022026", "5")]));
-        assert!(slot.as_ref().unwrap().gis_storms.is_empty());
-        assert!(slot.as_ref().unwrap().layer_state.gis.data_source.is_none());
+        let bundle = slot.unwrap();
+        assert!(bundle.gis_storms.is_empty());
+        assert!(bundle.layer_state.gis.data_source.is_none());
+        assert_eq!(bundle.layer_state.gis.retained_cycles, 0);
     }
 
     #[test]
