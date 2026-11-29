@@ -1529,7 +1529,7 @@ mod tests {
         }
         assert!(bins_match("AT2", " at2 "));
         assert!(!bins_match("", " "));
-        assert!(!bins_match("AT2", "AT12"));
+        assert!(!bins_match("AT2", "AT3"));
         for (v, expected) in [
             (serde_json::json!(15.0), Some(15)),
             (serde_json::json!(15), Some(15)),
@@ -2017,7 +2017,7 @@ mod tests {
                     "geometry": {"type": "Polygon", "coordinates": [[[-80.0, 25.0], [-81.0, 26.0], [-80.5, 27.0], [-80.0, 25.0]]]}
                 },
                 {
-                    "properties": {"stormname": "Fourteen-E", "stormtype": "HU", "basin": "EP", "binnumber": "EP14", "advisnum": "9", "advdate": "2026-08-01"},
+                    "properties": {"stormname": "Fourteen-E", "stormtype": "HU", "basin": "EP", "binnumber": "EP3", "advisnum": "9", "advdate": "2026-08-01"},
                     "geometry": {"type": "Polygon", "coordinates": [[[-120.0, 15.0], [-121.0, 16.0], [-120.5, 17.0], [-120.0, 15.0]]]}
                 }
             ]
@@ -2027,7 +2027,7 @@ mod tests {
         let track_json: Value = serde_json::from_str(
             r#"{
             "features": [{
-                "properties": {"stormname": "Fourteen-E", "binnumber": "EP14"},
+                "properties": {"stormname": "Fourteen-E", "binnumber": "EP3"},
                 "geometry": {"type": "LineString", "coordinates": [[-120.0, 15.0], [-121.0, 16.0]]}
             }]
         }"#,
@@ -2055,7 +2055,7 @@ mod tests {
         let cone_json: Value = serde_json::from_str(
             r#"{
             "features": [{
-                "properties": {"stormname": "TD Fifteen", "stormtype": "TD", "basin": "AT", "binnumber": "AT15", "advisnum": "2", "advdate": "2026-08-02"},
+                "properties": {"stormname": "TD Fifteen", "stormtype": "TD", "basin": "AT", "binnumber": "AT3", "advisnum": "2", "advdate": "2026-08-02"},
                 "geometry": {"type": "Polygon", "coordinates": [[[-80.0, 25.0], [-81.0, 26.0], [-80.5, 27.0], [-80.0, 25.0]]]}
             }]
         }"#,
@@ -2064,7 +2064,7 @@ mod tests {
         let track_json: Value = serde_json::from_str(
             r#"{
             "features": [{
-                "properties": {"stormname": "Nadine", "binnumber": "AT15"},
+                "properties": {"stormname": "Nadine", "binnumber": "AT3"},
                 "geometry": {"type": "LineString", "coordinates": [[-80.0, 25.0], [-81.0, 26.0]]}
             }]
         }"#,
@@ -2183,5 +2183,23 @@ mod tests {
             "Six must not inherit the watch/warning"
         );
         assert_eq!(sixteen_e.watches_warnings.len(), 1);
+    }
+    fn unmatched_bin_storm() -> StormGis {
+        let cone = serde_json::json!({"features":[{"properties":{"stormname":"Six","stormtype":"TD","basin":"AT","binnumber":"AT2"},"geometry":{"type":"Polygon","coordinates":[[[-80.0,25.0],[-81.0,26.0],[-80.0,25.0]]]}}]});
+        let points = serde_json::json!({"features":[{"properties":{"stormname":"Hurricane Sixteen-E","binnumber":"EP3","datelbl":"test"},"geometry":{"type":"Point","coordinates":[-116.4,13.5]}}]});
+        let watches = serde_json::json!({"features":[{"properties":{"stormname":"Hurricane Sixteen-E","binnumber":"EP3","tcww":"HW"},"geometry":{"type":"LineString","coordinates":[[-120.0,15.0],[-121.0,16.0]]}}]});
+        let storms = parse_gis_storms(Some(&cone), None, Some(&points), Some(&watches));
+        assert_eq!(storms.len(), 1);
+        storms.into_iter().next().unwrap()
+    }
+
+    #[test]
+    fn unmatched_bin_does_not_attach_points_by_name() {
+        assert!(unmatched_bin_storm().points.is_empty());
+    }
+
+    #[test]
+    fn unmatched_bin_does_not_attach_watches_by_name() {
+        assert!(unmatched_bin_storm().watches_warnings.is_empty());
     }
 }

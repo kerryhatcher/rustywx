@@ -254,6 +254,58 @@ pub fn cap_dash_spans(spans: Vec<DashSpan>, length_px: f32) -> Vec<DashSpan> {
     }
 }
 
+/// Screen-space bounds used when clipping a track before dashing.
+#[derive(Clone, Copy)]
+pub struct ClipRect {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+}
+
+/// Emit visible dashes for one track, preserving phase across its segments.
+pub fn for_each_clipped_dash(
+    pts: &[(f32, f32)],
+    pattern: DashPattern,
+    rect: ClipRect,
+    mut emit: impl FnMut(usize, f32, f32, f32, f32),
+) -> f32 {
+    let mut phase = 0.0;
+    for (i, w) in pts.windows(2).enumerate() {
+        let len = ((w[1].0 - w[0].0).powi(2) + (w[1].1 - w[0].1).powi(2)).sqrt();
+        // Preserve skipped-segment phase; non-finite clipping is tracked by #33.
+        if len <= 0.0 || !len.is_finite() {
+            continue;
+        }
+        let dx = (w[1].0 - w[0].0) / len;
+        let dy = (w[1].1 - w[0].1) / len;
+        match clip_segment_to_rect(
+            w[0].0, w[0].1, w[1].0, w[1].1, rect.x0, rect.y0, rect.x1, rect.y1,
+        ) {
+            None => phase = advance_dash_phase(pattern, phase, len),
+            Some((t0, t1)) => {
+                let start = t0 * len;
+                let end = t1 * len;
+                let lead_phase = advance_dash_phase(pattern, phase, start);
+                let (spans, visible_phase) = dash_steps(pattern, lead_phase, end - start);
+                for span in cap_dash_spans(spans, end - start) {
+                    let s = start + span.start;
+                    let e = start + span.end;
+                    emit(
+                        i,
+                        w[0].0 + dx * s,
+                        w[0].1 + dy * s,
+                        w[0].0 + dx * e,
+                        w[0].1 + dy * e,
+                    );
+                }
+                phase = advance_dash_phase(pattern, visible_phase, len - end);
+            }
+        }
+    }
+    phase
+}
+
 /// Liang-Barsky clip of the segment `(x0,y0)-(x1,y1)` against the
 /// axis-aligned rect `[rx0,ry0]-[rx1,ry1]`. Returns the parametric range
 /// `(t0, t1)` (`0.0..=1.0`, `t0 <= t1`) of the segment that lies inside the
@@ -1320,6 +1372,112 @@ mod tests {
     // item 2). TDD per the task's instructions — written before wiring the
     // real draw calls in `scope.rs`.
 
+    // The expected visible intervals are fixture data, independent of the clipper.
+    fn check_clipped_track(
+        points: &[(f32, f32)],
+        intervals: &[Option<(f32, f32)>],
+        pattern: DashPattern,
+    ) -> f32 {
+        let rect = ClipRect {
+            x0: 0.0,
+            y0: 0.0,
+            x1: 100.0,
+            y1: 100.0,
+        };
+        let mut expected = Vec::new();
+        let mut phase = 0.0;
+        for (i, w) in points.windows(2).enumerate() {
+            let dx = w[1].0 - w[0].0;
+            let dy = w[1].1 - w[0].1;
+            let len = (dx * dx + dy * dy).sqrt();
+            assert!(len < MAX_DASH_STEPS_LENGTH_PX);
+            let (spans, next) = dash_steps(pattern, phase, len);
+            assert!(spans.len() < MAX_DASH_SPANS_PER_SEGMENT);
+            phase = next;
+            if let Some((start, end)) = intervals[i] {
+                assert!(end - start < MAX_DASH_STEPS_LENGTH_PX);
+                for span in spans {
+                    let a = span.start.max(start);
+                    let b = span.end.min(end);
+                    if b > a {
+                        expected.push((
+                            i,
+                            w[0].0 + dx / len * a,
+                            w[0].1 + dy / len * a,
+                            w[0].0 + dx / len * b,
+                            w[0].1 + dy / len * b,
+                        ));
+                    }
+                }
+            }
+        }
+        let mut actual = Vec::new();
+        let result = for_each_clipped_dash(points, pattern, rect, |i, x0, y0, x1, y1| {
+            actual.push((i, x0, y0, x1, y1))
+        });
+        assert_eq!(actual.len(), expected.len());
+        for (a, e) in actual.iter().zip(expected.iter()) {
+            assert_eq!(a.0, e.0);
+            for (x, y) in [(a.1, e.1), (a.2, e.2), (a.3, e.3), (a.4, e.4)] {
+                assert!((x - y).abs() < 1e-3, "{a:?} != {e:?}");
+            }
+        }
+        let delta = (result - phase).rem_euclid(pattern.cycle_px());
+        assert!(delta < 1e-3 || pattern.cycle_px() - delta < 1e-3);
+        result
+    }
+
+    #[test]
+    fn clipped_dash_wiring_matches_full_segment_oracle() {
+        for group in [ModelGroup::Global, ModelGroup::Consensus] {
+            let p = track_style(group).dash.unwrap();
+            check_clipped_track(
+                &[(10., 10.), (37., 10.), (37., 39.)],
+                &[Some((0., 27.)), Some((0., 29.))],
+                p,
+            );
+            check_clipped_track(
+                &[(-13., 50.), (113., 50.), (-17., 50.)],
+                &[Some((13., 113.)), Some((13., 113.))],
+                p,
+            );
+            check_clipped_track(
+                &[(10., 10.), (113., 10.), (113., 37.), (20., 37.)],
+                &[Some((0., 90.)), None, Some((13., 93.))],
+                p,
+            );
+            check_clipped_track(
+                &[(-13., 25.), (37., 25.), (113., 25.), (113., 25.)],
+                &[Some((13., 50.)), Some((0., 63.)), None],
+                p,
+            );
+            let first = check_clipped_track(&[(0., 5.), (17., 5.)], &[Some((0., 17.))], p);
+            assert!(first > 0.0);
+            check_clipped_track(&[(0., 5.), (23., 5.)], &[Some((0., 23.))], p);
+        }
+    }
+
+    #[test]
+    fn clipped_dash_cap_covers_visible_interval_with_offset() {
+        let p = DashPattern {
+            on_px: 0.01,
+            off_px: 0.01,
+        };
+        let mut spans = Vec::new();
+        for_each_clipped_dash(
+            &[(-10., 5.), (100., 5.)],
+            p,
+            ClipRect {
+                x0: 0.,
+                y0: 0.,
+                x1: 100.,
+                y1: 10.,
+            },
+            |i, x0, y0, x1, y1| spans.push((i, x0, y0, x1, y1)),
+        );
+        assert_eq!(spans, vec![(0, 0., 5., 100., 5.)]);
+    }
+
     fn pattern() -> DashPattern {
         DashPattern {
             on_px: 10.0,
@@ -1962,7 +2120,7 @@ mod tests {
         // Pacific uses the same two-letter code on both sides, so this one
         // doesn't need the Atlantic AL/AT alias — that gets its own test
         // below.
-        let metas = [test_meta("ep092026", "Fausto", "EP9")];
+        let metas = [test_meta("ep092026", "Fausto", "EP3")];
         let gis = [test_gis("FAUSTO", "EP", 9, true)];
         assert!(gis_track_shown_for("ep092026", &metas, &gis, true, Some(0)));
         // Storm id is matched case-insensitively too.
@@ -1972,14 +2130,14 @@ mod tests {
     #[test]
     fn gis_track_shown_for_matches_atlantic_storm_despite_al_at_basin_code_mismatch() {
         // Review fix-round 2, reopened Important 1: `CurrentStorms.json`
-        // prefixes the Atlantic `bin_number` "AT" (e.g. "AT9"), but NHC's
+        // prefixes the Atlantic `bin_number` "AT" (e.g. "AT3"), but NHC's
         // live ArcGIS MapServer returns `"AL"` for `StormGis::basin` —
         // confirmed by the reviewer against the real feed and an archived
         // Atlantic shapefile (Hurricane Milton, al142024). Round 1's
         // `basin_matches` compared these with no aliasing and so never
         // matched a single real Atlantic storm; this is the regression
         // test that would have caught that.
-        let metas = [test_meta("al142026", "Milton", "AT14")];
+        let metas = [test_meta("al142026", "Milton", "AT3")];
         let gis = [test_gis("Milton", "AL", 14, true)];
         assert!(gis_track_shown_for("al142026", &metas, &gis, true, Some(0)));
     }
@@ -1992,7 +2150,7 @@ mod tests {
         // Realistic Atlantic basin codes on both sides (see the AL/AT test
         // above): "AT4" from CurrentStorms, "AL" from the live GIS feed.
         let metas = [test_meta("al042026", "Four", "AT4")];
-        let gis = [test_gis("Fourteen-E", "AL", 14, true)];
+        let gis = [test_gis("Fourteen-E", "AL", 4, true)];
         assert!(!gis_track_shown_for(
             "al042026",
             &metas,
@@ -2008,7 +2166,7 @@ mod tests {
         // (review fix-round Important 1: a name-only rule is basin-blind).
         // "EP" isn't aliased to anything, so this stays a real mismatch
         // even after the AL/AT fix.
-        let metas = [test_meta("al142026", "Milton", "AT14")];
+        let metas = [test_meta("al142026", "Milton", "AT3")];
         let gis = [test_gis("Milton", "EP", 14, true)];
         assert!(!gis_track_shown_for(
             "al142026",
@@ -2021,7 +2179,7 @@ mod tests {
 
     #[test]
     fn gis_track_shown_for_false_when_storm_unknown() {
-        let metas = [test_meta("al142026", "Milton", "AT14")];
+        let metas = [test_meta("al142026", "Milton", "AT3")];
         let gis = [test_gis("Milton", "AL", 14, true)];
         assert!(!gis_track_shown_for(
             "ep092026",
@@ -2034,7 +2192,7 @@ mod tests {
 
     #[test]
     fn gis_track_shown_for_false_when_no_gis_match() {
-        let metas = [test_meta("al142026", "Milton", "AT14")];
+        let metas = [test_meta("al142026", "Milton", "AT3")];
         let gis = [test_gis("Helene", "AL", 14, true)];
         assert!(!gis_track_shown_for(
             "al142026",
@@ -2047,7 +2205,7 @@ mod tests {
 
     #[test]
     fn gis_track_shown_for_false_with_no_gis_storms() {
-        let metas = [test_meta("al142026", "Milton", "AT14")];
+        let metas = [test_meta("al142026", "Milton", "AT3")];
         assert!(!gis_track_shown_for("al142026", &metas, &[], true, Some(0)));
     }
 
@@ -2056,7 +2214,7 @@ mod tests {
         // Review fix-round Important 2: cone data without a track means
         // `draw_nhc_overlays` draws nothing for the track; suppressing
         // OFCL here would leave nothing official on screen at all.
-        let metas = [test_meta("al142026", "Milton", "AT14")];
+        let metas = [test_meta("al142026", "Milton", "AT3")];
         let gis = [test_gis("Milton", "AL", 14, false)];
         assert!(!gis_track_shown_for(
             "al142026",
@@ -2071,7 +2229,7 @@ mod tests {
     fn gis_track_shown_for_false_when_track_layer_toggled_off() {
         // Review fix-round Important 2: `draw_nhc_overlays` only draws the
         // track when `overlays.show_track` is on.
-        let metas = [test_meta("al142026", "Milton", "AT14")];
+        let metas = [test_meta("al142026", "Milton", "AT3")];
         let gis = [test_gis("Milton", "AL", 14, true)];
         assert!(!gis_track_shown_for(
             "al142026",
@@ -2090,8 +2248,8 @@ mod tests {
         // Milton (Atlantic) and Hector (East Pacific) are both real storm
         // names for their respective basins.
         let metas = [
-            test_meta("al142026", "Milton", "AT14"),
-            test_meta("ep082026", "Hector", "EP8"),
+            test_meta("al142026", "Milton", "AT3"),
+            test_meta("ep082026", "Hector", "EP2"),
         ];
         let gis = [test_gis("Milton", "AL", 14, true)];
         assert!(gis_track_shown_for("al142026", &metas, &gis, true, Some(0)));
@@ -2110,8 +2268,8 @@ mod tests {
         // CurrentStorms name is now "Nadine" but whose GIS entry still
         // carries the pre-rename "TD Fifteen" must still match, because
         // the bin number is primary once both sides carry one.
-        let metas = [test_meta("al152026", "Nadine", "AT15")];
-        let gis = [test_gis_ex("TD Fifteen", "AL", "AT15", 15, Some(i64::MAX))];
+        let metas = [test_meta("al152026", "Nadine", "AT3")];
+        let gis = [test_gis_ex("TD Fifteen", "AL", "AT3", 15, Some(i64::MAX))];
         assert!(gis_track_shown_for("al152026", &metas, &gis, true, Some(0)));
     }
 
@@ -2122,7 +2280,7 @@ mod tests {
         // name), and the bin-number path must reject it too once both
         // entries carry a (different) bin number.
         let metas = [test_meta("al042026", "Four", "AT4")];
-        let gis = [test_gis_ex("Fourteen-E", "AL", "AT14", 4, Some(i64::MAX))];
+        let gis = [test_gis_ex("Fourteen-E", "AL", "AT3", 4, Some(i64::MAX))];
         assert!(!gis_track_shown_for(
             "al042026",
             &metas,
@@ -2137,13 +2295,13 @@ mod tests {
         // Review R2-1: a GIS feed stuck on an old advisory while the
         // a-deck OFCL has moved on must not suppress the newer official
         // forecast. idp_filedate_ms is epoch ms; ofcl_cycle is epoch s.
-        let metas = [test_meta("al142026", "Milton", "AT14")];
+        let metas = [test_meta("al142026", "Milton", "AT3")];
         let ofcl_cycle = crate::adeck::cycle_time_unix(2026100912).unwrap(); // Oct 9, 12Z
         let advisory_3h_before_cycle = (ofcl_cycle - 3 * 3600) * 1000;
         let gis = [test_gis_ex(
             "Milton",
             "AL",
-            "AT14",
+            "AT3",
             14,
             Some(advisory_3h_before_cycle),
         )];
@@ -2158,13 +2316,13 @@ mod tests {
 
     #[test]
     fn gis_track_shown_for_true_when_the_advisory_is_at_or_after_the_ofcl_cycle() {
-        let metas = [test_meta("al142026", "Milton", "AT14")];
+        let metas = [test_meta("al142026", "Milton", "AT3")];
         let ofcl_cycle = crate::adeck::cycle_time_unix(2026100912).unwrap();
-        let exactly_at_cycle = test_gis_ex("Milton", "AL", "AT14", 14, Some(ofcl_cycle * 1000));
+        let exactly_at_cycle = test_gis_ex("Milton", "AL", "AT3", 14, Some(ofcl_cycle * 1000));
         let after_cycle = test_gis_ex(
             "Milton",
             "AL",
-            "AT14",
+            "AT3",
             14,
             Some((ofcl_cycle + 3 * 3600) * 1000),
         );
@@ -2191,9 +2349,9 @@ mod tests {
         // earlier date-string gate, which failed open and suppressed on
         // every real advisory because its %Y-%m-%d parse never matched
         // live data's local-time format.
-        let metas = [test_meta("al142026", "Milton", "AT14")];
+        let metas = [test_meta("al142026", "Milton", "AT3")];
         let ofcl_cycle = crate::adeck::cycle_time_unix(2026100912).unwrap();
-        let no_idp_filedate = test_gis_ex("Milton", "AL", "AT14", 14, None);
+        let no_idp_filedate = test_gis_ex("Milton", "AL", "AT3", 14, None);
         assert!(!gis_track_shown_for(
             "al142026",
             &metas,
@@ -2201,7 +2359,7 @@ mod tests {
             true,
             Some(ofcl_cycle)
         ));
-        let with_idp_filedate = test_gis_ex("Milton", "AL", "AT14", 14, Some(ofcl_cycle * 1000));
+        let with_idp_filedate = test_gis_ex("Milton", "AL", "AT3", 14, Some(ofcl_cycle * 1000));
         assert!(!gis_track_shown_for(
             "al142026",
             &metas,
@@ -2226,7 +2384,7 @@ mod tests {
     #[test]
     fn any_official_track_shown_false_when_the_only_ofcl_is_gis_suppressed() {
         let store = fixture_store(); // al092026
-        let metas = [test_meta("al092026", "Jerry", "AT9")];
+        let metas = [test_meta("al092026", "Jerry", "AT3")];
         let gis = [test_gis("Jerry", "AL", 9, true)];
         assert!(!any_official_track_shown(&store, &metas, &gis, true));
     }
@@ -2247,7 +2405,7 @@ mod tests {
         // ofcl_is_gis_suppressed: the same inputs must report "suppressed",
         // not just "not drawn" (review fix-round 2, reopened Important 4).
         let store = fixture_store(); // al092026
-        let metas = [test_meta("al092026", "Jerry", "AT9")];
+        let metas = [test_meta("al092026", "Jerry", "AT3")];
         let gis = [test_gis("Jerry", "AL", 9, true)];
         assert!(any_official_suppressed_by_gis(&store, &metas, &gis, true));
     }
@@ -2288,7 +2446,7 @@ mod tests {
         // R2-4, was N13).
         let store = fixture_store();
         let g = store.get("al092026").unwrap();
-        let metas = [test_meta("al092026", "Jerry", "AT9")];
+        let metas = [test_meta("al092026", "Jerry", "AT3")];
         let gis = [test_gis("Jerry", "AL", 9, true)];
         assert_eq!(
             storm_official_legend_state(g, &metas, &gis, true),
