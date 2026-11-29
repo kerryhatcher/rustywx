@@ -10,6 +10,8 @@ Usage: packaging/appimage/build-appimage.sh --binary PATH --version VERSION --ar
 Options:
   --output DIR       Artifact directory (default: dist/appimage)
   --appdir DIR       AppDir to create (default: build/appimage/AppDir)
+  --source-root DIR  Source checkout (default: repository containing this script)
+  --runtime-file PATH  Explicit, independently verified AppImage runtime
   --unsigned         Do not sign (intended for local validation only)
 EOF
 }
@@ -20,8 +22,12 @@ arch=''
 output_dir='dist/appimage'
 appdir='build/appimage/AppDir'
 sign=true
+source_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+runtime_file=''
 while (($#)); do
   case "$1" in
+    --source-root) source_root="$2"; shift 2 ;;
+    --runtime-file) runtime_file="$2"; shift 2 ;;
     --binary) binary="$2"; shift 2 ;;
     --version) version="$2"; shift 2 ;;
     --arch) arch="$2"; shift 2 ;;
@@ -33,11 +39,20 @@ while (($#)); do
   esac
 done
 
+[[ -z "$runtime_file" || -r "$runtime_file" ]] || { echo "--runtime-file must name a readable runtime" >&2; exit 2; }
 [[ -x "$binary" ]] || { echo "Release executable not found: $binary" >&2; exit 1; }
 [[ -n "$version" ]] || { echo "--version is required" >&2; exit 2; }
 [[ "$arch" == x86_64 || "$arch" == aarch64 ]] || {
   echo "--arch must be x86_64 or aarch64" >&2; exit 2;
 }
+# type2-runtime release 20251108; do not silently accept a changed runtime.
+if [[ -n "$runtime_file" ]]; then
+  case "$arch" in
+    x86_64) runtime_sha=2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d ;;
+    aarch64) runtime_sha=00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444 ;;
+  esac
+  printf '%s  %s\n' "$runtime_sha" "$runtime_file" | sha256sum --check --strict
+fi
 [[ "$appdir" != / && "$appdir" != . ]] || {
   echo "--appdir must not be / or ." >&2; exit 2;
 }
@@ -48,7 +63,7 @@ command -v "$linuxdeploy" >/dev/null || { echo "linuxdeploy is required" >&2; ex
 command -v "$appimagetool" >/dev/null || { echo "appimagetool is required" >&2; exit 1; }
 command -v zsyncmake >/dev/null || { echo "zsyncmake is required to generate update metadata" >&2; exit 1; }
 
-root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+root_dir="$(cd "$source_root" && pwd)"
 desktop_file="$root_dir/packaging/appimage/rustywx.desktop"
 metainfo_file="$root_dir/packaging/appimage/com.github.kerryhatcher.rustywx.metainfo.xml"
 icon_file="$root_dir/app/assets/icon/rustywx.svg"
@@ -90,6 +105,7 @@ generated_zsync="$(basename "$artifact").zsync"
 rm -f "$artifact" "$zsync_file" "$generated_zsync"
 update_information="gh-releases-zsync|kerryhatcher|rustywx|latest|$(basename "$artifact")"
 appimagetool_args=(--updateinformation "$update_information")
+if [[ -n "$runtime_file" ]]; then appimagetool_args+=(--runtime-file "$runtime_file"); fi
 if "$sign"; then
   : "${APPIMAGE_GPG_KEY_ID:?APPIMAGE_GPG_KEY_ID is required for signed release builds}"
   : "${APPIMAGETOOL_SIGN_PASSPHRASE:?APPIMAGETOOL_SIGN_PASSPHRASE is required for signed release builds}"
