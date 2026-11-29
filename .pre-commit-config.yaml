@@ -93,7 +93,7 @@ repos:
     hooks:
       - id: cargo-deny
         name: cargo deny check
-        entry: cargo-deny --locked check
+        entry: python3 -I scripts/advisory_policy.py deny
         language: system
         types: [rust]
         pass_filenames: false

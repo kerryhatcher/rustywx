@@ -38,6 +38,11 @@ test-doc:
 # deny.toml holds the only advisory exception list (owner, UTC review-by,
 # category). The wrapper judges `cargo audit` against it and fails closed.
 # CI and the scheduled scan run these same recipes' commands.
+# Pinned tools (same pins as ci.yml and supply-chain.yml): cargo-audit 0.22.2,
+# cargo-deny 0.20.2, python3 >= 3.11 (tomllib). `just supply-chain-tools` checks them.
+supply-chain-tools:
+    python3 -I scripts/advisory_policy.py tools
+
 audit:
     python3 -I scripts/advisory_policy.py audit
 
@@ -45,8 +50,7 @@ audit-offline:
     python3 -I scripts/advisory_policy.py audit -- --no-fetch --stale
 
 deny:
-    python3 -I scripts/advisory_policy.py check
-    cargo deny --locked check
+    python3 -I scripts/advisory_policy.py deny
     python3 -I scripts/check_target_deps.py
 
 supply-chain-test:

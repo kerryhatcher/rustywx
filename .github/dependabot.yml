@@ -1,5 +1,6 @@
 # Dependabot version updates (#46). Grouped, cooled-down, Conventional Commits.
-# Cargo has no publication-age flag, so the cooldown lives here. Security
+# Cargo has no publication-age flag, so the cooldown lives here (the 30 day
+# major cooldown is cargo only). Security
 # updates are exempt from cooldown. Review policy: docs/supply-chain.md.
 version: 2
 updates:
