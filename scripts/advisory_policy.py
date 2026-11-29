@@ -186,6 +186,27 @@ def pin_errors(root: pathlib.Path) -> list[str]:
         return [str(exc)]
 
 
+def workflow_ignore_errors(path: pathlib.Path) -> list[str]:
+    try:
+        pending = [ci_pins.load(path)]
+    except ci_pins.PinError as exc:
+        return [str(exc)]
+    seen = set()
+    while pending:
+        node = pending.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if isinstance(node, dict):
+            inputs = node.get("with")
+            if isinstance(inputs, dict) and any(isinstance(k, str) and k.lower() == "ignore" for k in inputs):
+                return ["defines an action ignore input; deny.toml is the only ignore list"]
+            pending.extend(node.values())
+        elif isinstance(node, list):
+            pending.extend(node)
+    return []
+
+
 def check_drift(root: pathlib.Path) -> list[str]:
     errors = []
     seen: set[pathlib.Path] = set()
@@ -194,6 +215,8 @@ def check_drift(root: pathlib.Path) -> list[str]:
             if path in seen or not path.is_file():
                 continue
             seen.add(path)
+            if path.suffix in (".yml", ".yaml"):
+                errors.extend(f"{path.relative_to(root)}: {e}" for e in workflow_ignore_errors(path))
             text = path.read_text(encoding="utf-8")
             for rx, what in DRIFT_PATTERNS:
                 if rx.search(text):

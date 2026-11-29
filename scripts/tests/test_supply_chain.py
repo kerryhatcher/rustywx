@@ -102,6 +102,7 @@ class PolicyTests(unittest.TestCase):
             "e.yml": "    env:\n      CARGO_AUDIT_IGNORE: foo\n",
             "f.yml": "      - run: |\n          cargo audit \\\n            --ignore foo\n",
             "g.yml": "  - ignore: foo\n",
+            "h.yaml": '- uses: example/audit@v1\n  with: { "ignore": "${{ vars.ADVISORY_IDS }}" }\n',
         }
         for name, text in variants.items():
             with tempfile.TemporaryDirectory() as d:
