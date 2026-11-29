@@ -151,8 +151,7 @@ fn valid_issuance(s: &str) -> Option<String> {
         || (frac[0] == b'.' && frac.len() > 1 && frac[1..].iter().all(u8::is_ascii_digit));
     let range = shape && {
         let n = |r: std::ops::Range<usize>| s[r].parse::<u32>().unwrap_or(99);
-        (1..=12).contains(&n(5..7))
-            && (1..=31).contains(&n(8..10))
+        chrono::NaiveDate::from_ymd_opt(n(0..4) as i32, n(5..7), n(8..10)).is_some()
             && n(11..13) <= 23
             && n(14..16) <= 59
             && n(17..19) <= 60
@@ -791,8 +790,7 @@ enum KmlFrame {
     Placemark,
     Name,
     Description,
-    LineString,
-    LinearRing,
+    Path { closed: bool, has_coordinates: bool },
     Coordinates,
     Other,
 }
@@ -847,11 +845,17 @@ fn parse_kml_placemarks_checked(kml: &str) -> KmlParse<KmlPlacemark> {
                     }
                     "name" if parent == Some(KmlFrame::Placemark) => KmlFrame::Name,
                     "description" if parent == Some(KmlFrame::Placemark) => KmlFrame::Description,
-                    "LineString" if current.is_some() => KmlFrame::LineString,
-                    "LinearRing" if current.is_some() => KmlFrame::LinearRing,
-                    "coordinates"
-                        if matches!(parent, Some(KmlFrame::LineString | KmlFrame::LinearRing)) =>
-                    {
+                    "LineString" | "LinearRing" if current.is_some() => KmlFrame::Path {
+                        closed: name.local_name == "LinearRing",
+                        has_coordinates: false,
+                    },
+                    "coordinates" if matches!(parent, Some(KmlFrame::Path { .. })) => {
+                        if let Some(KmlFrame::Path {
+                            has_coordinates, ..
+                        }) = stack.last_mut()
+                        {
+                            *has_coordinates = true;
+                        }
                         KmlFrame::Coordinates
                     }
                     _ => KmlFrame::Other,
@@ -901,7 +905,8 @@ fn parse_kml_placemarks_checked(kml: &str) -> KmlParse<KmlPlacemark> {
                             }
                         }
                         KmlFrame::Coordinates => {
-                            let closed = stack.last() == Some(&KmlFrame::LinearRing);
+                            let closed =
+                                matches!(stack.last(), Some(KmlFrame::Path { closed: true, .. }));
                             let mut accepted = false;
                             if coordinates_valid && let Some(points) = parse_kml_coordinates(&text)
                             {
@@ -929,6 +934,12 @@ fn parse_kml_placemarks_checked(kml: &str) -> KmlParse<KmlPlacemark> {
                                     paths_rejected += 1;
                                 }
                             }
+                        }
+                        KmlFrame::Path {
+                            has_coordinates: false,
+                            ..
+                        } => {
+                            paths_rejected += 1;
                         }
                         _ => {}
                     }
@@ -4919,6 +4930,8 @@ mod phase2_tests {
             r#"{"advNum":"11","issuance":"2023-08-22T03:00:00.000Z","kmzFile":"https://x/e.kmz"}"#,
             r#"{"advNum":"011","issuance":"2023-08-22 03:00","kmzFile":"https://x/e.kmz"}"#,
             r#"{"advNum":"011","issuance":"2023-13-22T03:00:00Z","kmzFile":"https://x/e.kmz"}"#,
+            r#"{"advNum":"011","issuance":"2025-02-29T03:00:00Z","kmzFile":"https://x/e.kmz"}"#,
+            r#"{"advNum":"011","issuance":"2024-04-31T03:00:00.000Z","kmzFile":"https://x/e.kmz"}"#,
             r#"{"advNum":"011","issuance":"","kmzFile":"https://x/e.kmz"}"#,
             r#"{"advNum":"011","issuance":"2023-08-22T03:00:00.Z","kmzFile":"https://x/e.kmz"}"#,
             r#"{"advNum":"011","issuance":"\u00e9","kmzFile":"https://x/e.kmz"}"#,
@@ -4935,7 +4948,7 @@ mod phase2_tests {
         assert!(metas[0].earliest_arrival_kmz.is_empty());
         assert!(metas[0].most_likely_arrival_kmz.is_empty());
         // Letter-suffixed advisories and whole-second issuances are valid.
-        let ok = r#"{"advNum":"024A","issuance":"2023-08-22T03:00:00Z","kmzFile":"k"}"#;
+        let ok = r#"{"advNum":"024A","issuance":"2024-02-29T03:00:00Z","kmzFile":"k"}"#;
         let m = &arrival_metas(ok, "null")[0];
         assert_eq!(m.earliest_arrival_stamp.adv_num.as_deref(), Some("024A"));
         assert!(m.earliest_arrival_stamp.issuance.is_some());
@@ -5053,6 +5066,8 @@ mod phase2_tests {
     #[test]
     fn all_rejected_contour_paths_fail_the_layer() {
         let bad = [
+            "<Placemark><name>a</name><LineString/></Placemark>",
+            "<Placemark><name>a</name><LinearRing/></Placemark>",
             "<Placemark><name>a</name><LineString><coordinates>-80,95 -81,26</coordinates></LineString></Placemark>",
             "<Placemark><name>a</name><LineString><coordinates>-80,NaN -81,26</coordinates></LineString></Placemark>",
             "<Placemark><name>a</name><LineString><coordinates>-80,25</coordinates></LineString></Placemark>",
