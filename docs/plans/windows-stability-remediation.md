@@ -2769,11 +2769,15 @@ fn take_response(net: &mut impl NetPort, id: &str) -> Option<std::result::Result
 
 2. Phases. Change `Phase1` to `Phase1 { started_at: f64, gis: [Option<String>; 4] }`, and add `started_at: f64` to `Phase2 { .. }`. GIS bodies that finish before CurrentStorms are now taken and stashed, because cancel-after-consume means they can't be left in ply to re-read.
 
-3. `start`:
+3. `start` (and a `has_pending_error` helper so a queued `NhcFetchPhase::Error` from `reject_metadata` is never overwritten before `poll` delivers it to `nhc_retry.failed`):
 
 ```rust
+    pub fn has_pending_error(&self) -> bool {
+        matches!(self.phase, NhcFetchPhase::Error(_))
+    }
+
     pub fn start(&mut self, now: f64, net: &mut impl NetPort) {
-        if self.is_fetching() {
+        if self.is_fetching() || self.has_pending_error() {
             return;
         }
         net.get_with_headers(NET_ID_CURRENT_STORMS, CURRENT_STORMS_URL, &[("User-Agent", USER_AGENT)]);
@@ -2924,6 +2928,7 @@ In the initializer: `nhc_retry: rustywx::net_feed::RetryClock::new(nhc::RETRY, "
             }
         }
         if !state.nhc_fetch.is_fetching()
+            && !state.nhc_fetch.has_pending_error()
             && nhc_parse_generation.is_none()
             && state.nhc_retry.is_due(now)
         {
