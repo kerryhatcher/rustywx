@@ -381,6 +381,18 @@ class VetPolicyTests(unittest.TestCase):
             with self.subTest(notes=notes):
                 self.assertTrue(self.run_check(notes=notes)[0])
 
+    def test_rationale_requires_distinct_fields_and_a_remainder(self):
+        for notes in (
+            "owner=@kerryhatcher; review-by=2027-05-31T00:00:00Z",
+            "review-by=2027-05-31T00:00:00Z; owner=@kerryhatcher",
+            "owner=@kerryhatcher; review-by=2027-05-31T00:00:00Z;   ",
+            "owner=@kerryhatcher; owner=@kerryhatcher; review-by=2027-05-31T00:00:00Z",
+            "review-by=2027-05-31T00:00:00Z; review-by=2027-05-31T00:00:00Z; owner=@kerryhatcher",
+        ):
+            with self.subTest(notes=notes):
+                self.assertTrue(any("rationale" in e for e in self.run_check(notes=notes)[0]))
+        self.assertEqual(self.run_check(notes="review-by=2027-05-31T00:00:00Z; owner=@kerryhatcher; baseline review debt, not audited.")[0], [])
+
     def test_growth_past_ceiling_fails(self):
         self.assertTrue(any("max-exemptions" in e for e in self.run_check(ceiling=1)[0]))
 

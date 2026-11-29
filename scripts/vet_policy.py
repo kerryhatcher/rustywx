@@ -114,7 +114,9 @@ def check(root: pathlib.Path, now: dt.datetime) -> tuple[list[str], list[str], i
             owner, stamp = field(notes, "owner"), field(notes, "review-by")
             if not owner or not OWNER_RE.match(owner):
                 errors.append(f"{tag}: notes need owner=@handle")
-            if len(notes.split(";", 2)[-1].strip()) < 20:
+            parts = notes.split(";", 2)
+            field_names = {part.strip().partition("=")[0] for part in parts[:2]}
+            if len(parts) < 3 or field_names != {"owner", "review-by"} or len(parts[2].strip()) < 20:
                 errors.append(f"{tag}: notes need a rationale after owner and review-by")
             if not stamp or not TS_RE.match(stamp):
                 errors.append(f"{tag}: notes need review-by=YYYY-MM-DDTHH:MM:SSZ (UTC)")
