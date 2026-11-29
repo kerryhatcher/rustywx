@@ -1248,7 +1248,6 @@ async fn main() {
                 Ok(ParsedData::ADeck(mut guidance))
                     if state.adeck_fetch.owns_generation(parsed.generation) =>
                 {
-                    let _ = state.adeck_fetch.parse_finished(parsed.generation, true);
                     let fetched_at_unix = chrono::Utc::now().timestamp();
                     guidance.fetched_at_unix = fetched_at_unix;
                     let (storm_id, init, n_tracks, n_intensity) = (
@@ -1262,7 +1261,20 @@ async fn main() {
                     // refetch (S9) — both leave it unchanged — so the
                     // outcome is read directly off `insert`'s return value
                     // instead (fix-round-1 follow-up).
-                    match state.model_guidance.insert(guidance, fetched_at_unix) {
+                    let outcome = state.model_guidance.insert(guidance, fetched_at_unix);
+                    let result = match outcome {
+                        rustywx::adeck::InsertOutcome::RejectedOlder => {
+                            rustywx::adeck_fetch::ParseResult::RejectedOlder
+                        }
+                        rustywx::adeck::InsertOutcome::Unchanged => {
+                            rustywx::adeck_fetch::ParseResult::Unchanged
+                        }
+                        rustywx::adeck::InsertOutcome::Replaced => {
+                            rustywx::adeck_fetch::ParseResult::Accepted
+                        }
+                    };
+                    let _ = state.adeck_fetch.parse_finished(parsed.generation, result);
+                    match outcome {
                         rustywx::adeck::InsertOutcome::RejectedOlder => {
                             // Regression guard rejected it (review S3): an
                             // older/implausible cycle than what's already
@@ -1306,7 +1318,10 @@ async fn main() {
                     );
                     if state
                         .adeck_fetch
-                        .parse_finished(parsed.generation, false)
+                        .parse_finished(
+                            parsed.generation,
+                            rustywx::adeck_fetch::ParseResult::Failed,
+                        )
                         .is_some_and(|o| o.show_toast)
                     {
                         show_toast(&mut state, now, toast_widget::ErrorKind::Network);
@@ -1626,7 +1641,7 @@ async fn main() {
                         );
                     } else if state
                         .adeck_fetch
-                        .parse_finished(generation, false)
+                        .parse_finished(generation, rustywx::adeck_fetch::ParseResult::Failed)
                         .is_some_and(|o| o.show_toast)
                     {
                         show_toast(&mut state, now, toast_widget::ErrorKind::Network);
@@ -2937,10 +2952,7 @@ async fn main() {
                                                     rustywx::adeck_style::cycle_freshness_line(
                                                         g.init, false, now_unix,
                                                     );
-                                                let cycle_text = format!(
-                                                    "{cycle_base}{}",
-                                                    if cycle_stale { " (stale)" } else { "" }
-                                                );
+                                                let cycle_text = rustywx::adeck_style::stale_suffix(&cycle_base, cycle_stale);
                                                 ui.text(&cycle_text, |t| {
                                                     t.font_size(11).color(if cycle_stale {
                                                         0xFFC140
@@ -2948,21 +2960,20 @@ async fn main() {
                                                         0x9E9590
                                                     })
                                                 });
-                                                // Secondary line: when the overlay last
-                                                // heard from the network at all, regardless
-                                                // of which cycle that was.
+                                                // Secondary line: when the last accepted refresh
+                                                // completed; rejected older cycles preserve it.
                                                 let fetch_stale = rustywx::adeck_style::is_stale(
                                                     g.fetched_at_unix,
                                                     now_unix,
                                                 );
                                                 ui.text(
-                                                    &format!(
+                                                    &rustywx::adeck_style::stale_suffix(&format!(
                                                         "Checked {}",
                                                         rustywx::adeck_style::format_age(
                                                             g.fetched_at_unix,
                                                             now_unix
                                                         ),
-                                                    ),
+                                                    ), fetch_stale),
                                                     |t| {
                                                         t.font_size(11).color(if fetch_stale {
                                                             0xFFC140
@@ -3010,6 +3021,9 @@ async fn main() {
                                                     );
                                                 }
                                                 match &status {
+                                                    rustywx::adeck_fetch::SlotStatus::OlderCycleReturned => {
+                                                        ui.text("Server returned an older cycle; showing last accepted", |t| t.font_size(10).color(0xFFC140));
+                                                    }
                                                     rustywx::adeck_fetch::SlotStatus::Retrying {
                                                         in_secs,
                                                     } => {

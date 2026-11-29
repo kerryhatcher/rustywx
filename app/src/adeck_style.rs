@@ -614,10 +614,7 @@ pub fn official_legend_label(state: OfficialLegendState) -> &'static str {
     }
 }
 
-/// Appends " (stale)" to a legend line already coloured amber for
-/// staleness. Colour alone is an accessibility gap (review L1) — the
-/// model-guidance card already appends this suffix to its own age line;
-/// this gives the legend the same text cue, not just the card.
+/// Appends a text cue to a stale card or legend line (review L1).
 pub fn stale_suffix(line: &str, stale: bool) -> String {
     if stale {
         format!("{line} (stale)")

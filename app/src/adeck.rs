@@ -370,8 +370,8 @@ pub struct StormGuidance {
     pub fetched_at_unix: i64,
 }
 
-/// Gap between the newest-any-tech cycle and the newest-OFCL cycle beyond
-/// which `latest_cycle` prefers the newest-any cycle instead of waiting on
+/// Gap between the newest eligible forecast cycle and the newest-OFCL cycle beyond
+/// which `latest_cycle` prefers the newest eligible cycle instead of waiting on
 /// OFCL. NHC issues a new synoptic cycle every 6 h and typically finishes
 /// that cycle's OFCL about 3 h after the nominal time, so up to about 9 h
 /// of lag is routine. 18 h covers that plus one entire missed cycle without
@@ -408,56 +408,94 @@ fn is_plausible_cycle(init: u32, now_unix: i64) -> bool {
     cycle_time_unix(init).is_some_and(|t| t <= now_unix + FUTURE_CYCLE_TOLERANCE_SECS)
 }
 
-/// The cycle to show: the newest init with an OFCL forecast (the newest cycle
-/// fills in over several hours, so it may have models but no OFCL yet), else
-/// the newest init of any row (invests). When OFCL is stuck on an older
-/// cycle than the newest-any-tech cycle by more than `OFCL_LAG_FALLBACK_SECS`
-/// of real elapsed time, the newest-any cycle wins instead — either OFCL is
-/// unusually late, or the storm has gone post-tropical and OFCL has stopped
-/// altogether (review S8). The gap is measured in actual elapsed time via
-/// `cycle_time_unix`, not by counting synoptic cycles, so it still behaves
-/// sensibly if a cycle is ever skipped. Rows with a calendar-invalid or
-/// implausibly future-dated `init` (relative to `now_unix`) are excluded
-/// from "newest" entirely, so a single corrupt row can't hijack cycle
-/// selection (review S8/S3 interaction).
+/// Select the newest OFCL cycle unless a drawable forecast cycle is more
+/// than the lag threshold ahead. Without OFCL, prefer the newest drawable
+/// forecast, falling back to any plausible cycle for intensity-only data.
+/// Invalid and implausibly future-dated cycles are excluded.
 pub fn latest_cycle(records: &[ADeckRecord], now_unix: i64) -> Option<u32> {
-    let newest_any = records
+    let mut newest_any = None;
+    let mut newest_ofcl = None;
+    let mut cycles = BTreeMap::new();
+    for record in records {
+        if !is_plausible_cycle(record.init, now_unix) {
+            continue;
+        }
+        newest_any = Some(newest_any.map_or(record.init, |init: u32| init.max(record.init)));
+        if record.tech == "OFCL" {
+            newest_ofcl = Some(newest_ofcl.map_or(record.init, |init: u32| init.max(record.init)));
+        }
+        insert_cycle_row(cycles.entry(record.init).or_default(), record);
+    }
+    let newest_any = newest_any?;
+    let newest_eligible = cycles
         .iter()
-        .map(|r| r.init)
-        .filter(|&init| is_plausible_cycle(init, now_unix))
-        .max()?;
-    let newest_ofcl = records
-        .iter()
-        .filter(|r| r.tech == "OFCL")
-        .map(|r| r.init)
-        .filter(|&init| is_plausible_cycle(init, now_unix))
-        .max();
+        .rev()
+        .find_map(|(&init, rows)| has_drawable_forecast(rows).then_some(init));
     let Some(ofcl) = newest_ofcl else {
-        return Some(newest_any);
+        return newest_eligible.or(Some(newest_any));
     };
-    if ofcl == newest_any {
-        return Some(ofcl);
+    match newest_eligible {
+        Some(init)
+            if init > ofcl
+                && cycle_time_unix(init)
+                    .zip(cycle_time_unix(ofcl))
+                    .is_some_and(|(candidate, official)| {
+                        candidate - official > OFCL_LAG_FALLBACK_SECS
+                    }) =>
+        {
+            Some(init)
+        }
+        _ => Some(ofcl),
     }
-    let gap = cycle_time_unix(newest_any).zip(cycle_time_unix(ofcl));
-    if gap.is_some_and(|(any_t, ofcl_t)| any_t - ofcl_t > OFCL_LAG_FALLBACK_SECS) {
-        Some(newest_any)
-    } else {
-        Some(ofcl)
+}
+
+type CycleRows<'a> = BTreeMap<&'a str, BTreeMap<i32, &'a ADeckRecord>>;
+
+fn insert_cycle_row<'a>(rows: &mut CycleRows<'a>, record: &'a ADeckRecord) {
+    rows.entry(record.tech.as_str())
+        .or_default()
+        .entry(record.tau_h)
+        .or_insert(record);
+}
+
+fn cycle_rows(records: &[ADeckRecord], init: u32) -> CycleRows<'_> {
+    let mut rows = CycleRows::new();
+    for record in records.iter().filter(|r| r.init == init) {
+        insert_cycle_row(&mut rows, record);
     }
+    rows
+}
+
+fn track_points(info: TechInfo, rows: &BTreeMap<i32, &ADeckRecord>) -> Vec<TrackPoint> {
+    rows.values()
+        .filter(|r| info.group == ModelGroup::Observed || r.tau_h >= 0)
+        .filter_map(|r| {
+            r.position.map(|(lat, lon)| TrackPoint {
+                tau_h: r.tau_h,
+                lat,
+                lon,
+                vmax_kt: r.vmax_kt,
+            })
+        })
+        .collect()
+}
+
+fn has_drawable_forecast(rows: &CycleRows<'_>) -> bool {
+    rows.iter().any(|(tech, rows)| {
+        classify_tech(tech).is_some_and(|info| {
+            info.track
+                && info.default_visible
+                && info.group != ModelGroup::Observed
+                && track_points(info, rows).len() >= 2
+        })
+    })
 }
 
 /// Build the per-storm guidance for one cycle: dedupe the repeated
 /// wind-radii rows on (tech, tau), keep the first, split positioned tracks
 /// from intensity-only series, and drop anything with fewer than two points.
 pub fn build_guidance(storm_id: &str, records: &[ADeckRecord], init: u32) -> StormGuidance {
-    let mut by_tech: BTreeMap<&str, BTreeMap<i32, &ADeckRecord>> = BTreeMap::new();
-    for r in records.iter().filter(|r| r.init == init) {
-        by_tech
-            .entry(r.tech.as_str())
-            .or_default()
-            .entry(r.tau_h)
-            .or_insert(r);
-    }
+    let by_tech = cycle_rows(records, init);
     let mut tracks = Vec::new();
     let mut intensity = Vec::new();
     for (tech, rows) in &by_tech {
@@ -465,18 +503,7 @@ pub fn build_guidance(storm_id: &str, records: &[ADeckRecord], init: u32) -> Sto
             continue;
         };
         if info.track {
-            let points: Vec<TrackPoint> = rows
-                .values()
-                .filter(|r| info.group == ModelGroup::Observed || r.tau_h >= 0)
-                .filter_map(|r| {
-                    r.position.map(|(lat, lon)| TrackPoint {
-                        tau_h: r.tau_h,
-                        lat,
-                        lon,
-                        vmax_kt: r.vmax_kt,
-                    })
-                })
-                .collect();
+            let points = track_points(info, rows);
             if points.len() >= 2 {
                 tracks.push(AidTrack {
                     tech: (*tech).to_string(),
@@ -1120,20 +1147,27 @@ mod tests {
         assert_eq!(latest_cycle(&[], now_after(2026100912)), None);
     }
 
-    fn avni_row(init: u32) -> ADeckRecord {
-        ADeckRecord {
+    fn avni_rows(init: u32) -> [ADeckRecord; 2] {
+        let row = ADeckRecord {
             init,
             tech: "AVNI".to_string(),
             tau_h: 12,
             position: Some((30.1, -87.0)),
             vmax_kt: Some(87),
-        }
+        };
+        [
+            ADeckRecord {
+                tau_h: 0,
+                ..row.clone()
+            },
+            row,
+        ]
     }
 
     fn ofcl_row(init: u32) -> ADeckRecord {
         ADeckRecord {
             tech: "OFCL".to_string(),
-            ..avni_row(init)
+            ..avni_rows(init)[1].clone()
         }
     }
 
@@ -1141,7 +1175,7 @@ mod tests {
     fn latest_cycle_prefers_ofcl_when_lag_is_within_the_threshold() {
         // OFCL still fills in for a few hours after the nominal cycle time;
         // that's routine lag, not a stalled feed, so OFCL should still win.
-        let records = [ofcl_row(2026100912), avni_row(2026100918)]; // 6 h gap
+        let records = [vec![ofcl_row(2026100912)], avni_rows(2026100918).to_vec()].concat(); // 6 h gap
         assert_eq!(
             latest_cycle(&records, now_after(2026100918)),
             Some(2026100912)
@@ -1153,7 +1187,7 @@ mod tests {
         // 2026101100 is 36 h after 2026100912: OFCL has either stalled badly
         // or (review S8's other scenario) the storm went post-tropical and
         // OFCL has stopped entirely while model-only cycles keep advancing.
-        let records = [ofcl_row(2026100912), avni_row(2026101100)];
+        let records = [vec![ofcl_row(2026100912)], avni_rows(2026101100).to_vec()].concat();
         assert_eq!(
             latest_cycle(&records, now_after(2026101100)),
             Some(2026101100)
@@ -1164,17 +1198,19 @@ mod tests {
     fn latest_cycle_ofcl_lag_threshold_boundary() {
         // Exactly at the threshold: OFCL still wins ("exceeds", not "at").
         let at_threshold = [
-            ofcl_row(2026100912),
-            avni_row(2026101006), // +18h0m exactly
-        ];
+            vec![ofcl_row(2026100912)],
+            avni_rows(2026101006).to_vec(), // +18h0m exactly
+        ]
+        .concat();
         assert_eq!(
             latest_cycle(&at_threshold, now_after(2026101006)),
             Some(2026100912)
         );
         let just_over = [
-            ofcl_row(2026100912),
-            avni_row(2026101007), // +19h, just past the boundary
-        ];
+            vec![ofcl_row(2026100912)],
+            avni_rows(2026101007).to_vec(), // +19h, just past the boundary
+        ]
+        .concat();
         assert_eq!(
             latest_cycle(&just_over, now_after(2026101007)),
             Some(2026101007)
@@ -1186,10 +1222,11 @@ mod tests {
         // A storm gone post-tropical: OFCL rows stop appearing for this and
         // later cycles entirely, but models keep advancing far past it.
         let records = [
-            ofcl_row(2026100912),
-            avni_row(2026101012),
-            avni_row(2026101112), // another day of model-only cycles
-        ];
+            vec![ofcl_row(2026100912)],
+            avni_rows(2026101012).to_vec(),
+            avni_rows(2026101112).to_vec(), // another day of model-only cycles
+        ]
+        .concat();
         assert_eq!(
             latest_cycle(&records, now_after(2026101112)),
             Some(2026101112)
@@ -1200,11 +1237,7 @@ mod tests {
     fn latest_cycle_excludes_calendar_invalid_rows_from_newest() {
         // Month 99: passes parse_init (10 ASCII digits) but cycle_time_unix
         // rejects it. Must not win over a valid, recent OFCL cycle.
-        let bogus = ADeckRecord {
-            tech: "AVNI".to_string(),
-            ..avni_row(2026109912)
-        };
-        let records = [ofcl_row(2026100912), bogus];
+        let records = [vec![ofcl_row(2026100912)], avni_rows(2026109912).to_vec()].concat();
         assert_eq!(
             latest_cycle(&records, now_after(2026100912)),
             Some(2026100912)
@@ -1219,8 +1252,8 @@ mod tests {
         // cycle would otherwise latch forever via the insert regression
         // guard).
         let now = now_after(2026100912);
-        let far_future = avni_row(2026200100); // ~10 months ahead
-        let records = [ofcl_row(2026100912), far_future];
+        let far_future = avni_rows(2026200100); // ~10 months ahead
+        let records = [vec![ofcl_row(2026100912)], far_future.to_vec()].concat();
         assert_eq!(latest_cycle(&records, now), Some(2026100912));
     }
 
@@ -1229,24 +1262,118 @@ mod tests {
         let base = now_after(2026100912);
         // No OFCL in either case, so newest-any directly decides the
         // result and the plausibility filter's boundary is what's on test.
-        let base_row = avni_row(2026100912);
+        let base_row = avni_rows(2026100912);
 
         // Exactly at the tolerance (+3h): still a plausible candidate, and
         // wins as the newest.
-        let at_tolerance = avni_row(2026100915);
+        let at_tolerance = avni_rows(2026100915);
         assert_eq!(
-            latest_cycle(&[base_row.clone(), at_tolerance], base),
+            latest_cycle(&[base_row.clone(), at_tolerance].concat(), base),
             Some(2026100915),
             "a row right at the tolerance boundary is still a candidate"
         );
 
         // One hour further out (+4h): excluded, so the only remaining
         // plausible row wins instead.
-        let just_past = avni_row(2026100916);
+        let just_past = avni_rows(2026100916);
         assert_eq!(
-            latest_cycle(&[base_row, just_past], base),
+            latest_cycle(&[base_row, just_past].concat(), base),
             Some(2026100912),
             "a row past the tolerance is excluded from newest"
+        );
+    }
+
+    #[test]
+    fn latest_cycle_requires_a_drawable_forecast() {
+        let official = ofcl_row(2026100912);
+        let candidate = avni_rows(2026101100);
+        let rows = |tech: &str, taus: [i32; 2]| {
+            candidate
+                .iter()
+                .zip(taus)
+                .map(|(r, tau)| ADeckRecord {
+                    tech: tech.to_string(),
+                    tau_h: tau,
+                    ..r.clone()
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut duplicate = vec![
+            candidate[0].clone(),
+            candidate[0].clone(),
+            candidate[1].clone(),
+        ];
+        duplicate[0].position = None;
+        for incomplete in [
+            rows("CARQ", [-12, 0]),
+            rows("SHIP", [0, 12]),
+            rows("AP01", [0, 12]),
+            rows("OFCI", [0, 12]),
+            vec![candidate[0].clone()],
+            duplicate,
+            rows("AVNI", [-12, -6]),
+        ] {
+            let records = [vec![official.clone()], incomplete].concat();
+            assert_eq!(
+                latest_cycle(&records, now_after(2026101100)),
+                Some(2026100912)
+            );
+        }
+        let records = [vec![official.clone()], candidate.to_vec()].concat();
+        assert_eq!(
+            latest_cycle(&records, now_after(2026101100)),
+            Some(2026101100)
+        );
+        let records = [
+            vec![official],
+            avni_rows(2026101000).to_vec(),
+            rows("CARQ", [-12, 0]),
+        ]
+        .concat();
+        assert_eq!(
+            latest_cycle(&records, now_after(2026101100)),
+            Some(2026100912)
+        );
+    }
+
+    #[test]
+    fn latest_cycle_invest_prefers_drawable_or_keeps_intensity() {
+        let intensity: Vec<_> = avni_rows(2026100918)
+            .into_iter()
+            .map(|r| ADeckRecord {
+                tech: "SHIP".to_string(),
+                position: None,
+                ..r
+            })
+            .collect();
+        let records = [avni_rows(2026100912).to_vec(), intensity.clone()].concat();
+        assert_eq!(
+            latest_cycle(&records, now_after(2026100918)),
+            Some(2026100912)
+        );
+        assert_eq!(
+            latest_cycle(&intensity, now_after(2026100918)),
+            Some(2026100918)
+        );
+        assert!(
+            !build_guidance("al092026", &intensity, 2026100918)
+                .intensity
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn guidance_from_gzip_ignores_later_carq_only_cycle() {
+        let input = format!(
+            "{FIXTURE}\nAL, 09, 2026101100, 00, CARQ, -12, 300N, 870W, 80, 0,\nAL, 09, 2026101100, 00, CARQ, 0, 301N, 871W, 80, 0,\n"
+        );
+        let g =
+            guidance_from_gzip("al092026", &gzip(input.as_bytes()), now_after(2026101100)).unwrap();
+        assert_eq!(g.init, 2026100912);
+        assert!(
+            g.tracks
+                .iter()
+                .any(|t| t.default_visible && t.group != ModelGroup::Observed)
         );
     }
 

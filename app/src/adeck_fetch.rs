@@ -180,6 +180,7 @@ impl Clock for SystemClock {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SlotStatus {
     Idle,
+    OlderCycleReturned,
     Downloading,
     Parsing,
     Retrying {
@@ -195,6 +196,9 @@ pub enum SlotStatus {
 
 pub fn status_message(status: &SlotStatus) -> String {
     match status {
+        SlotStatus::OlderCycleReturned => {
+            "Older cycle returned; showing last accepted cycle".to_string()
+        }
         SlotStatus::Idle => "No model guidance yet".to_string(),
         SlotStatus::Downloading => "Downloading model guidance\u{2026}".to_string(),
         SlotStatus::Parsing => "Processing model guidance\u{2026}".to_string(),
@@ -211,6 +215,14 @@ pub fn status_message(status: &SlotStatus) -> String {
 pub struct TickReport {
     /// Caller should `show_toast(.., ErrorKind::Network)`.
     pub show_toast: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParseResult {
+    Accepted,
+    Unchanged,
+    RejectedOlder,
+    Failed,
 }
 
 #[derive(Debug, PartialEq)]
@@ -242,6 +254,7 @@ struct Slot {
     /// Drives the flat `NOT_FOUND_RETRY_SECS` cadence and the
     /// `WaitingForGuidance` status instead of the normal backoff (L4).
     not_found: bool,
+    older_cycle_returned: bool,
 }
 
 /// Count a failure for one slot: back off (or use the flat 404 cadence), go
@@ -341,6 +354,7 @@ impl AdeckFetcher {
                 failures: 0,
                 toast_shown_in_streak: false,
                 not_found: false,
+                older_cycle_returned: false,
             });
         }
 
@@ -435,12 +449,13 @@ impl AdeckFetcher {
 
     /// Record a parse result. `None` when the generation isn't ours (storm
     /// removed or overlay disabled meanwhile): the caller drops the result.
-    pub fn parse_finished(&mut self, generation: u64, ok: bool) -> Option<ParseOutcome> {
+    pub fn parse_finished(&mut self, generation: u64, result: ParseResult) -> Option<ParseOutcome> {
         let now = self.clock.now();
         let (storm_id, slot) = self.slots.iter_mut().find(
             |(_, s)| matches!(s.phase, Phase::Parsing { generation: g } if g == generation),
         )?;
-        let show_toast = if ok {
+        let show_toast = if result != ParseResult::Failed {
+            slot.older_cycle_returned = result == ParseResult::RejectedOlder;
             slot.failures = 0;
             slot.not_found = false;
             // Jittered, not a flat REFRESH_SECS, so different storms' next
@@ -503,6 +518,7 @@ impl AdeckFetcher {
                     .as_secs_f64()
                     .ceil() as u32,
             },
+            Phase::Idle if slot.older_cycle_returned => SlotStatus::OlderCycleReturned,
             Phase::Idle => SlotStatus::Idle,
         }
     }
@@ -639,7 +655,7 @@ mod tests {
         assert_eq!(f.take_parse_job(8), None);
         assert!(f.owns_generation(7));
         assert_eq!(f.status("al092026"), SlotStatus::Parsing);
-        let outcome = f.parse_finished(7, true).unwrap();
+        let outcome = f.parse_finished(7, ParseResult::Accepted).unwrap();
         assert_eq!(outcome.storm_id, "al092026");
         assert!(!outcome.show_toast);
         assert!(!f.owns_generation(7));
@@ -677,7 +693,7 @@ mod tests {
             Some(("al092026".to_owned(), vec![1, 2, 3]))
         );
         assert!(f.has_parsing(), "take_parse_job moved the slot to Parsing");
-        f.parse_finished(7, true);
+        f.parse_finished(7, ParseResult::Accepted);
         assert!(!f.has_parsing(), "parse_finished cleared the Parsing slot");
     }
 
@@ -716,7 +732,7 @@ mod tests {
         );
 
         // Once the first finishes, the second becomes takeable again.
-        f.parse_finished(1, true);
+        f.parse_finished(1, ParseResult::Accepted);
         assert!(!f.has_parsing());
         let second = f.take_parse_job(2);
         assert!(
@@ -910,6 +926,60 @@ mod tests {
     }
 
     #[test]
+    fn older_cycle_status_clears_on_success_and_transport_failure_wins() {
+        let clock = FakeClock::new();
+        let mut f = AdeckFetcher::with_clock(clock.clone());
+        let mut net = FakeNet::default();
+        let active = ids(&["al092026"]);
+        f.tick(&active, &mut net);
+        net.respond(AL, NetPoll::Done(Ok(vec![0])));
+        f.tick(&active, &mut net);
+        f.take_parse_job(1).unwrap();
+        assert!(
+            !f.parse_finished(1, ParseResult::RejectedOlder)
+                .unwrap()
+                .show_toast
+        );
+        assert_eq!(f.status("al092026"), SlotStatus::OlderCycleReturned);
+        assert_eq!(
+            status_message(&f.status("al092026")),
+            "Older cycle returned; showing last accepted cycle"
+        );
+        let due = REFRESH_SECS + jitter_secs("al092026");
+        assert_eq!(
+            f.slots["al092026"].next_due,
+            clock.now() + Duration::from_secs_f64(due)
+        );
+        clock.advance(Duration::from_secs_f64(due + 1.0));
+        f.tick(&active, &mut net);
+        net.respond(AL, NetPoll::Done(Ok(vec![0])));
+        f.tick(&active, &mut net);
+        f.take_parse_job(2).unwrap();
+        assert!(
+            !f.parse_finished(2, ParseResult::Unchanged)
+                .unwrap()
+                .show_toast
+        );
+        assert_eq!(f.status("al092026"), SlotStatus::Idle);
+        assert_ne!(
+            status_message(&f.status("al092026")),
+            status_message(&SlotStatus::OlderCycleReturned)
+        );
+        clock.advance(Duration::from_secs_f64(due + 1.0));
+        f.tick(&active, &mut net);
+        net.respond(AL, NetPoll::Done(Ok(vec![0])));
+        f.tick(&active, &mut net);
+        f.take_parse_job(3).unwrap();
+        f.parse_finished(3, ParseResult::RejectedOlder);
+        clock.advance(Duration::from_secs_f64(due + 1.0));
+        f.tick(&active, &mut net);
+        net.respond(AL, NetPoll::Done(Err("http status: 500".into())));
+        assert!(f.tick(&active, &mut net).show_toast);
+        assert!(matches!(f.status("al092026"), SlotStatus::Retrying { .. }));
+        assert!(!f.tick(&active, &mut net).show_toast);
+    }
+
+    #[test]
     fn parse_failure_is_quiet_and_does_not_spend_the_toast_streak() {
         let clock = FakeClock::new();
         let mut f = AdeckFetcher::with_clock(clock.clone());
@@ -923,7 +993,7 @@ mod tests {
         // A parse failure (bad gzip, or a valid-but-empty a-deck for a
         // brand-new invest) is not a transport problem and must stay quiet,
         // the same as a 404 (L4) — not toast as "Network error".
-        assert!(!f.parse_finished(1, false).unwrap().show_toast);
+        assert!(!f.parse_finished(1, ParseResult::Failed).unwrap().show_toast);
         assert!(matches!(f.status("al092026"), SlotStatus::Retrying { .. }));
 
         // The quiet parse failure must not have armed this storm's toast
@@ -949,7 +1019,11 @@ mod tests {
         clock.advance(Duration::from_secs(1));
         f.tick(&active, &mut net);
         f.take_parse_job(2).unwrap();
-        assert!(!f.parse_finished(2, true).unwrap().show_toast);
+        assert!(
+            !f.parse_finished(2, ParseResult::Accepted)
+                .unwrap()
+                .show_toast
+        );
 
         // Jittered, not a flat REFRESH_SECS (review S9): advance past this
         // storm's actual due delta regardless of jitter's sign.
@@ -986,7 +1060,11 @@ mod tests {
         f.tick(&both, &mut net);
         let (storm, _) = f.take_parse_job(1).unwrap();
         assert_eq!(storm, "ep182026");
-        assert!(!f.parse_finished(1, true).unwrap().show_toast);
+        assert!(
+            !f.parse_finished(1, ParseResult::Accepted)
+                .unwrap()
+                .show_toast
+        );
 
         // A retries (same ongoing failure streak) and fails again.
         clock.advance(Duration::from_secs(30));
@@ -1066,7 +1144,7 @@ mod tests {
         f.tick(&[], &mut net);
         assert!(net.cancelled.contains(&AL.to_owned()));
         assert!(!f.owns_generation(5), "late parse result must be dropped");
-        assert_eq!(f.parse_finished(5, true), None);
+        assert_eq!(f.parse_finished(5, ParseResult::Accepted), None);
         assert_eq!(f.status("al092026"), SlotStatus::Idle);
     }
 
