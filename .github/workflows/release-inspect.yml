@@ -1,21 +1,16 @@
-# RESERVED production transition for issue #41 (plan wx41 section 7). It is NOT
-# wired to release-please.yml and replaces nothing: the legacy upload/publish
-# path in release-please.yml stays untouched until the gated flow is complete.
-#
-# What runs today: `guard`, `preflight` and `resolve`, all read-only
-# (contents: read, no secrets, no environments). What cannot run: `stage`,
-# `promote` and `publish-crate` are off unless the repository variable
-# RELEASE_WRITERS_ENABLED is 'true' (unset by default), and even then each ends
-# in an unconditional blocked step. Their scripts also refuse unless
-# RELEASE_WRITERS_ENABLED=true, the ref is refs/heads/main, the event is
-# workflow_dispatch and an approval record matches the release ID, the four
-# artifact digests and the exact computed changes. See docs/release-production.md
-# for what must be recorded in #41 before a writer is enabled.
+# READ-ONLY inspection for issue #41. This workflow can write nothing: every job
+# has `contents: read`, no secrets, no environments and no write scope, and the
+# scripts it calls make only GET requests. It is NOT wired to release-please.yml
+# and replaces nothing. The legacy upload/publish path in release-please.yml
+# (including its tag_name workflow_dispatch) stays exactly as it was; this
+# workflow never dispatches, reruns or modifies it. Staging, promotion and
+# registry publication are not implemented here; they wait on the owner
+# decisions listed in docs/release-production.md.
 #
 # Trigger: workflow_dispatch only, from main only, with explicit immutable inputs
 # (full 40-hex SHAs and the draft release ID). No push, pull_request or
 # workflow_run trigger, so no untrusted ref can start it.
-name: release-production
+name: release-inspect
 
 on:
   workflow_dispatch:
@@ -38,15 +33,6 @@ on:
         type: string
 
 permissions: {}
-
-# One writer per tag, shared across release workflows. Never cancel a run in
-# progress: a cancelled write could leave a half-staged draft.
-concurrency:
-  group: release-${{ inputs.tag }}
-  cancel-in-progress: false
-
-env:
-  CARGO_TERM_COLOR: always
 
 jobs:
   guard:
@@ -72,11 +58,12 @@ jobs:
           [[ $INPUT_HELPER_SHA == "$GITHUB_SHA" ]] || { echo '::error::helper_sha must equal the dispatching commit'; exit 1; }
 
   # Live settings fail closed: environments, reviewers, main-only branch policy
-  # and variables are read through the API. A missing or unreadable setting is a
+  # and the fingerprint variable are read through the API. Expected to fail until
+  # the owner creates them (docs/release-production.md). A missing or unreadable setting is a
   # failure, never a pass. (Whether GITHUB_TOKEN may read these endpoints is
   # unconfirmed; if it cannot, this job fails, which is the safe outcome.)
   preflight:
-    name: writer preflight (read-only)
+    name: settings preflight (read-only)
     needs: guard
     runs-on: ubuntu-24.04
     permissions:
@@ -98,7 +85,7 @@ jobs:
       - name: Summary
         if: ${{ always() }}
         run: |
-          if [ -f preflight.json ]; then { echo '### Writer preflight'; echo '```json'; cat preflight.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"; fi
+          if [ -f preflight.json ]; then { echo '### Settings preflight'; echo '```json'; cat preflight.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"; fi
 
   # Bind one explicit, immutable candidate: exactly one draft release with this
   # ID, a lightweight tag at source_sha, and matching versions at that commit.
@@ -138,70 +125,3 @@ jobs:
           name: release-candidate-${{ inputs.tag }}-attempt-${{ github.run_attempt }}
           path: candidate.json
           retention-days: 7
-
-  # ---- DISABLED WRITERS ------------------------------------------------------
-  # Not wired to a production gate yet: the gate has no `production` mode (it
-  # needs the committed public key .github/release/appimage-signing.pub.asc) and
-  # the build path is not extracted from release-rehearsal.yml. Until then these
-  # jobs cannot receive gated bytes, so each stops at an explicit blocked step.
-  stage:
-    name: stage draft assets (DISABLED)
-    if: ${{ vars.RELEASE_WRITERS_ENABLED == 'true' }}
-    needs: [guard, preflight, resolve]
-    runs-on: ubuntu-24.04
-    environment: release-publish
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
-        with:
-          ref: ${{ inputs.helper_sha }}
-          persist-credentials: false
-      - name: Blocked until a production gate record and gated bytes exist
-        env:
-          RELEASE_WRITERS_ENABLED: ${{ vars.RELEASE_WRITERS_ENABLED }}
-        run: |
-          echo '::error::stage is disabled: no production gate record is wired in. See docs/release-production.md.'
-          exit 1
-
-  promote:
-    name: promote staged draft (DISABLED)
-    if: ${{ vars.RELEASE_WRITERS_ENABLED == 'true' }}
-    needs: [stage]
-    runs-on: ubuntu-24.04
-    environment: release-publish
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
-        with:
-          ref: ${{ inputs.helper_sha }}
-          persist-credentials: false
-      - name: Blocked until stage can run
-        env:
-          RELEASE_WRITERS_ENABLED: ${{ vars.RELEASE_WRITERS_ENABLED }}
-        run: |
-          echo '::error::promote is disabled: stage is not wired in. See docs/release-production.md.'
-          exit 1
-
-  # Registry publication needs its own approval, separate from the release.
-  # The registry secret is intentionally not referenced anywhere yet.
-  publish-crate:
-    name: publish crate (DISABLED)
-    if: ${{ vars.RELEASE_WRITERS_ENABLED == 'true' && vars.CRATES_PUBLISH_ENABLED == 'true' }}
-    needs: [promote]
-    runs-on: ubuntu-24.04
-    environment: crates-publish
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
-        with:
-          ref: ${{ inputs.source_sha }}
-          persist-credentials: false
-      - name: Blocked until separately approved
-        env:
-          CRATES_PUBLISH_ENABLED: ${{ vars.CRATES_PUBLISH_ENABLED }}
-        run: |
-          echo '::error::publish-crate is disabled. It needs its own approval and CRATES_PUBLISH_ENABLED=true.'
-          exit 1

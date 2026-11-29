@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Read-only preflight for production writers. Fails closed: a missing or
-# unreadable environment, protection rule, branch policy or variable is a
-# failure, and so is an unwaived native launch smoke failure in the gate record.
-# Writes preflight.json (always) and never writes to GitHub.
+# Read-only report of the live settings a future production release would need.
+# Fails closed: a missing or unreadable environment, protection rule, branch
+# policy or variable is a failure, and so is any native launch smoke failure in
+# an optional gate record. Only GET requests are made; it writes preflight.json
+# locally and never writes to GitHub.
 #
 # Usage: release-preflight.sh --repo OWNER/REPO --out preflight.json [--gate gate.json]
 set -uo pipefail
@@ -29,7 +30,7 @@ bad() { checks=$(jq -c --arg n "$1" --arg r "$2" '. + [{check: $n, ok: false, re
 # $1 = environment, $2 = reviewers required (true|false)
 check_env() {
   local env=$1 need_rev=$2 e pol names n
-  if ! e=$(gh api "repos/$repo/environments/$env" 2>/dev/null) || ! jq -e '.name' >/dev/null 2>&1 <<<"$e"; then
+  if ! e=$(gh api "repos/$repo/environments/$env" 2>/dev/null) || ! jq -e --arg n "$env" '.name == $n' >/dev/null 2>&1 <<<"$e"; then
     bad "environment $env" "missing or unreadable (a missing environment is created silently and unprotected)"; return
   fi
   if [[ $need_rev == true ]]; then
@@ -59,14 +60,12 @@ check_var() {
   if jq -e "$2" >/dev/null 2>&1 <<<"$v"; then ok "variable $1"; else bad "variable $1" "value not accepted"; fi
 }
 check_var APPIMAGE_GPG_FPR '.value | test("^[0-9A-F]{40}$")'
-check_var CRATES_PUBLISH_ENABLED '.value == "true" or .value == "false"'
-check_var RELEASE_WRITERS_ENABLED '.value == "true" or .value == "false"'
 
 if [[ -n $gate ]]; then
   if [[ -r $gate ]] && jq -e '.pass == true and (.launch_smoke_failures // null) == []' "$gate" >/dev/null 2>&1; then
-    ok "gate has no unwaived native launch smoke failure"
+    ok "gate has no native launch smoke failure"
   else
-    bad "gate record" "not a pass, unreadable, or has unwaived native launch smoke failures: $(jq -rc '.launch_smoke_failures // "unrecorded"' "$gate" 2>/dev/null || echo unreadable)"
+    bad "gate record" "not a pass, unreadable, or has native launch smoke failures: $(jq -rc '.launch_smoke_failures // "unrecorded"' "$gate" 2>/dev/null || echo unreadable)"
   fi
 fi
 

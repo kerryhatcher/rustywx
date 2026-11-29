@@ -220,6 +220,6 @@ jobs:
       - run: scripts/test-release-gate.sh
       - run: scripts/test-fetch-artifact.sh
       - run: scripts/test-verify-appimage.sh
-      - run: scripts/test-release-writers.sh
+      - run: scripts/test-release-readonly.sh
       - run: sudo apt-get install -y --no-install-recommends python3-yaml
       - run: scripts/test-release-contract.sh
