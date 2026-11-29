@@ -1,0 +1,35 @@
+name: Windows Authenticode rehearsal
+
+on:
+  push:
+    branches: [rehearsal/wx48-windows]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rehearsal:
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/rehearsal/wx48-windows'))
+    name: Native x64 Authenticode rehearsal
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9  # v1
+        with:
+          toolchain: stable
+      - name: Build native x64 binary from selected commit
+        shell: pwsh
+        run: |
+          if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'Expected an x64 host' }
+          if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'Checkout does not match selected commit' }
+          rustc -vV
+          if (-not ((rustc -vV) -match '^host: x86_64-pc-windows-msvc$')) { throw 'Expected native x64 MSVC toolchain' }
+          cargo build --release --locked -p rustywx --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
+      - name: Sign and verify with an ephemeral identity
+        timeout-minutes: 2
+        shell: powershell -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ". '{0}'"
+        run: ./scripts/windows-authenticode-rehearsal.ps1

@@ -1,0 +1,63 @@
+name: macOS ad-hoc rehearsal
+
+on:
+  push:
+    branches: [rehearsal/wx48-macos]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rehearsal:
+    name: Native arm64 bundle and DMG rehearsal
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9  # v1
+        with:
+          toolchain: stable
+      - name: Build native arm64 binary
+        run: |
+          test "$(uname -m)" = arm64
+          cargo build --release --locked --target aarch64-apple-darwin
+          file target/aarch64-apple-darwin/release/rustywx
+          lipo target/aarch64-apple-darwin/release/rustywx -verify_arch arm64
+      - name: Stage and ad-hoc sign bundle
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "rustywx"))')
+          mkdir -p "$RUNNER_TEMP/wx48-stage"
+          python3 packaging/macos/stage-app.py \
+            --binary target/aarch64-apple-darwin/release/rustywx \
+            --version "$version" --output "$RUNNER_TEMP/wx48-stage/rustywx.app"
+          plutil -lint "$RUNNER_TEMP/wx48-stage/rustywx.app/Contents/Info.plist"
+          codesign --force --sign - "$RUNNER_TEMP/wx48-stage/rustywx.app"
+          codesign --verify --strict --verbose=2 "$RUNNER_TEMP/wx48-stage/rustywx.app"
+          codesign --display --verbose=2 "$RUNNER_TEMP/wx48-stage/rustywx.app"
+      - name: Package and read back DMG
+        run: |
+          dmg="$RUNNER_TEMP/rustywx-rehearsal.dmg"
+          mount="$RUNNER_TEMP/wx48-mounted"
+          hdiutil create -volname rustywx -srcfolder "$RUNNER_TEMP/wx48-stage" -format UDZO "$dmg"
+          hdiutil verify "$dmg"
+          mkdir -p "$mount"
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$dmg"
+          trap 'hdiutil detach "$mount"' EXIT
+          plutil -lint "$mount/rustywx.app/Contents/Info.plist"
+          codesign --verify --strict --verbose=2 "$mount/rustywx.app"
+          cmp "$RUNNER_TEMP/wx48-stage/rustywx.app/Contents/MacOS/rustywx" "$mount/rustywx.app/Contents/MacOS/rustywx"
+          set +e
+          assessment=$(spctl --assess --type execute --verbose=4 "$mount/rustywx.app" 2>&1)
+          status=$?
+          set -e
+          printf 'Gatekeeper assessment for ad-hoc signed, non-notarized bundle (exit %s):\n%s\n' "$status" "$assessment"
+          {
+            echo '### Gatekeeper assessment: ad-hoc identity'
+            echo 'This bundle is ad-hoc signed and not notarized; this is not a production trust or native launch test.'
+            printf 'Exit status: %s\n\n' "$status"
+            echo '```text'
+            printf '%s\n' "$assessment"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
