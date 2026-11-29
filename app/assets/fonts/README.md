@@ -17,5 +17,5 @@ license; rustywx's own AGPL-3.0-only license does not apply to these assets.
   icon sets, each under its own license (SIL OFL 1.1, Apache-2.0, MIT, and
   CC BY 4.0), e.g. Font Awesome, Material Design Icons, Weather Icons,
   Octicons, Devicons, and Powerline. See the upstream LICENSE files:
-  https://github.com/ryanoasis/nerd-fonts/blob/master/LICENSE
+  https://raw.githubusercontent.com/ryanoasis/nerd-fonts/master/LICENSE
   Used only for UI icon glyphs (see `src/widgets/mod.rs` — the `nf` module).
