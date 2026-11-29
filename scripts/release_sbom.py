@@ -120,6 +120,7 @@ def stamp(raw, *, root, lock, graph, target, version, subject, source_sha, out):
          f"{sorted(got - graph)[:5]}, only in lock graph {sorted(graph - got)[:5]}")
 
     base = str(root)
+    checkout_uri = re.compile(re.escape(f"file://{base}") + r"(?=[/\\?#]|$)")
 
     def portable(value, field=None):
         if isinstance(value, dict):
@@ -129,7 +130,7 @@ def stamp(raw, *, root, lock, graph, target, version, subject, source_sha, out):
             return [portable(item, field) for item in value]
         if isinstance(value, str):
             if field in {"bom-ref", "purl", "ref", "dependsOn", "provides"}:
-                value = value.replace(f"file://{base}", "file://.")
+                value = checkout_uri.sub("file://.", value)
             need(base not in value, "build path appears outside recognised SBOM references")
         return value
 

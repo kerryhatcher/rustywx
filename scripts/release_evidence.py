@@ -280,21 +280,25 @@ def check_archive(path, row, version):
         if is_zip:
             with zipfile.ZipFile(path) as z:
                 for i in z.infolist():
-                    key = safe_member(i.filename, stem, what)
+                    raw_name = i.orig_filename
+                    need("\0" not in raw_name, f"{what}: NUL in ZIP member name")
+                    member = raw_name.replace("\\", "/")
+                    key = safe_member(member, stem, what)
+                    is_dir = member.endswith("/")
                     need(key not in seen, f"{what}: duplicate member {key}")
                     seen.add(key)
                     need(not i.flag_bits & 0x1, f"{what}: encrypted member {key}")
                     need(not i.flag_bits & 0x60, f"{what}: unsupported ZIP member flags for {key}")
                     need(i.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED),
                          f"{what}: unsupported ZIP compression for {key}")
-                    if not i.is_dir():
+                    if not is_dir:
                         regular_files.add(key)
                     unix = i.external_attr >> 16 if i.create_system == 3 else 0
                     if unix:
                         kind = stat.S_IFMT(unix)
-                        need(kind in ((stat.S_IFDIR,) if i.is_dir() else (stat.S_IFREG,)), f"{what}: non-regular member {key}")
+                        need(kind in ((stat.S_IFDIR,) if is_dir else (stat.S_IFREG,)), f"{what}: non-regular member {key}")
                     if key == want:
-                        need(not i.is_dir() and i.file_size > 0, f"{what}: {want} is not a non-empty regular file")
+                        need(not is_dir and i.file_size > 0, f"{what}: {want} is not a non-empty regular file")
                         exe_ok = True
                 need(z.testzip() is None, f"{what}: corrupt zip member")
         else:
@@ -310,6 +314,12 @@ def check_archive(path, row, version):
                     if key == want:
                         need(m.isreg() and m.size > 0 and m.mode & 0o111, f"{what}: {want} is not a non-empty executable regular file")
                         exe_ok = True
+                # tarfile stops before checking the standard end records.
+                t.fileobj.seek(t.offset)
+                end = bytes(2 * tarfile.BLOCKSIZE)
+                need(t.fileobj.read(len(end)) == end, f"{what}: missing TAR end records")
+                while padding := t.fileobj.read(1 << 20):
+                    need(not padding.strip(b"\0"), f"{what}: nonzero data after TAR end records")
     except (tarfile.TarError, zipfile.BadZipFile, OSError, EOFError, UnicodeError, zlib.error) as e:
         raise Fail(f"{what}: unreadable archive ({e})") from None
     for key in seen:

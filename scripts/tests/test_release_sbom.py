@@ -91,6 +91,11 @@ class StampTests(unittest.TestCase):
         raw["metadata"]["component"]["description"] = f"built in {self.repo}"
         self.fails("build path appears", raw=raw)
 
+    def test_checkout_uri_prefix_is_not_rewritten(self):
+        raw = self._rooted()
+        raw["metadata"]["component"]["purl"] = f"pkg:cargo/rustywx?download_url=file://{self.repo}-other"
+        self.fails("build path appears", raw=raw)
+
     def test_duplicate_reference_outside_components_rejected(self):
         raw = self._rooted()
         raw["services"] = [{"name": "duplicate", "bom-ref": SERDE}]

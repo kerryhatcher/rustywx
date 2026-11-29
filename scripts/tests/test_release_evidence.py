@@ -4,6 +4,7 @@ Run: python3 -I -m unittest discover -s scripts/tests   (just release-evidence-t
 """
 
 import contextlib
+import gzip
 import hashlib
 import importlib.util
 import io
@@ -342,7 +343,7 @@ class BuildNegatives(Base):
             cases = {
                 "parent traversal": ([(exe, R, 0o755, b"bin"), (f"{stem}/../evil", R, 0o644, b"x")], "unsafe member"),
                 "absolute": ([(exe, R, 0o755, b"bin"), ("/etc/evil", R, 0o644, b"x")], "unsafe member"),
-                "backslash": ([(exe, R, 0o755, b"bin"), (f"{stem}\\evil", R, 0o644, b"x")], "unsafe member"),
+                "backslash traversal": ([(exe, R, 0o755, b"bin"), (f"{stem}\\..\\evil", R, 0o644, b"x")], "unsafe member"),
                 "drive": ([(exe, R, 0o755, b"bin"), ("C:evil", R, 0o644, b"x")], "unsafe member"),
                 "outside stem": ([(exe, R, 0o755, b"bin"), ("other/x", R, 0o644, b"x")], "outside"),
                 "duplicate": ([(exe, R, 0o755, b"bin"), (exe, R, 0o755, b"bin")], "duplicate member"),
@@ -392,6 +393,23 @@ class BuildNegatives(Base):
                 (self.payload / name).write_bytes(data)
                 self.write_gate()
                 self.assertFails(self.build(), needle)
+
+    def test_tar_end_records_required(self):
+        name = f"rustywx-{VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+        path = self.payload / name
+        data = gzip.decompress(path.read_bytes())
+        with tarfile.open(path, "r:gz") as archive:
+            list(archive)
+            end = archive.offset
+        for label, changed, reason in (
+            ("missing", data[:end], "missing TAR end records"),
+            ("trailing", data[:end + 1024] + b"extra", "nonzero data after TAR end records"),
+        ):
+            with self.subTest(label):
+                path.write_bytes(gzip.compress(changed))
+                self.rebind(name)
+                self.write_gate()
+                self.assertFails(self.build(), reason)
 
     def test_gzip_valid_member_accepted_when_large(self):
         # Multiple read chunks and bounded decompress steps still accept a good file.
