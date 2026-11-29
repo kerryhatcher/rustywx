@@ -33,6 +33,8 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 # A-deck guidance files are gzip only (spaghetti-models overlay). Already in
 # Cargo.lock via `zip`; this pins it as a direct dependency.
 flate2 = "1"
+# Already in Cargo.lock via nexrad-data; pin as a direct dependency.
+xml = "1.3"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
