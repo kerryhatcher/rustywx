@@ -11,7 +11,7 @@ use crate::geo::{self, RadarSite};
 use crate::location::Coords;
 use crate::melting_layer::MeltingLayerHint;
 use crate::model::{Product, RadialData, SweepData};
-use crate::nhc::{ArrivalTimeContour, NhcBundle, WindProbContour};
+use crate::nhc::{ArrivalTimeContour, ContourPath, NhcBundle, WindProbContour};
 use crate::nonmet;
 use macroquad::material::{
     Material, MaterialParams, gl_use_default_material, gl_use_material, load_material,
@@ -2177,6 +2177,39 @@ fn draw_model_tracks(
     }
 }
 
+fn site_projector(
+    site: &RadarSite,
+    cx: f32,
+    cy: f32,
+    px_per_km: f32,
+) -> impl Fn((f64, f64)) -> (f32, f32) + '_ {
+    move |point| {
+        let km = geo::point_to_km_offset(site.lat, site.lon, point);
+        (cx + km.x * px_per_km, cy + km.y * px_per_km)
+    }
+}
+
+fn contour_path_segments(
+    path: &ContourPath,
+    project: impl Fn((f64, f64)) -> (f32, f32),
+    sw: f32,
+    sh: f32,
+    margin: f32,
+) -> Vec<((f32, f32), (f32, f32))> {
+    let pts: Vec<_> = path.points.iter().copied().map(project).collect();
+    let mut segments: Vec<_> = pts.windows(2).map(|p| (p[0], p[1])).collect();
+    if path.closed && pts.len() > 1 && pts.first() != pts.last() {
+        segments.push((*pts.last().unwrap(), pts[0]));
+    }
+    segments.retain(|&((ax, ay), (bx, by))| {
+        !((ax < -margin && bx < -margin)
+            || (ax > sw + margin && bx > sw + margin)
+            || (ay < -margin && by < -margin)
+            || (ay > sh + margin && by > sh + margin))
+    });
+    segments
+}
+
 /// Draw wind probability contours as colored polygon outlines.
 #[allow(clippy::too_many_arguments)]
 fn draw_contours(
@@ -2192,27 +2225,14 @@ fn draw_contours(
     for contour in contours {
         let color = crate::nhc::wind_prob_color(contour.prob_high);
         let line_color = MacroquadColor::from_rgba(color[0], color[1], color[2], color[3]);
-        for ring in &contour.rings {
-            if ring.len() < 3 {
-                continue;
-            }
-            let pts: Vec<(f32, f32)> = ring
-                .iter()
-                .map(|&(lat, lon)| {
-                    let km = geo::point_to_km_offset(site.lat, site.lon, (lat, lon));
-                    (center_x + km.x * px_per_km, center_y + km.y * px_per_km)
-                })
-                .collect();
-            for i in 0..pts.len() {
-                let (ax, ay) = pts[i];
-                let (bx, by) = pts[(i + 1) % pts.len()];
-                if (ax < -margin && bx < -margin)
-                    || (ax > sw + margin && bx > sw + margin)
-                    || (ay < -margin && by < -margin)
-                    || (ay > sh + margin && by > sh + margin)
-                {
-                    continue;
-                }
+        for path in &contour.paths {
+            for ((ax, ay), (bx, by)) in contour_path_segments(
+                path,
+                site_projector(site, center_x, center_y, px_per_km),
+                sw,
+                sh,
+                margin,
+            ) {
                 draw_line(ax, ay, bx, by, 1.5, line_color);
             }
         }
@@ -2232,30 +2252,16 @@ fn draw_arrival_contours(
     margin: f32,
     color: MacroquadColor,
 ) {
-    let arrival_color = color;
     for contour in contours {
-        for ring in &contour.rings {
-            if ring.len() < 3 {
-                continue;
-            }
-            let pts: Vec<(f32, f32)> = ring
-                .iter()
-                .map(|&(lat, lon)| {
-                    let km = geo::point_to_km_offset(site.lat, site.lon, (lat, lon));
-                    (center_x + km.x * px_per_km, center_y + km.y * px_per_km)
-                })
-                .collect();
-            for i in 0..pts.len() {
-                let (ax, ay) = pts[i];
-                let (bx, by) = pts[(i + 1) % pts.len()];
-                if (ax < -margin && bx < -margin)
-                    || (ax > sw + margin && bx > sw + margin)
-                    || (ay < -margin && by < -margin)
-                    || (ay > sh + margin && by > sh + margin)
-                {
-                    continue;
-                }
-                draw_line(ax, ay, bx, by, 1.5, arrival_color);
+        for path in &contour.paths {
+            for ((ax, ay), (bx, by)) in contour_path_segments(
+                path,
+                site_projector(site, center_x, center_y, px_per_km),
+                sw,
+                sh,
+                margin,
+            ) {
+                draw_line(ax, ay, bx, by, 1.5, color);
             }
         }
     }
@@ -2264,6 +2270,47 @@ fn draw_arrival_contours(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contour_segments_preserve_open_and_closed_paths() {
+        let points = vec![(25.0, -80.0), (26.0, -81.0), (27.0, -82.0)];
+        let project = |(a, b): (f64, f64)| (a as f32, b as f32);
+        let mut path = ContourPath {
+            points: points.clone(),
+            closed: false,
+        };
+        assert_eq!(
+            contour_path_segments(&path, project, 1000.0, 1000.0, 1000.0).len(),
+            2
+        );
+        path.closed = true;
+        assert_eq!(
+            contour_path_segments(&path, project, 1000.0, 1000.0, 1000.0).len(),
+            3
+        );
+        path.points.push(points[0]);
+        let segments = contour_path_segments(&path, project, 1000.0, 1000.0, 1000.0);
+        assert_eq!(segments.len(), 3);
+        assert!(segments.iter().all(|(a, b)| a != b));
+        let parsed = crate::nhc::parse_arrival_kml(
+            "<Placemark><LineString><coordinates>-80,25 -81,26 -82,27</coordinates></LineString></Placemark>",
+        );
+        let segments = contour_path_segments(
+            &parsed[0].paths[0],
+            site_projector(&geo::RADAR_SITES[0], 500.0, 500.0, 0.01),
+            1000.0,
+            1000.0,
+            1000.0,
+        );
+        assert_eq!(segments.len(), 2);
+        assert_ne!(segments[1].1, segments[0].0);
+        path.closed = false;
+        path.points.truncate(2);
+        assert_eq!(
+            contour_path_segments(&path, project, 1000.0, 1000.0, 1000.0).len(),
+            1
+        );
+    }
 
     fn radial(az: f32, gates: Vec<Option<f32>>) -> RadialData {
         RadialData {
