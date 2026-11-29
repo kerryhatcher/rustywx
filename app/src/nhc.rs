@@ -10,13 +10,14 @@
 //! All requests are polled each frame; the bundle is assembled when every
 //! pending request has completed.
 
-use crate::net_port::{NetPoll, NetPort, PlyNet};
+use crate::adeck_fetch::{ATTEMPT_TIMEOUT_SECS, Clock, SystemClock};
+use crate::net_port::{NetBody, NetPoll, NetPort, PlyNet};
 
 use crate::borders::Ring;
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How often to refresh NHC data (every 5 minutes).
 pub const POLL_INTERVAL: Duration = Duration::from_secs(300);
@@ -718,13 +719,7 @@ fn parse_kml_placemarks_checked(kml: &str) -> KmlParse<KmlPlacemark> {
                     skip += 1;
                     continue;
                 }
-                let supported = matches!(
-                    name.namespace.as_deref(),
-                    None | Some("http://www.opengis.net/kml/2.2")
-                        | Some("http://earth.google.com/kml/2.0")
-                        | Some("http://earth.google.com/kml/2.1")
-                        | Some("http://earth.google.com/kml/2.2")
-                );
+                let supported = name.namespace.as_deref().is_none_or(is_kml_namespace);
                 if !supported || (name.local_name == "Placemark" && current.is_some()) {
                     skip = 1;
                     continue;
@@ -1447,8 +1442,16 @@ pub struct LayerSource {
 impl LayerSource {
     /// Retention needs positive evidence: both fields present and not blank.
     fn has_verified_provenance(&self) -> bool {
+        // Only a per-storm product can be tied to its CurrentStorms entry.
+        // Basin-wide products (wind probabilities, GIS) take their URL from
+        // whichever storm lists one, so that entry's advisory says nothing
+        // about the product's own issuance.
+        let storm_product = matches!(
+            self.product,
+            NhcProduct::EarliestArrival | NhcProduct::MostLikelyArrival
+        ) && matches!(self.scope, LayerScope::Storm { .. });
         let known = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.trim().is_empty());
-        known(&self.advisory) && known(&self.issued)
+        storm_product && known(&self.advisory) && known(&self.issued)
     }
 
     fn same_provenance(&self, other: &Self) -> bool {
@@ -1531,7 +1534,7 @@ pub enum GisMeta {
 pub enum GisInput {
     /// Already a valid FeatureCollection.
     Parsed(Value),
-    Raw(Vec<u8>),
+    Raw(NetBody),
     Settled(LayerMiss),
 }
 
@@ -1543,7 +1546,7 @@ pub struct NhcPhase2Input {
     /// Cone 7, track 6, points 5, watches/warnings 8.
     pub gis: [GisInput; 4],
     /// Requested KMZ layers only.
-    pub kmz: Vec<(LayerSource, std::result::Result<Vec<u8>, LayerMiss>)>,
+    pub kmz: Vec<(LayerSource, std::result::Result<NetBody, LayerMiss>)>,
 }
 
 #[derive(Default)]
@@ -1558,23 +1561,53 @@ pub struct NhcPhase2Output {
     pub state: NhcLayerState,
 }
 
-/// True when the first element of the document is `<kml>`. A clean parse of
-/// an HTML error page is empty and must not count as an authoritative result.
-fn kml_root_is_kml(kml: &str) -> bool {
+/// KML namespaces the parser accepts.
+fn is_kml_namespace(ns: &str) -> bool {
+    matches!(
+        ns,
+        "http://www.opengis.net/kml/2.2"
+            | "http://earth.google.com/kml/2.0"
+            | "http://earth.google.com/kml/2.1"
+            | "http://earth.google.com/kml/2.2"
+    )
+}
+
+/// What the first element of a document says about it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum KmlRoot {
+    /// Not `<kml>` (an HTML error page, for one) or unreadable.
+    NotKml,
+    /// `<kml>` with no namespace or a foreign one.
+    Unnamespaced,
+    /// `<kml>` in an accepted KML namespace.
+    Accepted,
+}
+
+/// Classify the document root. A clean parse of an HTML error page is empty
+/// and must not count as an authoritative result.
+fn kml_root(kml: &str) -> KmlRoot {
     use xml::reader::{ParserConfig, XmlEvent};
     for event in ParserConfig::new().create_reader(kml.as_bytes()) {
         match event {
-            Ok(XmlEvent::StartElement { name, .. }) => return name.local_name == "kml",
-            Ok(XmlEvent::EndDocument) | Err(_) => return false,
+            Ok(XmlEvent::StartElement { name, .. }) => {
+                return if name.local_name != "kml" {
+                    KmlRoot::NotKml
+                } else if name.namespace.as_deref().is_some_and(is_kml_namespace) {
+                    KmlRoot::Accepted
+                } else {
+                    KmlRoot::Unnamespaced
+                };
+            }
+            Ok(XmlEvent::EndDocument) | Err(_) => return KmlRoot::NotKml,
             _ => {}
         }
     }
-    false
+    KmlRoot::NotKml
 }
 
 fn kmz_layer<T>(
     source: &LayerSource,
-    bytes: &std::result::Result<Vec<u8>, LayerMiss>,
+    bytes: &std::result::Result<NetBody, LayerMiss>,
     parse: impl FnOnce(&str) -> KmlParse<T>,
 ) -> (Vec<T>, LayerState) {
     let failed = |why: String| {
@@ -1594,16 +1627,22 @@ fn kmz_layer<T>(
         Err(LayerMiss::Failed(why)) => return failed(why.clone()),
         Ok(bytes) => bytes,
     };
-    let kml = match extract_kml_from_kmz(bytes) {
+    let kml = match extract_kml_from_kmz(bytes.as_bytes()) {
         Ok(kml) => kml,
         Err(e) => return failed(format!("{e:#}")),
     };
-    if !kml_root_is_kml(&kml) {
+    let root = kml_root(&kml);
+    if root == KmlRoot::NotKml {
         return failed("KML entry root element is not <kml>".into());
     }
     let parsed = parse(&kml);
     if let Some(stop) = parsed.stop {
         return failed(format!("KML parse stopped: {stop:?}"));
+    }
+    // An empty result is only authoritative ("nothing to draw") when the
+    // document positively identifies itself as KML.
+    if parsed.items.is_empty() && root != KmlRoot::Accepted {
+        return failed("empty KML has no accepted KML namespace".into());
     }
     (
         parsed.items,
@@ -1721,7 +1760,7 @@ pub fn parse_phase2(input: &NhcPhase2Input) -> NhcPhase2Output {
     for (slot, (layer, gis)) in [7u32, 6, 5, 8].into_iter().zip(&input.gis).enumerate() {
         let checked = match gis {
             GisInput::Parsed(value) => Ok(Cow::Borrowed(value)),
-            GisInput::Raw(bytes) => std::str::from_utf8(bytes)
+            GisInput::Raw(bytes) => std::str::from_utf8(bytes.as_bytes())
                 .map_err(|e| format!("GIS layer {layer} is not valid UTF-8: {e}"))
                 .and_then(|body| parse_gis_layer(body).map_err(|e| format!("{e:#}")))
                 .and_then(|value| {
@@ -1896,7 +1935,7 @@ enum NhcFetchPhase {
         results: NhcBundle,
         /// Cone 7, track 6, points 5, watches/warnings 8; `None` until settled.
         gis: [Option<GisInput>; 4],
-        kmz: Vec<(LayerSource, std::result::Result<Vec<u8>, LayerMiss>)>,
+        kmz: Vec<(LayerSource, std::result::Result<NetBody, LayerMiss>)>,
     },
     /// Every request settled; the next poll hands the input to the caller.
     Phase2Ready {
@@ -1919,6 +1958,9 @@ enum NhcFetchPhase {
 pub struct NhcFetchState {
     phase: NhcFetchPhase,
     cycle: u64,
+    clock: Box<dyn Clock>,
+    /// When the current network wait gives up on whatever has not settled.
+    deadline: Option<Instant>,
 }
 
 /// Owned phase-1 bodies ready for background metadata/GIS parsing.
@@ -1952,7 +1994,27 @@ impl NhcFetchState {
         Self {
             phase: NhcFetchPhase::Idle,
             cycle: 0,
+            clock: Box::new(SystemClock),
+            deadline: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_clock(clock: impl Clock + 'static) -> Self {
+        Self {
+            clock: Box::new(clock),
+            ..Self::new()
+        }
+    }
+
+    /// Start a network wait using the app's existing per-attempt transport
+    /// deadline (`ATTEMPT_TIMEOUT_SECS`; Ply sets no HTTP timeout itself).
+    fn arm_deadline(&mut self) {
+        self.deadline = Some(self.clock.now() + Duration::from_secs_f64(ATTEMPT_TIMEOUT_SECS));
+    }
+
+    fn deadline_passed(&self) -> bool {
+        self.deadline.is_some_and(|d| self.clock.now() >= d)
     }
 
     /// Identifier of the most recently started fetch cycle.
@@ -1995,6 +2057,7 @@ impl NhcFetchState {
         for layer in [5, 6, 7, 8] {
             fire_gis_layer(net, layer);
         }
+        self.arm_deadline();
         self.phase = NhcFetchPhase::Phase1;
     }
 
@@ -2058,7 +2121,16 @@ impl NhcFetchState {
         let storms = net.poll(NET_ID_CURRENT_STORMS);
         let storms = match storms {
             NetPoll::Pending | NetPoll::Missing => {
-                self.phase = NhcFetchPhase::Phase1;
+                if self.deadline_passed() {
+                    for id in phase_one_net_ids() {
+                        net.cancel(&id);
+                    }
+                    self.phase = NhcFetchPhase::Error(
+                        "CurrentStorms.json: timed out waiting for response".into(),
+                    );
+                } else {
+                    self.phase = NhcFetchPhase::Phase1;
+                }
                 return None;
             }
             NetPoll::Done(Ok(body)) => String::from_utf8(body).unwrap_or_default(),
@@ -2130,14 +2202,15 @@ impl NhcFetchState {
         // Only a `NotSettled` layer becomes a request. A settled error or a
         // metadata parse failure is final: it is never refetched or re-parsed.
         let mut gis: [Option<GisInput>; 4] = [None, None, None, None];
-        let kmz: Vec<(LayerSource, std::result::Result<Vec<u8>, LayerMiss>)> = Vec::new();
+        let kmz: Vec<(LayerSource, std::result::Result<NetBody, LayerMiss>)> = Vec::new();
         for (slot, (layer, meta)) in [7u32, 6, 5, 8].into_iter().zip(gis_meta).enumerate() {
             match meta {
                 GisMeta::Parsed(value) => gis[slot] = Some(GisInput::Parsed(value)),
                 GisMeta::Settled(miss) => gis[slot] = Some(GisInput::Settled(miss)),
                 GisMeta::NotSettled => {
                     let net_id = format!("{NET_ID_GIS_PREFIX}{layer}");
-                    if matches!(net.poll(&net_id), NetPoll::Missing) {
+                    // Presence only: polling would copy a finished body.
+                    if !net.is_known(&net_id) {
                         fire_gis_layer(net, layer);
                     }
                     pending.push(PendingRequest {
@@ -2241,6 +2314,7 @@ impl NhcFetchState {
         }
 
         results.metas = metas;
+        self.arm_deadline();
         self.settle_or_wait(pending, results, gis, kmz);
     }
 
@@ -2251,7 +2325,7 @@ impl NhcFetchState {
         pending: Vec<PendingRequest>,
         results: NhcBundle,
         gis: [Option<GisInput>; 4],
-        kmz: Vec<(LayerSource, std::result::Result<Vec<u8>, LayerMiss>)>,
+        kmz: Vec<(LayerSource, std::result::Result<NetBody, LayerMiss>)>,
     ) {
         if pending.is_empty() {
             let gis = gis.map(|g| {
@@ -2348,7 +2422,7 @@ impl NhcFetchState {
         mut pending: Vec<PendingRequest>,
         mut results: NhcBundle,
         mut gis: [Option<GisInput>; 4],
-        mut kmz: Vec<(LayerSource, std::result::Result<Vec<u8>, LayerMiss>)>,
+        mut kmz: Vec<(LayerSource, std::result::Result<NetBody, LayerMiss>)>,
     ) {
         let gis_slot = |layer: u32| match layer {
             7 => Some(0),
@@ -2360,11 +2434,41 @@ impl NhcFetchState {
         // Poll all pending requests. Bytes move on unparsed.
         let mut still_pending = Vec::new();
         for req in pending.drain(..) {
-            let resp = net.poll(&req.net_id);
-            match resp {
-                NetPoll::Pending | NetPoll::Missing => {
-                    still_pending.push(req);
+            // Heavy layers keep the transport's own buffer; small text and
+            // image products take the owned copy as before.
+            if matches!(req.kind, PendingKind::Kmz(_) | PendingKind::GisLayer { .. }) {
+                match net.poll_shared(&req.net_id) {
+                    NetPoll::Pending | NetPoll::Missing => still_pending.push(req),
+                    NetPoll::Done(Ok(body)) => match req.kind {
+                        PendingKind::Kmz(source) => kmz.push((source, Ok(body))),
+                        PendingKind::GisLayer { layer } => {
+                            if let Some(slot) = gis_slot(layer) {
+                                gis[slot] = Some(GisInput::Raw(body));
+                            }
+                        }
+                        PendingKind::TextProduct { .. } | PendingKind::Image { .. } => {}
+                    },
+                    NetPoll::Done(Err(e)) => {
+                        if !crate::net_port::is_http_not_found(&e) {
+                            eprintln!("nhc: request {} failed: {e}", req.net_id);
+                        }
+                        match req.kind {
+                            PendingKind::Kmz(source) => {
+                                kmz.push((source, Err(LayerMiss::from_error(e))));
+                            }
+                            PendingKind::GisLayer { layer } => {
+                                if let Some(slot) = gis_slot(layer) {
+                                    gis[slot] = Some(GisInput::Settled(LayerMiss::from_error(e)));
+                                }
+                            }
+                            PendingKind::TextProduct { .. } | PendingKind::Image { .. } => {}
+                        }
+                    }
                 }
+                continue;
+            }
+            match net.poll(&req.net_id) {
+                NetPoll::Pending | NetPoll::Missing => still_pending.push(req),
                 NetPoll::Done(Ok(r)) => match req.kind {
                     PendingKind::TextProduct {
                         storm_id,
@@ -2384,23 +2488,17 @@ impl NhcFetchState {
                         }
                     }
                     PendingKind::Image { storm_id, index } => {
-                        let bytes = r;
-                        if !bytes.is_empty()
+                        if !r.is_empty()
                             && let Some(entry) = results
                                 .image_products
                                 .iter_mut()
                                 .find(|(id, _)| *id == storm_id)
                             && index < entry.1.len()
                         {
-                            entry.1[index].data = Some(bytes);
+                            entry.1[index].data = Some(r);
                         }
                     }
-                    PendingKind::Kmz(source) => kmz.push((source, Ok(r))),
-                    PendingKind::GisLayer { layer } => {
-                        if let Some(slot) = gis_slot(layer) {
-                            gis[slot] = Some(GisInput::Raw(r));
-                        }
-                    }
+                    PendingKind::Kmz(_) | PendingKind::GisLayer { .. } => {}
                 },
                 NetPoll::Done(Err(e)) => {
                     // 404s are expected: not all products exist for every storm
@@ -2408,17 +2506,25 @@ impl NhcFetchState {
                     if !crate::net_port::is_http_not_found(&e) {
                         eprintln!("nhc: request {} failed: {e}", req.net_id);
                     }
-                    match req.kind {
-                        PendingKind::Kmz(source) => {
-                            kmz.push((source, Err(LayerMiss::from_error(e))));
+                }
+            }
+        }
+
+        // Settle deadline. Checked after polling, so a response that landed
+        // this frame is kept even when the deadline also elapsed.
+        if !still_pending.is_empty() && self.deadline_passed() {
+            for req in still_pending.drain(..) {
+                net.cancel(&req.net_id);
+                let timed_out = || LayerMiss::Failed("timed out waiting for response".into());
+                match req.kind {
+                    PendingKind::Kmz(source) => kmz.push((source, Err(timed_out()))),
+                    PendingKind::GisLayer { layer } => {
+                        if let Some(slot) = gis_slot(layer) {
+                            gis[slot] = Some(GisInput::Settled(timed_out()));
                         }
-                        PendingKind::GisLayer { layer } => {
-                            if let Some(slot) = gis_slot(layer) {
-                                gis[slot] = Some(GisInput::Settled(LayerMiss::from_error(e)));
-                            }
-                        }
-                        PendingKind::TextProduct { .. } | PendingKind::Image { .. } => {}
                     }
+                    // Optional extras: the cycle completes without them.
+                    PendingKind::TextProduct { .. } | PendingKind::Image { .. } => {}
                 }
             }
         }
@@ -2430,6 +2536,21 @@ impl NhcFetchState {
 /// Request provenance of one KMZ layer, from the meta that supplied its URL.
 fn kmz_source(product: NhcProduct, meta: &StormMeta, url: &str) -> LayerSource {
     let known = |v: &str| (!v.trim().is_empty()).then(|| v.to_owned());
+    let basin_wide = matches!(
+        product,
+        NhcProduct::WindProb34 | NhcProduct::WindProb50 | NhcProduct::WindProb64
+    );
+    if basin_wide {
+        // One basin-wide file, requested through whichever storm lists it:
+        // that storm's advisory is not the file's provenance.
+        return LayerSource {
+            product,
+            scope: LayerScope::Basin,
+            url: url.to_owned(),
+            advisory: None,
+            issued: None,
+        };
+    }
     LayerSource {
         product,
         scope: LayerScope::Storm {
@@ -3869,27 +3990,26 @@ mod transport_tests {
             &input.gis[1],
             GisInput::Settled(LayerMiss::NotFound)
         ));
-        assert!(matches!(&input.gis[2], GisInput::Raw(b) if b == b"{}"));
+        assert!(matches!(&input.gis[2], GisInput::Raw(b) if b.as_bytes() == b"{}"));
         assert!(matches!(
             &input.gis[3],
             GisInput::Settled(LayerMiss::NotFound)
         ));
         assert_eq!(input.kmz.len(), 2);
         for (source, bytes) in &input.kmz {
-            assert_eq!(
-                source.scope,
-                LayerScope::Storm {
-                    id: "al022026".into()
-                }
-            );
-            assert_eq!(source.advisory.as_deref(), Some("5"));
-            assert_eq!(source.issued.as_deref(), Some("2026-09-01T15:00:00.000Z"));
+            // Basin-wide files take no storm's advisory as their own.
+            assert_eq!(source.scope, LayerScope::Basin);
+            assert_eq!(source.advisory, None);
+            assert_eq!(source.issued, None);
             match source.product {
                 NhcProduct::WindProb34 => {
                     assert_eq!(source.url, "https://example.test/34.kmz");
                     assert_eq!(bytes.as_ref().err(), Some(&LayerMiss::NotFound));
                 }
-                NhcProduct::WindProb50 => assert_eq!(bytes.as_deref().ok(), Some(&b"kmz"[..])),
+                NhcProduct::WindProb50 => assert_eq!(
+                    bytes.as_ref().ok().map(NetBody::as_bytes),
+                    Some(&b"kmz"[..])
+                ),
                 ref other => panic!("unexpected product {other:?}"),
             }
         }
@@ -4033,7 +4153,10 @@ mod phase2_tests {
             cycle: 3,
             metas: Vec::new(),
             gis,
-            kmz,
+            kmz: kmz
+                .into_iter()
+                .map(|(source, bytes)| (source, bytes.map(NetBody::from)))
+                .collect(),
         }
     }
 
@@ -4042,7 +4165,7 @@ mod phase2_tests {
     }
 
     fn raw(body: &str) -> GisInput {
-        GisInput::Raw(body.as_bytes().to_vec())
+        GisInput::Raw(body.as_bytes().to_vec().into())
     }
 
     fn feature(layer: &str, advisory: &str, geometry: &str) -> String {
@@ -4138,7 +4261,7 @@ mod phase2_tests {
             ),
             (
                 known(NhcProduct::EarliestArrival, "al022026"),
-                Ok(kmz(b"<kml/>")),
+                Ok(kmz(br#"<kml xmlns="http://www.opengis.net/kml/2.2"/>"#)),
             ),
             (known(NhcProduct::MostLikelyArrival, "al022026"), Ok(html)),
         ];
@@ -4255,7 +4378,7 @@ mod phase2_tests {
                 raw("null"),
                 GisInput::Settled(LayerMiss::NotFound),
                 GisInput::Settled(LayerMiss::Failed("timeout".into())),
-                GisInput::Raw(vec![0xff]),
+                GisInput::Raw(vec![0xff].into()),
             ],
             Vec::new(),
         ));
@@ -4296,7 +4419,7 @@ mod phase2_tests {
     }
 
     fn data_len(b: &NhcBundle) -> usize {
-        b.wind_probs_34kt.len()
+        b.earliest_arrival.len()
     }
 
     fn install(
@@ -4311,27 +4434,33 @@ mod phase2_tests {
         let mut slot = None;
         install(
             &mut slot,
-            vec![(known(NhcProduct::WindProb34, "al022026"), Ok(good_kmz()))],
+            vec![(
+                known(NhcProduct::EarliestArrival, "al022026"),
+                Ok(good_kmz()),
+            )],
         );
         assert_eq!(data_len(slot.as_ref().unwrap()), 1);
         // Storm B is selected now, and its layer fails.
         install(
             &mut slot,
-            vec![failed(known(NhcProduct::WindProb34, "al032026"))],
+            vec![failed(known(NhcProduct::EarliestArrival, "al032026"))],
         );
         let b = slot.as_ref().unwrap();
         assert_eq!(data_len(b), 0);
-        assert!(b.layer_state.wind_probs_34kt.data_source.is_none());
+        assert!(b.layer_state.earliest_arrival.data_source.is_none());
         assert!(matches!(
-            b.layer_state.wind_probs_34kt.outcome,
+            b.layer_state.earliest_arrival.outcome,
             LayerOutcome::Failed { .. }
         ));
         // Same storm id but another URL is not the same product either.
         install(
             &mut slot,
-            vec![(known(NhcProduct::WindProb34, "al032026"), Ok(good_kmz()))],
+            vec![(
+                known(NhcProduct::EarliestArrival, "al032026"),
+                Ok(good_kmz()),
+            )],
         );
-        let mut moved = known(NhcProduct::WindProb34, "al032026");
+        let mut moved = known(NhcProduct::EarliestArrival, "al032026");
         moved.url.push_str("?v=2");
         install(&mut slot, vec![failed(moved)]);
         assert_eq!(data_len(slot.as_ref().unwrap()), 0);
@@ -4339,12 +4468,12 @@ mod phase2_tests {
 
     #[test]
     fn retention_is_bounded_and_keeps_original_source() {
-        let src = known(NhcProduct::WindProb34, "al022026");
+        let src = known(NhcProduct::EarliestArrival, "al022026");
         let mut slot = None;
         install(&mut slot, vec![(src.clone(), Ok(good_kmz()))]);
         for cycle in 1..=2u8 {
             install(&mut slot, vec![failed(src.clone())]);
-            let state = &slot.as_ref().unwrap().layer_state.wind_probs_34kt;
+            let state = &slot.as_ref().unwrap().layer_state.earliest_arrival;
             assert_eq!(data_len(slot.as_ref().unwrap()), 1, "cycle {cycle}");
             assert_eq!(state.retained_cycles, cycle);
             assert_eq!(state.data_source.as_ref(), Some(&src));
@@ -4353,13 +4482,13 @@ mod phase2_tests {
         install(&mut slot, vec![failed(src.clone())]);
         let b = slot.as_ref().unwrap();
         assert_eq!(data_len(b), 0);
-        assert!(b.layer_state.wind_probs_34kt.data_source.is_none());
-        assert_eq!(b.layer_state.wind_probs_34kt.retained_cycles, 0);
+        assert!(b.layer_state.earliest_arrival.data_source.is_none());
+        assert_eq!(b.layer_state.earliest_arrival.retained_cycles, 0);
     }
 
     #[test]
     fn fresh_layer_resets_retention_and_absent_clears() {
-        let src = known(NhcProduct::WindProb34, "al022026");
+        let src = known(NhcProduct::EarliestArrival, "al022026");
         let mut slot = None;
         install(&mut slot, vec![(src.clone(), Ok(good_kmz()))]);
         install(&mut slot, vec![failed(src.clone())]);
@@ -4368,7 +4497,7 @@ mod phase2_tests {
             slot.as_ref()
                 .unwrap()
                 .layer_state
-                .wind_probs_34kt
+                .earliest_arrival
                 .retained_cycles,
             0
         );
@@ -4390,12 +4519,15 @@ mod phase2_tests {
             let mut slot = None;
             install(
                 &mut slot,
-                vec![(known(NhcProduct::WindProb34, "al022026"), Ok(good_kmz()))],
+                vec![(
+                    known(NhcProduct::EarliestArrival, "al022026"),
+                    Ok(good_kmz()),
+                )],
             );
             install(
                 &mut slot,
                 vec![failed(source(
-                    NhcProduct::WindProb34,
+                    NhcProduct::EarliestArrival,
                     "al022026",
                     advisory,
                     issued,
@@ -4416,7 +4548,7 @@ mod phase2_tests {
             (Some("5"), Some(" ")),
         ];
         for (advisory, issued) in blanks {
-            let unknown = source(NhcProduct::WindProb34, "al022026", advisory, issued);
+            let unknown = source(NhcProduct::EarliestArrival, "al022026", advisory, issued);
             // Equal unknown provenance on both sides is still unproven.
             let mut slot = None;
             install(&mut slot, vec![(unknown.clone(), Ok(good_kmz()))]);
@@ -4430,7 +4562,10 @@ mod phase2_tests {
             let mut slot = None;
             install(
                 &mut slot,
-                vec![(known(NhcProduct::WindProb34, "al022026"), Ok(good_kmz()))],
+                vec![(
+                    known(NhcProduct::EarliestArrival, "al022026"),
+                    Ok(good_kmz()),
+                )],
             );
             install(&mut slot, vec![failed(unknown.clone())]);
             assert_eq!(data_len(slot.as_ref().unwrap()), 0);
@@ -4439,7 +4574,7 @@ mod phase2_tests {
             install(&mut slot, vec![(unknown, Ok(good_kmz()))]);
             install(
                 &mut slot,
-                vec![failed(known(NhcProduct::WindProb34, "al022026"))],
+                vec![failed(known(NhcProduct::EarliestArrival, "al022026"))],
             );
             assert_eq!(data_len(slot.as_ref().unwrap()), 0);
         }
@@ -4450,12 +4585,12 @@ mod phase2_tests {
         let mut slot = None;
         install(
             &mut slot,
-            vec![failed(known(NhcProduct::WindProb34, "al022026"))],
+            vec![failed(known(NhcProduct::EarliestArrival, "al022026"))],
         );
         let b = slot.unwrap();
         assert_eq!(data_len(&b), 0);
         assert!(matches!(
-            b.layer_state.wind_probs_34kt.outcome,
+            b.layer_state.earliest_arrival.outcome,
             LayerOutcome::Failed { .. }
         ));
     }
@@ -4592,5 +4727,264 @@ mod phase2_tests {
         let _: fn(&str) -> Result<Value> = parse_gis_layer;
         type Layer<'a> = Option<&'a Value>;
         let _: fn(Layer, Layer, Layer, Layer) -> Vec<StormGis> = parse_gis_storms;
+    }
+}
+
+#[cfg(test)]
+mod settle_tests {
+    use super::*;
+    use crate::net_port::FakeNet;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    #[derive(Clone)]
+    struct FakeClock(Rc<Cell<Instant>>);
+    impl FakeClock {
+        fn new() -> Self {
+            Self(Rc::new(Cell::new(Instant::now())))
+        }
+        fn advance(&self, secs: f64) {
+            self.0.set(self.0.get() + Duration::from_secs_f64(secs));
+        }
+    }
+    impl Clock for FakeClock {
+        fn now(&self) -> Instant {
+            self.0.get()
+        }
+    }
+
+    const BEFORE: f64 = ATTEMPT_TIMEOUT_SECS - 1.0;
+    const AFTER: f64 = ATTEMPT_TIMEOUT_SECS + 1.0;
+    const NS: &str = "http://www.opengis.net/kml/2.2";
+
+    fn unsettled() -> [GisMeta; 4] {
+        std::array::from_fn(|_| GisMeta::NotSettled)
+    }
+
+    fn metas_with_kmz() -> Vec<StormMeta> {
+        let mut metas = parse_current_storms(
+            r#"{"activeStorms":[{"id":"al022026","binNumber":"AT2","name":"B","classification":"TS","intensity":"40","pressure":"1000","latitudeNumeric":1.0,"longitudeNumeric":2.0,"lastUpdate":"2026-09-01T15:00:00.000Z"}]}"#,
+        )
+        .unwrap();
+        metas[0].advisory_num = "5".into();
+        metas[0].wind_probs_34kt_kmz = "https://example.test/34.kmz".into();
+        metas[0].earliest_arrival_kmz = "https://example.test/early.kmz".into();
+        metas
+    }
+
+    fn to_phase2(clock: &FakeClock, net: &mut FakeNet, metas: Vec<StormMeta>) -> NhcFetchState {
+        let mut state = NhcFetchState::with_clock(clock.clone());
+        state.start_with(net);
+        net.respond(NET_ID_CURRENT_STORMS, NetPoll::Done(Ok(b"{}".to_vec())));
+        assert!(matches!(
+            state.poll_with(net),
+            Some(Ok(NhcPoll::Metadata(_)))
+        ));
+        state.accept_metadata_with(net, metas, unsettled());
+        state
+    }
+
+    fn handoff(state: &mut NhcFetchState, net: &mut FakeNet) -> NhcPhase2Input {
+        // Settling happens on one poll; the handoff on the next.
+        let first = state.poll_with(net);
+        let second = if first.is_none() {
+            state.poll_with(net)
+        } else {
+            first
+        };
+        match second {
+            Some(Ok(NhcPoll::Phase2(input))) => input,
+            _ => panic!("expected the phase-two handoff"),
+        }
+    }
+
+    #[test]
+    fn pending_and_missing_layers_settle_failed_at_the_transport_deadline() {
+        let clock = FakeClock::new();
+        let mut net = FakeNet::default();
+        let mut state = to_phase2(&clock, &mut net, metas_with_kmz());
+        // One GIS layer vanished from the transport (Missing), the rest hang.
+        net.evict("nhc-gis-6");
+        clock.advance(BEFORE);
+        assert!(state.poll_with(&mut net).is_none());
+        assert!(state.is_fetching() && !state.is_awaiting_phase2());
+        clock.advance(AFTER - BEFORE);
+        let input = handoff(&mut state, &mut net);
+        for g in &input.gis {
+            assert!(
+                matches!(g, GisInput::Settled(LayerMiss::Failed(why)) if why.contains("timed out")),
+            );
+        }
+        assert_eq!(input.kmz.len(), 2);
+        for (_, bytes) in &input.kmz {
+            assert!(matches!(bytes, Err(LayerMiss::Failed(why)) if why.contains("timed out")));
+        }
+        assert!(net.cancelled.contains(&"nhc-kmz-windprob-34".to_string()));
+    }
+
+    #[test]
+    fn a_response_that_lands_with_the_deadline_is_kept() {
+        let clock = FakeClock::new();
+        let mut net = FakeNet::default();
+        let mut state = to_phase2(&clock, &mut net, metas_with_kmz());
+        net.respond("nhc-gis-5", NetPoll::Done(Ok(b"{}".to_vec())));
+        net.respond("nhc-kmz-windprob-34", NetPoll::Done(Ok(b"kmz".to_vec())));
+        clock.advance(AFTER);
+        let input = handoff(&mut state, &mut net);
+        assert!(matches!(&input.gis[2], GisInput::Raw(b) if b.as_bytes() == b"{}"));
+        assert!(
+            input
+                .kmz
+                .iter()
+                .any(|(s, b)| s.product == NhcProduct::WindProb34 && b.is_ok())
+        );
+        assert!(
+            input
+                .kmz
+                .iter()
+                .any(|(s, b)| s.product == NhcProduct::EarliestArrival && b.is_err())
+        );
+    }
+
+    #[test]
+    fn unanswered_current_storms_fails_the_cycle_instead_of_hanging() {
+        let clock = FakeClock::new();
+        let mut net = FakeNet::default();
+        let mut state = NhcFetchState::with_clock(clock.clone());
+        state.start_with(&mut net);
+        clock.advance(BEFORE);
+        assert!(state.poll_with(&mut net).is_none());
+        assert!(state.is_fetching());
+        clock.advance(AFTER - BEFORE);
+        assert!(state.poll_with(&mut net).is_none());
+        assert!(matches!(state.poll_with(&mut net), Some(Err(_))));
+        assert!(!state.is_fetching());
+        for id in phase_one_net_ids() {
+            assert!(!net.live.contains(&id), "{id} still live");
+        }
+    }
+
+    #[test]
+    fn gis_presence_check_does_not_copy_a_finished_body_or_refire_it() {
+        let clock = FakeClock::new();
+        let mut net = FakeNet::default();
+        let mut state = NhcFetchState::with_clock(clock.clone());
+        state.start_with(&mut net);
+        net.respond(NET_ID_CURRENT_STORMS, NetPoll::Done(Ok(b"{}".to_vec())));
+        state.poll_with(&mut net);
+        net.respond("nhc-gis-7", NetPoll::Done(Ok(vec![b'x'; 1024])));
+        net.evict("nhc-gis-6");
+        let (copies, fired) = (net.body_copies, net.fired.len());
+        state.accept_metadata_with(&mut net, vec![], unsettled());
+        assert_eq!(net.body_copies, copies, "presence check copied a body");
+        // Only the evicted layer is fired again.
+        assert_eq!(net.fired.len(), fired + 1);
+        assert_eq!(net.fired.last().unwrap().0, "nhc-gis-6");
+    }
+
+    #[test]
+    fn basin_wide_and_unverifiable_sources_are_never_retained() {
+        let src = |product, scope| LayerSource {
+            product,
+            scope,
+            url: "https://example.test/x.kmz".into(),
+            advisory: Some("5".into()),
+            issued: Some("2026-09-01T15:00:00Z".into()),
+        };
+        let storm = || LayerScope::Storm {
+            id: "al022026".into(),
+        };
+        for product in [
+            NhcProduct::WindProb34,
+            NhcProduct::WindProb50,
+            NhcProduct::WindProb64,
+            NhcProduct::Gis(7),
+            NhcProduct::GisSet,
+        ] {
+            let s = src(product, storm());
+            assert!(!s.has_verified_provenance());
+            assert!(!s.same_provenance(&s.clone()));
+        }
+        let basin = src(NhcProduct::EarliestArrival, LayerScope::Basin);
+        assert!(!basin.has_verified_provenance());
+        let arrival = src(NhcProduct::MostLikelyArrival, storm());
+        assert!(arrival.same_provenance(&arrival.clone()));
+    }
+
+    #[test]
+    fn wind_prob_requests_carry_basin_scope_without_a_storm_advisory() {
+        let metas = metas_with_kmz();
+        let wind = kmz_source(NhcProduct::WindProb34, &metas[0], "u");
+        assert_eq!(wind.scope, LayerScope::Basin);
+        assert!(wind.advisory.is_none() && wind.issued.is_none());
+        let arrival = kmz_source(NhcProduct::EarliestArrival, &metas[0], "u");
+        assert_eq!(arrival.advisory.as_deref(), Some("5"));
+        assert!(arrival.has_verified_provenance());
+    }
+
+    fn arrival_layer(kml: &str) -> LayerState {
+        let source = LayerSource {
+            product: NhcProduct::EarliestArrival,
+            scope: LayerScope::Storm {
+                id: "al022026".into(),
+            },
+            url: "u".into(),
+            advisory: Some("5".into()),
+            issued: Some("t".into()),
+        };
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut w = zip::ZipWriter::new(&mut buf);
+            w.start_file("a.kml", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            std::io::Write::write_all(&mut w, kml.as_bytes()).unwrap();
+            w.finish().unwrap();
+        }
+        let body = NetBody::from(buf.into_inner());
+        kmz_layer(&source, &Ok(body), parse_arrival_kml_checked).1
+    }
+
+    #[test]
+    fn valid_empty_kml_needs_an_accepted_namespace() {
+        for kml in [
+            "<kml/>".to_string(),
+            "<kml></kml>".to_string(),
+            r#"<kml xmlns="urn:foreign"/>"#.to_string(),
+            r#"<kml xmlns="http://example.test/kml/2.2"><Document/></kml>"#.to_string(),
+        ] {
+            match arrival_layer(&kml).outcome {
+                LayerOutcome::Failed { why, .. } => assert!(why.contains("namespace"), "{why}"),
+                other => panic!("{kml}: {other:?}"),
+            }
+        }
+        for ns in [
+            NS,
+            "http://earth.google.com/kml/2.0",
+            "http://earth.google.com/kml/2.1",
+            "http://earth.google.com/kml/2.2",
+        ] {
+            let layer = arrival_layer(&format!(r#"<kml xmlns="{ns}"/>"#));
+            assert!(matches!(layer.outcome, LayerOutcome::Fresh(_)), "{ns}");
+        }
+        // Real content is unaffected by the namespace rule.
+        let placemark = "<Placemark><name>a</name><LineString><coordinates>-80,25 -81,26</coordinates></LineString></Placemark>";
+        let layer = arrival_layer(&format!("<kml>{placemark}</kml>"));
+        assert!(matches!(layer.outcome, LayerOutcome::Fresh(_)));
+    }
+
+    #[test]
+    fn shared_body_reads_the_same_bytes_without_a_copy_of_the_wrapper() {
+        let body = NetBody::from(vec![1, 2, 3]);
+        assert_eq!((body.len(), body.is_empty()), (3, false));
+        assert_eq!(body.as_ref(), &[1, 2, 3]);
+        // The default shared poll hands the owned buffer through unchanged.
+        let mut net = FakeNet::default();
+        net.get("id", "u", &[]);
+        net.respond("id", NetPoll::Done(Ok(vec![9, 8])));
+        match net.poll_shared("id") {
+            NetPoll::Done(Ok(b)) => assert_eq!(b.as_bytes(), [9, 8]),
+            _ => panic!("expected a body"),
+        }
+        assert!(matches!(net.poll_shared("gone"), NetPoll::Missing));
     }
 }

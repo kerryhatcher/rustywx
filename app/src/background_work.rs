@@ -213,7 +213,7 @@ impl ParsePayload {
                 let kmz: usize = input
                     .kmz
                     .iter()
-                    .map(|(_, bytes)| bytes.as_ref().map_or(0, Vec::len))
+                    .map(|(_, bytes)| bytes.as_ref().map_or(0, crate::net_port::NetBody::len))
                     .sum();
                 gis + kmz
             }
@@ -979,31 +979,31 @@ mod tests {
             cycle: 9,
             metas: Vec::new(),
             gis: [
-                nhc::GisInput::Raw(cone.as_bytes().to_vec()),
+                nhc::GisInput::Raw(cone.as_bytes().to_vec().into()),
                 nhc::GisInput::Settled(nhc::LayerMiss::NotFound),
-                nhc::GisInput::Raw(b"null".to_vec()),
+                nhc::GisInput::Raw(b"null".to_vec().into()),
                 nhc::GisInput::Settled(nhc::LayerMiss::Failed("timeout".into())),
             ],
             kmz: vec![
                 (
                     phase2_source(nhc::NhcProduct::WindProb34),
-                    Ok(kmz_bytes(&format!("<kml>{PM}</kml>"))),
+                    Ok(kmz_bytes(&format!("<kml>{PM}</kml>")).into()),
                 ),
                 (
                     phase2_source(nhc::NhcProduct::WindProb50),
-                    Ok(kmz_bytes(&format!("<kml>{PM}<Placemark>"))),
+                    Ok(kmz_bytes(&format!("<kml>{PM}<Placemark>")).into()),
                 ),
                 (
                     phase2_source(nhc::NhcProduct::WindProb64),
-                    Ok(kmz_bytes(&format!("<!DOCTYPE kml><kml>{PM}</kml>"))),
+                    Ok(kmz_bytes(&format!("<!DOCTYPE kml><kml>{PM}</kml>")).into()),
                 ),
                 (
                     phase2_source(nhc::NhcProduct::EarliestArrival),
-                    Ok(kmz_bytes(&deep)),
+                    Ok(kmz_bytes(&deep).into()),
                 ),
                 (
                     phase2_source(nhc::NhcProduct::MostLikelyArrival),
-                    Ok(kmz_bytes("<html/>")),
+                    Ok(kmz_bytes("<html/>").into()),
                 ),
             ],
         };
