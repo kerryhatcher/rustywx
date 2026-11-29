@@ -13,6 +13,7 @@ pub static SYMBOL_FONT: FontAsset = FontAsset::Bytes {
 
 /// Nerd Font glyph codepoints used across the UI, named for grep-ability.
 pub mod nf {
+    pub const CHECK: &str = "\u{f00c}"; // fa-check
     pub const CLOSE: &str = "\u{f00d}"; // fa-times
     pub const GEAR: &str = "\u{f013}"; // fa-gear
     pub const WARNING: &str = "\u{f071}"; // fa-warning

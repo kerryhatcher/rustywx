@@ -499,6 +499,21 @@ fn draw_radar_sweep(pan_km: (f32, f32), zoom: f32, angle_deg: f32, fade: f32) {
     }
 }
 
+/// Checked-state marker for toolbar toggles: a fixed 12px slot so the button
+/// width does not shift when the symbol-font glyph appears.
+fn toolbar_check_mark(ui: &mut Ui<'_, ChartWidget>, active: bool) {
+    ui.element()
+        .width(fixed!(12.0))
+        .height(fit!())
+        .children(|ui| {
+            if active {
+                ui.text(nf::CHECK, |t| {
+                    t.font_size(10).font(&SYMBOL_FONT).color(0xE8E0DC)
+                });
+            }
+        });
+}
+
 /// Linearly blend two hex colours (i32/u32) by factor t in [0,1].
 fn blend_hex(a: i32, b: i32, t: f32) -> i32 {
     let ar = ((a >> 16) & 0xff) as f32;
@@ -1952,7 +1967,16 @@ async fn main() {
                 // Height fits content so the bar can grow to multiple rows at
                 // narrow widths (layout.wrap) instead of squeezing controls to
                 // slivers / spilling text. Wide desktop stays a single row.
-                glass_panel::glass(ui.element().id("controls-bar").width(grow!()).height(fit!()))
+                // Width is pinned to the logical screen width: with grow!() the
+                // bar inherits the root's min content width (the unwrapped row
+                // width), so the declared wrap never triggers and trailing
+                // toggles (Location) fall off-screen.
+                glass_panel::glass(
+                    ui.element()
+                        .id("controls-bar")
+                        .width(fixed!(screen_width()))
+                        .height(fit!()),
+                )
                     .layout(|layout| {
                         layout
                             .direction(LeftToRight)
@@ -1965,7 +1989,7 @@ async fn main() {
                     .children(|ui| {
                         // ── Panels group ──────────────────────────────────
                         // Menu-openers for the slide-in side panels. Chevron
-                        // affordance, no ✓ — panel-open is not data-visible.
+                        // affordance, no check glyph — panel-open is not data-visible.
                         let radar_panel_bg = hover_tint(
                             &state.hovered_ids,
                             "btn-radar",
@@ -2040,11 +2064,7 @@ async fn main() {
                             if forecast_active { 0x0dc5b8 } else { 0x1E1B1B },
                             0x1E1B1B,
                         );
-                        let forecast_label = if forecast_active {
-                            "Forecast ✓"
-                        } else {
-                            "Forecast"
-                        };
+                        let forecast_label = "Forecast";
                         ui.element()
                             .id("btn-forecast")
                             .width(fit!())
@@ -2061,6 +2081,7 @@ async fn main() {
                             .accessibility(|a| a.button(forecast_label).checked(forecast_active))
                             .children(|ui| {
                                 ui.text(forecast_label, |text| text.font_size(12).color(0xE8E0DC));
+                                toolbar_check_mark(ui, forecast_active);
                             });
 
                         // Map-layer toggles (Radar/Tropical/Borders/Watches/
@@ -2074,7 +2095,7 @@ async fn main() {
                                 .empty();
 
                             // ── Layers group ──────────────────────────────────
-                            // Pure visibility toggles (✓ idiom).
+                            // Pure visibility toggles (check glyph).
                             let radar_data_bg = hover_tint(
                                 &state.hovered_ids,
                                 "btn-radar-data",
@@ -2085,11 +2106,7 @@ async fn main() {
                                 },
                                 0x1E1B1B,
                             );
-                            let radar_data_label = if state.show_radar_data {
-                                "Radar ✓"
-                            } else {
-                                "Radar"
-                            };
+                            let radar_data_label = "Radar";
                             ui.element()
                                 .id("btn-radar-data")
                                 .width(fit!())
@@ -2097,7 +2114,7 @@ async fn main() {
                                 .background_color(radar_data_bg)
                                 .corner_radius(4.0)
                                 .layout(|layout| {
-                                    layout.padding((0, 8, 0, 8)).align(CenterX, CenterY)
+                                    layout.direction(LeftToRight).gap(6).padding((0, 8, 0, 8)).align(CenterX, CenterY)
                                 })
                                 .accessibility(|a| {
                                     a.button(radar_data_label).checked(state.show_radar_data)
@@ -2106,6 +2123,7 @@ async fn main() {
                                     ui.text(radar_data_label, |text| {
                                         text.font_size(12).color(0xE8E0DC)
                                     });
+                                    toolbar_check_mark(ui, state.show_radar_data);
                                 });
 
                             // ── Tropical data toggle (Layers group) ──────────
@@ -2119,11 +2137,7 @@ async fn main() {
                                 },
                                 0x1E1B1B,
                             );
-                            let tropical_data_label = if state.show_nhc_data {
-                                "Tropical ✓"
-                            } else {
-                                "Tropical"
-                            };
+                            let tropical_data_label = "Tropical";
                             let storm_count = state
                                 .nhc_bundle
                                 .as_ref()
@@ -2143,7 +2157,7 @@ async fn main() {
                                 .background_color(tropical_data_bg)
                                 .corner_radius(4.0)
                                 .layout(|layout| {
-                                    layout.padding((0, 8, 0, 8)).align(CenterX, CenterY)
+                                    layout.direction(LeftToRight).gap(6).padding((0, 8, 0, 8)).align(CenterX, CenterY)
                                 })
                                 .accessibility(|a| {
                                     a.button(tropical_data_label).checked(state.show_nhc_data)
@@ -2152,6 +2166,7 @@ async fn main() {
                                     ui.text(&format!("{tropical_data_label}{nhc_badge}"), |text| {
                                         text.font_size(12).color(0xE8E0DC)
                                     });
+                                    toolbar_check_mark(ui, state.show_nhc_data);
                                 });
 
                             // Zoom/Pan readout lives in the bottom status bar.
@@ -2159,11 +2174,7 @@ async fn main() {
                             // ── Overlay toggles (Stage 4) ──────────────────
                             let borders_active = state.show_borders;
                             let borders_bg = if borders_active { 0x0dc5b8 } else { 0x1E1B1B };
-                            let borders_label = if borders_active {
-                                "Borders ✓"
-                            } else {
-                                "Borders"
-                            };
+                            let borders_label = "Borders";
                             ui.element()
                                 .id("btn-borders")
                                 .width(fit!())
@@ -2171,13 +2182,14 @@ async fn main() {
                                 .background_color(borders_bg)
                                 .corner_radius(4.0)
                                 .layout(|layout| {
-                                    layout.padding((0, 8, 0, 8)).align(CenterX, CenterY)
+                                    layout.direction(LeftToRight).gap(6).padding((0, 8, 0, 8)).align(CenterX, CenterY)
                                 })
                                 .accessibility(|a| a.button(borders_label).checked(borders_active))
                                 .children(|ui| {
                                     ui.text(borders_label, |text| {
                                         text.font_size(12).color(0xE8E0DC)
                                     });
+                                    toolbar_check_mark(ui, borders_active);
                                 });
 
                             // Per-category counts for the Watches/Warnings buttons.
@@ -2209,11 +2221,7 @@ async fn main() {
                                 },
                                 0x1E1B1B,
                             );
-                            let watches_label = if state.show_watches {
-                                "Watches ✓"
-                            } else {
-                                "Watches"
-                            };
+                            let watches_label = "Watches";
                             ui.element()
                                 .id("btn-watches")
                                 .width(fit!())
@@ -2221,7 +2229,7 @@ async fn main() {
                                 .background_color(watches_bg)
                                 .corner_radius(4.0)
                                 .layout(|layout| {
-                                    layout.padding((0, 8, 0, 8)).align(CenterX, CenterY)
+                                    layout.direction(LeftToRight).gap(6).padding((0, 8, 0, 8)).align(CenterX, CenterY)
                                 })
                                 .accessibility(|a| {
                                     a.button(watches_label).checked(state.show_watches)
@@ -2231,6 +2239,7 @@ async fn main() {
                                         &format!("{watches_label}{}", count_suffix(watch_n)),
                                         |text| text.font_size(12).color(0xE8E0DC),
                                     );
+                                    toolbar_check_mark(ui, state.show_watches);
                                 });
 
                             let warnings_bg = hover_tint(
@@ -2243,11 +2252,7 @@ async fn main() {
                                 },
                                 0x1E1B1B,
                             );
-                            let warnings_label = if state.show_warnings {
-                                "Warnings ✓"
-                            } else {
-                                "Warnings"
-                            };
+                            let warnings_label = "Warnings";
                             ui.element()
                                 .id("btn-warnings")
                                 .width(fit!())
@@ -2255,7 +2260,7 @@ async fn main() {
                                 .background_color(warnings_bg)
                                 .corner_radius(4.0)
                                 .layout(|layout| {
-                                    layout.padding((0, 8, 0, 8)).align(CenterX, CenterY)
+                                    layout.direction(LeftToRight).gap(6).padding((0, 8, 0, 8)).align(CenterX, CenterY)
                                 })
                                 .accessibility(|a| {
                                     a.button(warnings_label).checked(state.show_warnings)
@@ -2265,6 +2270,7 @@ async fn main() {
                                         &format!("{warnings_label}{}", count_suffix(warn_n)),
                                         |text| text.font_size(12).color(0xE8E0DC),
                                     );
+                                    toolbar_check_mark(ui, state.show_warnings);
                                 });
 
                             // ── Location toggle button (Task 9) ──────────────
@@ -2278,11 +2284,7 @@ async fn main() {
                                 },
                                 0x1E1B1B,
                             );
-                            let loc_label = if state.show_location {
-                                "Location ✓"
-                            } else {
-                                "Location"
-                            };
+                            let loc_label = "Location";
                             ui.element()
                                 .id("btn-location")
                                 .width(fit!())
@@ -2290,11 +2292,12 @@ async fn main() {
                                 .background_color(loc_bg)
                                 .corner_radius(4.0)
                                 .layout(|layout| {
-                                    layout.padding((0, 8, 0, 8)).align(CenterX, CenterY)
+                                    layout.direction(LeftToRight).gap(6).padding((0, 8, 0, 8)).align(CenterX, CenterY)
                                 })
                                 .accessibility(|a| a.button(loc_label).checked(state.show_location))
                                 .children(|ui| {
                                     ui.text(loc_label, |text| text.font_size(12).color(0xE8E0DC));
+                                    toolbar_check_mark(ui, state.show_location);
                                 });
                         }
 
@@ -3776,7 +3779,6 @@ fn nhc_toggle_button(
     active: bool,
 ) {
     let bg = if active { 0x0dc5b8 } else { 0x1E1B1B };
-    let marker = if active { "✓" } else { " " };
     ui.element()
         .id(id)
         .width(grow!())
@@ -3792,7 +3794,16 @@ fn nhc_toggle_button(
         })
         .accessibility(|a| a.checkbox(label).checked(active))
         .children(|ui| {
-            ui.text(marker, |t| t.font_size(11).color(0xE8E0DC));
+            ui.element()
+                .width(fixed!(12.0))
+                .height(fit!())
+                .children(|ui| {
+                    if active {
+                        ui.text(nf::CHECK, |t| {
+                            t.font_size(11).font(&SYMBOL_FONT).color(0xE8E0DC)
+                        });
+                    }
+                });
             ui.text(label, |t| t.font_size(11).color(0xE8E0DC));
         });
 }
@@ -4723,5 +4734,154 @@ fn update_scan_status(state: &mut AppState, suffix: &str) {
         && !state.status_text.starts_with("DEMO — ")
     {
         state.status_text = format!("DEMO — {label} — {}", state.status_text);
+    }
+}
+
+#[cfg(test)]
+mod check_glyph_tests {
+    use super::*;
+    use ply_engine::math::Dimensions;
+
+    #[test]
+    fn toolbar_marker_reserves_width_in_both_states() {
+        let symbols = fontdue::Font::from_bytes(
+            include_bytes!("../assets/fonts/SymbolsNerdFontMono-Regular.ttf") as &[u8],
+            fontdue::FontSettings::default(),
+        )
+        .unwrap();
+        assert_ne!(symbols.lookup_glyph_index('\u{f00c}'), 0);
+        for body_bytes in [
+            include_bytes!("../assets/fonts/Inter-Regular.ttf") as &[u8],
+            include_bytes!("../assets/fonts/OpenDyslexicNerdFont-Regular.otf") as &[u8],
+        ] {
+            let mut widths = Vec::new();
+            for active in [false, true] {
+                let mut ply = Ply::<ChartWidget>::new_headless(Dimensions::new(300.0, 100.0));
+                let body = fontdue::Font::from_bytes(body_bytes, fontdue::FontSettings::default())
+                    .unwrap();
+                let symbols = symbols.clone();
+                ply.set_measure_text_function(move |text, config| {
+                    let font = if config
+                        .font_asset
+                        .is_some_and(|a| std::ptr::eq(a, &SYMBOL_FONT))
+                    {
+                        &symbols
+                    } else {
+                        &body
+                    };
+                    let size = f32::from(config.font_size);
+                    Dimensions::new(
+                        text.chars()
+                            .map(|c| font.metrics(c, size).advance_width)
+                            .sum(),
+                        size,
+                    )
+                });
+                let mut ui = ply.begin();
+                ui.element()
+                    .width(fit!())
+                    .height(fixed!(28.0))
+                    .background_color(0x1E1B1B)
+                    .layout(|layout| {
+                        layout
+                            .direction(LeftToRight)
+                            .gap(6)
+                            .padding((0, 8, 0, 8))
+                            .align(CenterX, CenterY)
+                    })
+                    .children(|ui| {
+                        ui.text("Radar", |text| text.font_size(12).color(0xE8E0DC));
+                        toolbar_check_mark(ui, active);
+                    });
+                let commands = ui.eval();
+                let parent = commands
+                    .iter()
+                    .find(|c| matches!(c.config, RenderCommandConfig::Rectangle(_)))
+                    .unwrap();
+                widths.push(parent.bounding_box.width);
+                let checks: Vec<_> = commands
+                    .iter()
+                    .filter_map(|c| match &c.config {
+                        RenderCommandConfig::Text(t) if t.text == nf::CHECK => Some(t),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(checks.len(), usize::from(active));
+                if let Some(glyph) = checks.first() {
+                    assert!(
+                        glyph
+                            .font_asset
+                            .is_some_and(|a| std::ptr::eq(a, &SYMBOL_FONT))
+                    );
+                    assert_eq!(glyph.font_size, 10);
+                }
+            }
+            assert_eq!(widths[0], widths[1]);
+        }
+    }
+
+    #[test]
+    fn nhc_marker_uses_symbol_font_and_keeps_label_aligned() {
+        let symbols = fontdue::Font::from_bytes(
+            include_bytes!("../assets/fonts/SymbolsNerdFontMono-Regular.ttf") as &[u8],
+            fontdue::FontSettings::default(),
+        )
+        .unwrap();
+        assert_ne!(symbols.lookup_glyph_index('\u{f00c}'), 0);
+        for body in [
+            include_bytes!("../assets/fonts/Inter-Regular.ttf") as &[u8],
+            include_bytes!("../assets/fonts/OpenDyslexicNerdFont-Regular.otf") as &[u8],
+        ] {
+            let mut label_x = Vec::new();
+            for active in [false, true] {
+                let mut ply = Ply::<ChartWidget>::new_headless(Dimensions::new(300.0, 100.0));
+                let body =
+                    fontdue::Font::from_bytes(body, fontdue::FontSettings::default()).unwrap();
+                let symbols = symbols.clone();
+                ply.set_measure_text_function(move |text, config| {
+                    let font = if config
+                        .font_asset
+                        .is_some_and(|a| std::ptr::eq(a, &SYMBOL_FONT))
+                    {
+                        &symbols
+                    } else {
+                        &body
+                    };
+                    let size = f32::from(config.font_size);
+                    Dimensions::new(
+                        text.chars()
+                            .map(|c| font.metrics(c, size).advance_width)
+                            .sum(),
+                        size,
+                    )
+                });
+                let mut ui = ply.begin();
+                nhc_toggle_button(&mut ui, "test-nhc", "Forecast cone", active);
+                let commands = ui.eval();
+                let texts: Vec<_> = commands
+                    .iter()
+                    .filter_map(|c| match &c.config {
+                        RenderCommandConfig::Text(t) => Some((c, t)),
+                        _ => None,
+                    })
+                    .collect();
+                let (label, _) = texts
+                    .iter()
+                    .find(|(_, t)| t.text == "Forecast cone")
+                    .unwrap();
+                label_x.push(label.bounding_box.x);
+                let checks: Vec<_> = texts.iter().filter(|(_, t)| t.text == nf::CHECK).collect();
+                assert_eq!(checks.len(), usize::from(active));
+                if let Some((_, glyph)) = checks.first() {
+                    assert!(
+                        glyph
+                            .font_asset
+                            .is_some_and(|a| std::ptr::eq(a, &SYMBOL_FONT))
+                    );
+                    assert_eq!(glyph.font_size, 11);
+                }
+            }
+            assert_eq!(label_x[0], label_x[1]);
+        }
     }
 }
