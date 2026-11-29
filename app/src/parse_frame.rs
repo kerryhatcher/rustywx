@@ -10,11 +10,12 @@ use crate::adeck_fetch::AdeckFetcher;
 use crate::alerts;
 use crate::background_work::{
     BackgroundWorkers, ParseAvailability, ParsePayload, ParsePoll, ParseRequest, ParseResult,
-    ParseSubmitError, ParseSupervisor, ParseWorkerHealth, RecoveryAction,
+    ParseSubmitError, ParseSupervisor, ParseWorkerHealth, ParsedData, RecoveryAction,
 };
 use crate::borders;
 use crate::net_port::NetPort;
-use crate::nhc::{NhcFetchState, NhcMetadataBodies, NhcPoll};
+use crate::nhc::{NhcFetchState, NhcMetadataBodies, NhcPhase2Input, NhcPoll};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Delay before alerts/NHC retry after a lost generation (matches the
@@ -42,9 +43,19 @@ pub struct ParseFrame {
     pub borders_owner: Option<u64>,
     pub alerts_owner: Option<u64>,
     pub nhc_owner: Option<u64>,
+    /// Generation of the in-flight phase-two job, if any.
+    pub nhc_phase2_owner: Option<u64>,
     pub pending_borders: Option<BorderBodies>,
     pub pending_alerts: Option<String>,
     pub pending_nhc: Option<NhcMetadataBodies>,
+    /// Phase-two input waiting for admission; the flag says it was already
+    /// readmitted once after a worker closure.
+    pending_nhc_phase2: Option<(Arc<NhcPhase2Input>, bool)>,
+    /// The input behind the in-flight job, kept so one closure can readmit
+    /// it without a refetch.
+    nhc_phase2_inflight: Option<(Arc<NhcPhase2Input>, bool)>,
+    /// A second closure with the same input: finish the cycle unparsed.
+    nhc_phase2_give_up: bool,
     pub borders_lost_refetch: bool,
     pub alerts_retry_at: f64,
     pub nhc_retry_at: f64,
@@ -52,7 +63,7 @@ pub struct ParseFrame {
     /// (non-lost-generation) Borders/Alerts fetch error.
     pub borders_error_retry_at: Option<f64>,
     pub alerts_error_retry_at: Option<f64>,
-    full_logged: [bool; 4],
+    full_logged: [bool; 5],
 }
 
 enum Admit {
@@ -74,15 +85,19 @@ impl ParseFrame {
             borders_owner: None,
             alerts_owner: None,
             nhc_owner: None,
+            nhc_phase2_owner: None,
             pending_borders: None,
             pending_alerts: None,
             pending_nhc: None,
+            pending_nhc_phase2: None,
+            nhc_phase2_inflight: None,
+            nhc_phase2_give_up: false,
             borders_lost_refetch: false,
             alerts_retry_at: 0.0,
             nhc_retry_at: 0.0,
             borders_error_retry_at: None,
             alerts_error_retry_at: None,
-            full_logged: [false; 4],
+            full_logged: [false; 5],
         }
     }
 
@@ -130,6 +145,107 @@ impl ParseFrame {
     }
     pub fn claim_nhc(&mut self, generation: u64) -> bool {
         take_if(&mut self.nhc_owner, generation)
+    }
+
+    /// Apply NHC results (metadata and phase two) and their current errors.
+    /// Shared by `main.rs` and the tests. Every other result comes back
+    /// unchanged. A phase-two result is validated against the fetch cycle
+    /// *before* it consumes the owner or the in-flight input, so a stale
+    /// result cannot take them from the genuine current one.
+    #[allow(clippy::result_large_err)] // hands the unclaimed result back whole
+    pub fn apply_nhc(
+        &mut self,
+        nhc: &mut NhcFetchState,
+        net: &mut impl NetPort,
+        r: ParseResult,
+    ) -> Result<Vec<FrameEffect>, ParseResult> {
+        let g = r.generation;
+        let age_ms = r.submitted_at.elapsed().as_millis();
+        match &r.result {
+            Ok(ParsedData::NhcMetadata(_)) => {
+                if !self.claim_nhc(g) {
+                    return Err(r);
+                }
+                let Ok(ParsedData::NhcMetadata(metadata)) = r.result else {
+                    unreachable!("matched above");
+                };
+                let log = format!(
+                    "startup phase=nhc_metadata_parse generation={g} storms={} elapsed_ms={}",
+                    metadata.metas.len(),
+                    r.elapsed.as_millis()
+                );
+                nhc.accept_metadata_with(
+                    net,
+                    metadata.metas,
+                    [
+                        metadata.gis_cone,
+                        metadata.gis_track,
+                        metadata.gis_points,
+                        metadata.gis_ww,
+                    ],
+                );
+                Ok(vec![FrameEffect::Log(log)])
+            }
+            Ok(ParsedData::NhcPhase2(out)) => {
+                let current = self.nhc_phase2_owner == Some(g)
+                    && out.cycle == nhc.cycle()
+                    && nhc.is_awaiting_phase2();
+                if !current {
+                    let phase = if self.nhc_phase2_owner == Some(g) {
+                        "nhc_phase2_drop"
+                    } else {
+                        "parse_drop"
+                    };
+                    return Ok(vec![FrameEffect::Log(format!(
+                        "startup phase={phase} generation={g} stale=true result_age_ms={age_ms}"
+                    ))]);
+                }
+                self.nhc_phase2_owner = None;
+                self.nhc_phase2_inflight = None;
+                let Ok(ParsedData::NhcPhase2(out)) = r.result else {
+                    unreachable!("matched above");
+                };
+                let accepted = nhc.accept_phase2(*out);
+                Ok(vec![FrameEffect::Log(if accepted {
+                    format!(
+                        "startup phase=nhc_phase2_parse generation={g} elapsed_ms={}",
+                        r.elapsed.as_millis()
+                    )
+                } else {
+                    format!("startup phase=nhc_phase2_drop generation={g} stale=true")
+                })])
+            }
+            Err(error) => {
+                if self.nhc_phase2_owner == Some(g) {
+                    let cycle = self.nhc_phase2_inflight.as_ref().map(|(i, _)| i.cycle);
+                    if cycle != Some(nhc.cycle()) || !nhc.is_awaiting_phase2() {
+                        return Ok(vec![FrameEffect::Log(format!(
+                            "startup phase=nhc_phase2_drop generation={g} stale=true error={error}"
+                        ))]);
+                    }
+                    self.nhc_phase2_owner = None;
+                    self.nhc_phase2_inflight = None;
+                    nhc.reject_phase2(nhc.cycle(), error);
+                    return Ok(vec![
+                        FrameEffect::Log(format!(
+                            "Warning: background parse failed generation={g}: {error}"
+                        )),
+                        FrameEffect::Toast,
+                    ]);
+                }
+                if self.claim_nhc(g) {
+                    nhc.reject_metadata(error.clone());
+                    return Ok(vec![
+                        FrameEffect::Log(format!(
+                            "Warning: background parse failed generation={g}: {error}"
+                        )),
+                        FrameEffect::Toast,
+                    ]);
+                }
+                Err(r)
+            }
+            Ok(_) => Err(r),
+        }
     }
 
     /// Submit a payload. `next_generation` only advances on success.
@@ -197,6 +313,21 @@ impl ParseFrame {
                 self.nhc_retry_at = mono + LOST_RETRY.as_secs_f64();
                 lost.push("nhc");
             }
+            if self.nhc_phase2_owner.take().is_some() {
+                // The job died with the worker. Keep the same input once for
+                // a readmit after the restart (no refetch); a second closure
+                // with it finishes the cycle unparsed.
+                match self.nhc_phase2_inflight.take() {
+                    Some((input, false)) => {
+                        self.pending_nhc_phase2 = Some((input, true));
+                        lost.push("nhc_phase2");
+                    }
+                    Some((_, true)) | None => {
+                        self.nhc_phase2_give_up = true;
+                        lost.push("nhc_phase2_unparsed");
+                    }
+                }
+            }
             if let Some(g) = adeck.parsing_generation()
                 && adeck.abandon_parsing(g).is_some()
             {
@@ -209,7 +340,7 @@ impl ParseFrame {
         }
         match self.supervisor.try_restart(bg, now) {
             RecoveryAction::Restarted => {
-                self.full_logged = [false; 4];
+                self.full_logged = [false; 5];
                 fx.push(FrameEffect::Log(
                     "startup phase=parse_worker_restarted".to_owned(),
                 ));
@@ -231,6 +362,10 @@ impl ParseFrame {
                     *nhc_fired = false;
                 }
                 self.pending_nhc = None;
+                // `nhc_step` finishes an awaiting cycle unparsed on this
+                // terminal edge.
+                self.pending_nhc_phase2 = None;
+                self.nhc_phase2_inflight = None;
                 adeck.enter_parse_terminal(net);
                 fx.push(FrameEffect::Log(
                     "Warning: startup phase=parse_worker_failed".to_owned(),
@@ -449,6 +584,10 @@ impl ParseFrame {
                         self.pending_nhc = Some(bodies);
                     }
                 }
+                // Parked even under Terminal; the finish below handles it.
+                Ok(NhcPoll::Phase2(input)) => {
+                    self.pending_nhc_phase2 = Some((Arc::new(input), false));
+                }
                 // The worker is gone for good: the terminal toast already
                 // fired once, so a queued cycle error stays quiet. A Phase 2
                 // `Complete` must still reach the caller.
@@ -514,6 +653,40 @@ impl ParseFrame {
                 Admit::Rejected { .. } => unreachable!("payload kind is preserved"),
             }
         }
+        if avail == ParseAvailability::Accepting
+            && let Some((input, readmitted)) = self.pending_nhc_phase2.take()
+        {
+            let bytes = ParsePayload::NhcPhase2(input.clone()).payload_size();
+            match self.admit(bg, ParsePayload::NhcPhase2(input.clone()), now) {
+                Admit::Ok(g) => {
+                    self.nhc_phase2_owner = Some(g);
+                    self.nhc_phase2_inflight = Some((input, readmitted));
+                    self.full_logged[4] = false;
+                    fx.push(FrameEffect::Log(format!(
+                        "startup phase=nhc_phase2_response generation={g} payload_bytes={bytes}"
+                    )));
+                }
+                Admit::Rejected { full, .. } => {
+                    self.pending_nhc_phase2 = Some((input, readmitted));
+                    if full {
+                        self.note_full(4, "nhc_phase2", &mut fx);
+                    }
+                }
+            }
+        }
+        if avail == ParseAvailability::Terminal || self.nhc_phase2_give_up {
+            self.pending_nhc_phase2 = None;
+            self.nhc_phase2_give_up = false;
+            if out.is_none()
+                && let Some(bundle) = nhc_state.finish_phase2_unparsed()
+            {
+                *fired = false;
+                fx.push(FrameEffect::Log(
+                    "startup phase=nhc_phase2_unparsed terminal=true".to_owned(),
+                ));
+                out = Some(Ok(NhcPoll::Complete(bundle)));
+            }
+        }
         // `out` is applied by the caller after this returns (it installs the
         // bundle that `has_bundle` reflects), so a terminal poll defers any
         // refresh to the next frame instead of starting a redundant cycle.
@@ -521,6 +694,8 @@ impl ParseFrame {
             && out.is_none()
             && self.nhc_owner.is_none()
             && self.pending_nhc.is_none()
+            && self.nhc_phase2_owner.is_none()
+            && self.pending_nhc_phase2.is_none()
             && avail == ParseAvailability::Accepting
             && mono >= self.nhc_retry_at
             && (!has_bundle || mono - *last_poll > refresh_secs)
@@ -612,6 +787,7 @@ mod tests {
     use crate::background_work::{NhcMetadata, ParseFn, ParseSink, ParsedData};
     use crate::net_port::{FakeNet, NetPoll};
     use crate::nhc;
+    use crate::nhc::{GisMeta, GisPhase1, LayerMiss, NhcBundle};
     use std::cell::Cell;
     use std::io::Write;
     use std::rc::Rc;
@@ -658,6 +834,8 @@ mod tests {
         t0: Instant,
         clock: FakeClock,
         store: GuidanceStore,
+        /// Release the phase-two parse job (when gated).
+        gate_n: mpsc::Sender<()>,
         /// Release borders/alerts parse jobs (when gated).
         gate_b: mpsc::Sender<()>,
         #[allow(dead_code)] // held so the alerts gate stays open for the rig's life
@@ -679,7 +857,8 @@ mod tests {
             .unwrap();
         let (gate_b, rx_b) = mpsc::channel::<()>();
         let (gate_a, rx_a) = mpsc::channel::<()>();
-        let (rx_b, rx_a) = (Mutex::new(rx_b), Mutex::new(rx_a));
+        let (gate_n, rx_n) = mpsc::channel::<()>();
+        let (rx_b, rx_a, rx_n) = (Mutex::new(rx_b), Mutex::new(rx_a), Mutex::new(rx_n));
         let seen = Arc::new(Mutex::new(Vec::new()));
         let seen_in = Arc::clone(&seen);
         let (entered_tx, entered) = mpsc::channel::<&'static str>();
@@ -689,6 +868,7 @@ mod tests {
                 ParsePayload::Borders { states, .. } => format!("borders:{states}"),
                 ParsePayload::Alerts(a) => format!("alerts:{a}"),
                 ParsePayload::NhcMetadata { storms, .. } => format!("nhc:{storms}"),
+                ParsePayload::NhcPhase2(input) => format!("nhc-phase2:{}", input.cycle),
                 ParsePayload::ADeck { storm_id, gz } => format!("adeck:{storm_id}:{gz:?}"),
             });
             if gated {
@@ -699,6 +879,11 @@ mod tests {
                         let _ = guard.recv();
                         return Ok(ParsedData::Borders(Vec::new()));
                     }
+                    ParsePayload::NhcPhase2(_) => {
+                        let guard = rx_n.lock().unwrap();
+                        let _ = entered_tx.lock().unwrap().send("nhc-phase2");
+                        let _ = guard.recv();
+                    }
                     ParsePayload::Alerts(_) | ParsePayload::ADeck { .. } => {
                         let guard = rx_a.lock().unwrap();
                         let _ = entered_tx.lock().unwrap().send("a-gate");
@@ -707,14 +892,18 @@ mod tests {
                     _ => {}
                 }
             }
+            if matches!(p, ParsePayload::NhcPhase2(_)) {
+                // The production dispatch, not a canned result.
+                return crate::background_work::parse(p);
+            }
             Ok(match p {
                 ParsePayload::Borders { .. } => ParsedData::Borders(Vec::new()),
                 ParsePayload::NhcMetadata { .. } => ParsedData::NhcMetadata(NhcMetadata {
                     metas: Vec::new(),
-                    gis_cone: None,
-                    gis_track: None,
-                    gis_points: None,
-                    gis_ww: None,
+                    gis_cone: GisMeta::NotSettled,
+                    gis_track: GisMeta::NotSettled,
+                    gis_points: GisMeta::NotSettled,
+                    gis_ww: GisMeta::NotSettled,
                 }),
                 ParsePayload::ADeck { storm_id, .. } => ParsedData::ADeck(StormGuidance {
                     storm_id,
@@ -749,6 +938,7 @@ mod tests {
             t0,
             clock,
             store: GuidanceStore::default(),
+            gate_n,
             gate_b,
             gate_a,
             sig: Some(sig_rx),
@@ -815,6 +1005,49 @@ mod tests {
                 now,
                 mono,
             )
+        }
+        /// One production-order NHC frame: drain, apply, supervise, step.
+        fn nhc_frame(
+            &mut self,
+            now: Instant,
+            mono: f64,
+        ) -> (Vec<FrameEffect>, Option<anyhow::Result<NhcPoll>>) {
+            let d = self.frame.drain(&mut self.bg);
+            let mut fx = Vec::new();
+            for result in d.results {
+                if let Ok(f) = self.frame.apply_nhc(&mut self.nhc, &mut self.net, result) {
+                    fx.extend(f);
+                }
+            }
+            fx.extend(self.frame.supervise(
+                d.disconnected,
+                &mut self.bg,
+                &mut self.adeck,
+                &mut self.net,
+                &mut self.nhc,
+                &mut self.bf,
+                &mut self.af,
+                &mut self.nf,
+                now,
+                mono,
+            ));
+            let (f, out) = self.nhc(now, mono);
+            fx.extend(f);
+            (fx, out)
+        }
+        /// Pump frames (bounded) until the cycle completes.
+        fn nhc_until_complete(&mut self, now: Instant, mono: f64) -> (Vec<FrameEffect>, NhcBundle) {
+            let mut all = Vec::new();
+            for frame in 0..2_000 {
+                let (fx, out) = self.nhc_frame(now, mono);
+                all.extend(fx);
+                match out {
+                    Some(Ok(NhcPoll::Complete(bundle))) => return (all, bundle),
+                    Some(_) => panic!("unexpected poll on frame {frame}"),
+                    None => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+            panic!("NHC cycle never completed");
         }
         fn respond_borders(&mut self) {
             for id in [
@@ -1103,10 +1336,13 @@ mod tests {
             r.nhc.accept_metadata_with(
                 &mut r.net,
                 vec![],
-                None, // layer 7 still in flight keeps Phase2 running
-                Some(serde_json::Value::Null),
-                Some(serde_json::Value::Null),
-                Some(serde_json::Value::Null),
+                // Layer 7 still in flight keeps Phase2 running.
+                [
+                    GisMeta::NotSettled,
+                    GisMeta::Settled(LayerMiss::NotFound),
+                    GisMeta::Settled(LayerMiss::NotFound),
+                    GisMeta::Settled(LayerMiss::NotFound),
+                ],
             );
             assert!(r.nhc.is_fetching());
             let cancelled_before = r.net.cancelled.len();
@@ -1152,10 +1388,12 @@ mod tests {
         r.nhc.accept_metadata_with(
             &mut r.net,
             vec![],
-            Some(serde_json::Value::Null),
-            Some(serde_json::Value::Null),
-            Some(serde_json::Value::Null),
-            Some(serde_json::Value::Null),
+            [
+                GisMeta::Settled(LayerMiss::NotFound),
+                GisMeta::Settled(LayerMiss::NotFound),
+                GisMeta::Settled(LayerMiss::NotFound),
+                GisMeta::Settled(LayerMiss::NotFound),
+            ],
         );
     }
 
@@ -1167,8 +1405,14 @@ mod tests {
         let fired = r.fired();
         // The caller has not installed the bundle yet (`has_bundle` false):
         // the Complete frame must hand it over without starting a new cycle.
-        let (_, out) = r.nhc(t, 2.0);
-        assert!(matches!(out, Some(Ok(NhcPoll::Complete(_)))));
+        // Phase two now runs on the real worker first.
+        let (_, bundle) = r.nhc_until_complete(t, 2.0);
+        assert!(r.seen.lock().unwrap().iter().any(|s| s == "nhc-phase2:1"));
+        assert_eq!(
+            bundle.layer_state.gis.outcome,
+            crate::nhc::LayerOutcome::Absent
+        );
+        assert!(r.frame.nhc_phase2_owner.is_none() && r.frame.nhc_phase2_inflight.is_none());
         assert!(!r.nf);
         assert_eq!(r.fired(), fired, "no redundant metadata request");
         assert!(!r.nhc.is_fetching());
@@ -1177,6 +1421,437 @@ mod tests {
         let (_, out) = r.nhc(t, 3.0);
         assert!(out.is_none());
         assert_eq!(r.fired(), fired);
+    }
+
+    /// Gated rig driven to an admitted, in-flight phase-two job.
+    fn phase2_in_flight(r: &mut Rig, t: Instant) {
+        nhc_to_complete(r, t);
+        let (fx, out) = r.nhc(t, 2.0);
+        assert!(out.is_none());
+        assert!(logs(&fx).contains("nhc_phase2_response"), "{}", logs(&fx));
+        assert!(r.frame.nhc_phase2_owner.is_some());
+        assert!(r.nhc.is_awaiting_phase2());
+        r.wait_gate("nhc-phase2");
+    }
+
+    #[test]
+    fn stale_cycle_result_cannot_consume_the_current_owner() {
+        let mut r = rig(true);
+        let t = r.t0;
+        phase2_in_flight(&mut r, t);
+        let owner = r.frame.nhc_phase2_owner.unwrap();
+        let stale = ParseResult {
+            generation: owner,
+            result: Ok(ParsedData::NhcPhase2(Box::new(
+                crate::nhc::NhcPhase2Output {
+                    cycle: r.nhc.cycle() + 7,
+                    ..Default::default()
+                },
+            ))),
+            submitted_at: Instant::now(),
+            elapsed: Duration::ZERO,
+        };
+        let fx = r
+            .frame
+            .apply_nhc(&mut r.nhc, &mut r.net, stale)
+            .ok()
+            .expect("handled");
+        assert!(logs(&fx).contains("nhc_phase2_drop"), "{}", logs(&fx));
+        assert_eq!(r.frame.nhc_phase2_owner, Some(owner), "owner kept");
+        assert!(r.frame.nhc_phase2_inflight.is_some(), "input kept");
+        assert!(r.nhc.is_awaiting_phase2());
+        // A result from a generation nobody owns is also dropped untouched.
+        let foreign = ParseResult {
+            generation: owner + 100,
+            result: Ok(ParsedData::NhcPhase2(Box::default())),
+            submitted_at: Instant::now(),
+            elapsed: Duration::ZERO,
+        };
+        let fx = r
+            .frame
+            .apply_nhc(&mut r.nhc, &mut r.net, foreign)
+            .ok()
+            .unwrap();
+        assert!(logs(&fx).contains("parse_drop"), "{}", logs(&fx));
+        assert_eq!(r.frame.nhc_phase2_owner, Some(owner));
+        // The genuine result still completes.
+        r.gate_n.send(()).unwrap();
+        let (fx, bundle) = r.nhc_until_complete(t, 3.0);
+        assert!(logs(&fx).contains("nhc_phase2_parse"), "{}", logs(&fx));
+        assert_eq!(
+            bundle.layer_state.gis.outcome,
+            crate::nhc::LayerOutcome::Absent
+        );
+        assert!(r.frame.nhc_phase2_owner.is_none() && r.frame.nhc_phase2_inflight.is_none());
+    }
+
+    #[test]
+    fn current_worker_error_completes_from_known_facts_with_one_toast() {
+        let mut r = rig(true);
+        let t = r.t0;
+        phase2_in_flight(&mut r, t);
+        let owner = r.frame.nhc_phase2_owner.unwrap();
+        let failed = ParseResult {
+            generation: owner,
+            result: Err("boom".into()),
+            submitted_at: Instant::now(),
+            elapsed: Duration::ZERO,
+        };
+        let fx = r
+            .frame
+            .apply_nhc(&mut r.nhc, &mut r.net, failed)
+            .ok()
+            .unwrap();
+        assert_eq!(fx.iter().filter(|e| **e == FrameEffect::Toast).count(), 1);
+        let fired = r.fired();
+        let (_, out) = r.nhc(t, 3.0);
+        assert!(matches!(out, Some(Ok(NhcPoll::Complete(_)))));
+        assert_eq!(r.fired(), fired, "no refetch and no resubmit");
+        assert!(r.frame.nhc_phase2_owner.is_none() && !r.nf);
+        r.gate_n.send(()).unwrap();
+    }
+
+    #[test]
+    fn closure_readmits_the_same_input_once_then_finishes_unparsed() {
+        let mut r = rig(true);
+        let mut t = r.t0;
+        phase2_in_flight(&mut r, t);
+        let first = Arc::clone(&r.frame.nhc_phase2_inflight.as_ref().unwrap().0);
+        let (fired, cycle) = (r.fired(), r.nhc.cycle());
+        // First closure: parked, then readmitted after the restart.
+        let fx = r.kill_and_supervise(t);
+        assert!(
+            logs(&fx).contains("outstanding=nhc_phase2"),
+            "{}",
+            logs(&fx)
+        );
+        assert!(r.frame.nhc_phase2_owner.is_none());
+        t += Duration::from_secs(31);
+        let mut readmitted = false;
+        for _ in 0..50 {
+            let (_, out) = r.nhc_frame(t, 40.0);
+            assert!(out.is_none(), "must not finish on the first closure");
+            if r.frame.nhc_phase2_owner.is_some() {
+                readmitted = true;
+                break;
+            }
+            t += Duration::from_secs(31);
+        }
+        assert!(readmitted, "same input never readmitted");
+        let (second, was_readmitted) = r.frame.nhc_phase2_inflight.clone().unwrap();
+        assert!(Arc::ptr_eq(&first, &second), "same input, no refetch");
+        assert!(was_readmitted);
+        assert_eq!((r.fired(), r.nhc.cycle()), (fired, cycle));
+        // Second closure with that input: finish unparsed, never a third try.
+        let fx = r.kill_and_supervise(t);
+        assert!(logs(&fx).contains("nhc_phase2_unparsed"), "{}", logs(&fx));
+        t += Duration::from_secs(31);
+        let (_, bundle) = r.nhc_until_complete(t, 50.0);
+        assert!(r.frame.pending_nhc_phase2.is_none() && !r.frame.nhc_phase2_give_up);
+        assert_eq!(r.nhc.cycle(), cycle);
+        assert_eq!(r.fired(), fired, "no refetch");
+        assert_eq!(
+            bundle.layer_state.gis.outcome,
+            crate::nhc::LayerOutcome::Absent
+        );
+        for _ in 0..3 {
+            let _ = r.gate_n.send(());
+        }
+    }
+
+    /// Start a refresh cycle at `mono` and hand it the settled metadata.
+    fn refresh_to_phase2_ready(r: &mut Rig, t: Instant, mono: f64) {
+        r.nhc(t, mono);
+        r.net.respond(
+            nhc::NET_ID_CURRENT_STORMS,
+            NetPoll::Done(Ok(b"{}".to_vec())),
+        );
+        r.nhc(t, mono);
+        let g = r.frame.nhc_owner.expect("metadata admitted");
+        assert!(r.frame.claim_nhc(g));
+        r.nhc.accept_metadata_with(
+            &mut r.net,
+            vec![],
+            [
+                GisMeta::Settled(LayerMiss::NotFound),
+                GisMeta::Settled(LayerMiss::NotFound),
+                GisMeta::Settled(LayerMiss::NotFound),
+                GisMeta::Settled(LayerMiss::NotFound),
+            ],
+        );
+    }
+
+    fn count_seen(r: &Rig, prefix: &str) -> usize {
+        r.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.starts_with(prefix))
+            .count()
+    }
+
+    #[test]
+    fn gated_phase2_parse_never_blocks_frames_and_old_bundle_stays_until_applied() {
+        let mut r = rig(true);
+        let t = r.t0;
+        // First cycle (gate pre-released) yields the bundle that is installed.
+        r.gate_n.send(()).unwrap();
+        nhc_to_complete(&mut r, t);
+        r.nhc(t, 2.0);
+        r.wait_gate("nhc-phase2");
+        let (_, mut old) = r.nhc_until_complete(t, 3.0);
+        old.text_products = vec![("old".to_owned(), Vec::new())];
+        let mut slot = None;
+        nhc::install_bundle(&mut slot, old);
+        r.has_bundle = true;
+        // Refresh: the real production path admits phase two, which then
+        // holds the worker at its gate.
+        refresh_to_phase2_ready(&mut r, t, 1_000.0);
+        let (fx, out) = r.nhc(t, 1_001.0);
+        assert!(out.is_none());
+        assert!(logs(&fx).contains("nhc_phase2_response"), "{}", logs(&fx));
+        r.wait_gate("nhc-phase2");
+        let fired = r.fired();
+        let started = Instant::now();
+        for _ in 0..1_000 {
+            let (_, out) = r.nhc_frame(t, 1_002.0);
+            assert!(out.is_none(), "nothing completes while the parse is gated");
+        }
+        assert!(started.elapsed() < Duration::from_secs(5), "frames blocked");
+        assert_eq!(slot.as_ref().unwrap().text_products[0].0, "old");
+        assert!(r.nhc.is_awaiting_phase2() && r.nf);
+        assert_eq!(r.fired(), fired, "no refetch while parsing");
+        // Release and apply exactly once; only now does the bundle change.
+        r.gate_n.send(()).unwrap();
+        let (fx, bundle) = r.nhc_until_complete(t, 1_003.0);
+        assert_eq!(logs(&fx).matches("nhc_phase2_parse ").count(), 1);
+        nhc::install_bundle(&mut slot, bundle);
+        assert!(slot.as_ref().unwrap().text_products.is_empty());
+        assert_eq!(count_seen(&r, "nhc-phase2:"), 2, "one parse per cycle");
+        assert_eq!(r.fired(), fired);
+        let _ = r.gate_n.send(());
+    }
+
+    #[test]
+    fn buffered_phase2_result_is_applied_once_on_the_disconnect_edge() {
+        let mut r = rig(true);
+        let t = r.t0;
+        nhc_to_complete(&mut r, t);
+        let fired = r.fired();
+        // The worker is sequential, so once phase two holds its gate every
+        // earlier job's sink writes are done: drop them, then the first write
+        // after release is made after phase two's result was sent.
+        let sig = r.sig.take().unwrap();
+        r.nhc(t, 2.0);
+        r.wait_gate("nhc-phase2");
+        while sig.try_recv().is_ok() {}
+        r.gate_n.send(()).unwrap();
+        sig.recv_timeout(Duration::from_secs(10))
+            .expect("worker never published");
+        r.bg.kill_parse_worker_for_test();
+        {
+            let d = r.frame.drain(&mut r.bg);
+            assert!(d.disconnected, "buffered results come with the edge");
+            let phase2 = d
+                .results
+                .iter()
+                .filter(|p| matches!(p.result, Ok(ParsedData::NhcPhase2(_))))
+                .count();
+            assert_eq!(phase2, 1);
+            let mut fx = Vec::new();
+            for p in d.results {
+                if let Ok(f) = r.frame.apply_nhc(&mut r.nhc, &mut r.net, p) {
+                    fx.extend(f);
+                }
+            }
+            // Recovery runs after the apply and must not readmit the input.
+            let sup = r.frame.supervise(
+                true,
+                &mut r.bg,
+                &mut r.adeck,
+                &mut r.net,
+                &mut r.nhc,
+                &mut r.bf,
+                &mut r.af,
+                &mut r.nf,
+                t,
+                2.0,
+            );
+            assert!(!logs(&sup).contains("nhc_phase2"), "{}", logs(&sup));
+            let _ = fx;
+        }
+        assert!(r.frame.nhc_phase2_owner.is_none() && r.frame.nhc_phase2_inflight.is_none());
+        assert!(r.frame.pending_nhc_phase2.is_none());
+        let (_, bundle) = r.nhc_until_complete(t, 3.0);
+        assert_eq!(
+            bundle.layer_state.gis.outcome,
+            crate::nhc::LayerOutcome::Absent
+        );
+        assert_eq!(
+            count_seen(&r, "nhc-phase2:"),
+            1,
+            "applied, never readmitted"
+        );
+        assert_eq!(r.fired(), fired);
+        assert!(!r.nf);
+    }
+
+    #[test]
+    fn full_queue_parks_the_same_phase2_input_then_admits_it_once() {
+        let mut r = rig(true);
+        let t = r.t0;
+        r.gate_n.send(()).unwrap();
+        nhc_to_complete(&mut r, t);
+        let fired = r.fired();
+        let now = r.t0;
+        let req = |g: u64, n: usize| ParseRequest {
+            generation: g,
+            payload: ParsePayload::Alerts(format!("fill{n}")),
+            submitted_at: now,
+        };
+        // The metadata job has already run; the first filler holds the worker.
+        r.wait_seen(1);
+        assert!(r.bg.try_submit_parse(req(900, 0)).is_ok());
+        r.wait_gate("a-gate");
+        let mut filler = 1usize;
+        loop {
+            match r.bg.try_submit_parse(req(900 + filler as u64, filler)) {
+                Ok(()) => filler += 1,
+                Err(ParseSubmitError::Full(_)) => break,
+                Err(ParseSubmitError::Closed(_)) => panic!("worker closed"),
+            }
+            assert!(filler < 20);
+        }
+        let (fx, out) = r.nhc(t, 2.0);
+        assert!(out.is_none());
+        assert!(logs(&fx).contains("nhc_phase2_parse_queue_full"));
+        let (parked, readmitted) = r.frame.pending_nhc_phase2.clone().expect("parked");
+        assert!(!readmitted && r.frame.nhc_phase2_owner.is_none());
+        for _ in 0..10 {
+            let (fx, _) = r.nhc(t, 2.0);
+            assert!(fx.is_empty(), "repeat Full is silent: {fx:?}");
+        }
+        assert_eq!(count_seen(&r, "nhc-phase2:"), 0);
+        assert_eq!(r.fired(), fired, "no refetch while Full");
+        for _ in 0..filler + 2 {
+            r.gate_a.send(()).unwrap();
+        }
+        let mut admitted = false;
+        for _ in 0..2_000 {
+            let (_, out) = r.nhc_frame(t, 3.0);
+            assert!(out.is_none() || admitted);
+            if r.frame.nhc_phase2_owner.is_some() {
+                admitted = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(admitted, "parked input never admitted");
+        let (inflight, _) = r.frame.nhc_phase2_inflight.clone().unwrap();
+        assert!(Arc::ptr_eq(&parked, &inflight), "exact same payload");
+        let (_, _) = r.nhc_until_complete(t, 4.0);
+        assert_eq!(count_seen(&r, "nhc-phase2:"), 1, "admitted exactly once");
+        assert_eq!(r.fired(), fired);
+    }
+
+    #[test]
+    fn closed_between_availability_and_submit_reparks_the_same_phase2_input() {
+        let mut r = rig(true);
+        let t = r.t0;
+        r.gate_n.send(()).unwrap();
+        nhc_to_complete(&mut r, t);
+        let (fired, cycle) = (r.fired(), r.nhc.cycle());
+        let join = r.bg.take_parse_join_for_test();
+        let handle = r.rt.handle().clone();
+        r.bg.set_pre_submit_hook(Box::new(move || {
+            join.abort();
+            assert!(handle.block_on(join).unwrap_err().is_cancelled());
+        }));
+        // Availability says Accepting; the submit then finds the worker closed.
+        let (fx, out) = r.nhc(t, 2.0);
+        assert!(out.is_none());
+        assert!(fx.is_empty(), "Closed parks silently: {fx:?}");
+        assert!(r.frame.nhc_phase2_owner.is_none());
+        let (parked, readmitted) = r.frame.pending_nhc_phase2.clone().expect("parked");
+        assert!(!readmitted, "never admitted, so not a closure retry");
+        let mut tt = t;
+        let mut toasts = 0;
+        let mut admitted = false;
+        for i in 0..50 {
+            let (fx, out) = r.nhc_frame(tt, 3.0 + f64::from(i));
+            toasts += fx.iter().filter(|e| **e == FrameEffect::Toast).count();
+            assert!(out.is_none(), "must not finish unparsed");
+            if r.frame.nhc_phase2_owner.is_some() {
+                admitted = true;
+                break;
+            }
+            tt += Duration::from_secs(31);
+        }
+        assert!(admitted, "parked input never admitted after restart");
+        let (inflight, _) = r.frame.nhc_phase2_inflight.clone().unwrap();
+        assert!(Arc::ptr_eq(&parked, &inflight), "exact same payload");
+        assert_eq!((r.fired(), r.nhc.cycle()), (fired, cycle));
+        let (fx, _) = r.nhc_until_complete(tt, 100.0);
+        toasts += fx.iter().filter(|e| **e == FrameEffect::Toast).count();
+        assert_eq!(toasts, 0);
+        assert_eq!(count_seen(&r, "nhc-phase2:"), 1, "parsed exactly once");
+        assert_eq!(r.fired(), fired);
+    }
+
+    /// Burn the restart budget, then run phase one on the last good worker.
+    fn burn_restarts(r: &mut Rig) -> Instant {
+        let mut tt = r.t0;
+        for _ in 0..3 {
+            let fx = r.kill_and_supervise(tt);
+            assert!(logs(&fx).contains("restarted"));
+            tt += Duration::from_secs(31);
+        }
+        tt
+    }
+
+    fn assert_terminal_settles_once(r: &mut Rig, tt: Instant, kill_fx: Vec<FrameEffect>) {
+        let fired = r.fired();
+        assert!(logs(&kill_fx).contains("parse_worker_failed"));
+        assert_eq!(r.avail(), ParseAvailability::Terminal);
+        let mut toasts = kill_fx.iter().filter(|e| **e == FrameEffect::Toast).count();
+        let (fx, bundle) = r.nhc_until_complete(tt, 2.0);
+        toasts += fx.iter().filter(|e| **e == FrameEffect::Toast).count();
+        assert_eq!(toasts, 1, "exactly one terminal toast");
+        assert_eq!(
+            bundle.layer_state.gis.outcome,
+            crate::nhc::LayerOutcome::Absent
+        );
+        assert!(!r.nf && !r.nhc.is_fetching());
+        assert!(r.frame.nhc_phase2_owner.is_none() && r.frame.pending_nhc_phase2.is_none());
+        for i in 0..1_000 {
+            let (fx, out) = r.nhc_frame(tt, 1e6 + f64::from(i));
+            assert!(out.is_none() && !fx.contains(&FrameEffect::Toast));
+        }
+        assert_eq!(r.fired(), fired, "terminal never refetches");
+    }
+
+    #[test]
+    fn terminal_with_parked_phase2_input_settles_once_without_parsing() {
+        let mut r = rig(true);
+        let tt = burn_restarts(&mut r);
+        nhc_to_complete(&mut r, tt);
+        let fx = r.kill_and_supervise(tt);
+        assert_terminal_settles_once(&mut r, tt, fx);
+        assert_eq!(count_seen(&r, "nhc-phase2:"), 0, "never parsed");
+        let _ = r.gate_n.send(());
+    }
+
+    #[test]
+    fn terminal_with_inflight_phase2_input_settles_once_without_refetch() {
+        let mut r = rig(true);
+        let tt = burn_restarts(&mut r);
+        phase2_in_flight(&mut r, tt);
+        let fx = r.kill_and_supervise(tt);
+        assert_terminal_settles_once(&mut r, tt, fx);
+        assert_eq!(count_seen(&r, "nhc-phase2:"), 1, "never resubmitted");
+        for _ in 0..3 {
+            let _ = r.gate_n.send(());
+        }
     }
 
     #[test]
@@ -1561,10 +2236,10 @@ mod tests {
                 79,
                 ParsePayload::NhcMetadata {
                     storms: "{}".into(),
-                    gis_cone: None,
-                    gis_track: None,
-                    gis_points: None,
-                    gis_ww: None,
+                    gis_cone: GisPhase1::NotSettled,
+                    gis_track: GisPhase1::NotSettled,
+                    gis_points: GisPhase1::NotSettled,
+                    gis_ww: GisPhase1::NotSettled,
                 },
             ),
         ] {
