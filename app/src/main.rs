@@ -1218,35 +1218,27 @@ async fn main() {
                         metadata.gis_ww,
                     );
                 }
-                Ok(ParsedData::ADeck(mut guidance))
-                    if state.adeck_fetch.owns_generation(parsed.generation) =>
-                {
+                Ok(ParsedData::ADeck(guidance)) => {
                     let fetched_at_unix = chrono::Utc::now().timestamp();
-                    guidance.fetched_at_unix = fetched_at_unix;
                     let (storm_id, init, n_tracks, n_intensity) = (
                         guidance.storm_id.clone(),
                         guidance.init,
                         guidance.tracks.len(),
                         guidance.intensity.len(),
                     );
-                    // `revision()` alone can no longer distinguish a real
-                    // cycle regression (S3) from a routine unchanged
-                    // refetch (S9) — both leave it unchanged — so the
-                    // outcome is read directly off `insert`'s return value
-                    // instead (fix-round-1 follow-up).
-                    let outcome = state.model_guidance.insert(guidance, fetched_at_unix);
-                    let result = match outcome {
-                        rustywx::adeck::InsertOutcome::RejectedOlder => {
-                            rustywx::adeck_fetch::ParseResult::RejectedOlder
-                        }
-                        rustywx::adeck::InsertOutcome::Unchanged => {
-                            rustywx::adeck_fetch::ParseResult::Unchanged
-                        }
-                        rustywx::adeck::InsertOutcome::Replaced => {
-                            rustywx::adeck_fetch::ParseResult::Accepted
-                        }
+                    let Some(outcome) = rustywx::adeck_fetch::apply_parse_result(
+                        &mut state.adeck_fetch,
+                        &mut state.model_guidance,
+                        parsed.generation,
+                        guidance,
+                        fetched_at_unix,
+                    ) else {
+                        eprintln!(
+                            "startup phase=parse_drop generation={} stale=true result_age_ms={age_ms}",
+                            parsed.generation
+                        );
+                        continue;
                     };
-                    let _ = state.adeck_fetch.parse_finished(parsed.generation, result);
                     match outcome {
                         rustywx::adeck::InsertOutcome::RejectedOlder => {
                             // Regression guard rejected it (review S3): an
@@ -1584,6 +1576,8 @@ async fn main() {
                 .map(|b| b.metas.iter().map(|m| m.id.clone()).collect())
                 .unwrap_or_default();
             state.model_guidance.retain_active(&active);
+            // Parse results are drained above before the watchdog runs, so a
+            // reply available at the deadline wins.
             if state.adeck_fetch.tick(&active, &mut ply_net).show_toast {
                 show_toast(&mut state, now, toast_widget::ErrorKind::Network);
             }
