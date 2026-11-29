@@ -161,6 +161,8 @@ pub enum ParsePayload {
         gis_points: Option<String>,
         gis_ww: Option<String>,
     },
+    /// One whole NHC phase-two batch: raw KMZ and GIS bytes with provenance.
+    NhcPhase2(Arc<nhc::NhcPhase2Input>),
     /// Gzipped ATCF a-deck body for one storm (spaghetti-models overlay).
     ADeck {
         storm_id: String,
@@ -174,6 +176,7 @@ impl ParsePayload {
             Self::Borders { .. } => "borders_parse",
             Self::Alerts(_) => "alerts_parse",
             Self::NhcMetadata { .. } => "nhc_metadata_parse",
+            Self::NhcPhase2(_) => "nhc_phase2_parse",
             Self::ADeck { .. } => "adeck_parse",
         }
     }
@@ -199,6 +202,22 @@ impl ParsePayload {
                     + gis_points.as_ref().map_or(0, String::len)
                     + gis_ww.as_ref().map_or(0, String::len)
             }
+            Self::NhcPhase2(input) => {
+                let gis: usize = input
+                    .gis
+                    .iter()
+                    .map(|g| match g {
+                        nhc::GisInput::Raw(bytes) => bytes.len(),
+                        _ => 0,
+                    })
+                    .sum();
+                let kmz: usize = input
+                    .kmz
+                    .iter()
+                    .map(|(_, bytes)| bytes.as_ref().map_or(0, Vec::len))
+                    .sum();
+                gis + kmz
+            }
             Self::ADeck { gz, .. } => gz.len(),
         }
     }
@@ -222,6 +241,7 @@ pub enum ParsedData {
     Borders(Vec<Ring>),
     Alerts(Vec<Alert>),
     NhcMetadata(NhcMetadata),
+    NhcPhase2(nhc::NhcPhase2Output),
     ADeck(crate::adeck::StormGuidance),
 }
 
@@ -575,7 +595,7 @@ impl BackgroundWorkers {
     }
 }
 
-fn parse(payload: ParsePayload) -> Result<ParsedData, String> {
+pub(crate) fn parse(payload: ParsePayload) -> Result<ParsedData, String> {
     match payload {
         ParsePayload::Borders {
             states,
@@ -608,6 +628,7 @@ fn parse(payload: ParsePayload) -> Result<ParsedData, String> {
                 })
                 .map_err(|e| format!("{e:#}"))
         }
+        ParsePayload::NhcPhase2(input) => Ok(ParsedData::NhcPhase2(nhc::parse_phase2(&input))),
         ParsePayload::ADeck { storm_id, gz } => {
             crate::adeck::guidance_from_gzip(&storm_id, &gz, chrono::Utc::now().timestamp())
                 .map(ParsedData::ADeck)
@@ -888,6 +909,112 @@ mod tests {
         let result = receive(&runtime, &mut workers).unwrap();
         assert_eq!(result.generation, 8);
         assert!(result.result.is_ok());
+    }
+
+    fn kmz_bytes(kml: &str) -> Vec<u8> {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut w = zip::ZipWriter::new(&mut buf);
+            w.start_file("a.kml", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            std::io::Write::write_all(&mut w, kml.as_bytes()).unwrap();
+            w.finish().unwrap();
+        }
+        buf.into_inner()
+    }
+
+    fn phase2_source(product: nhc::NhcProduct) -> nhc::LayerSource {
+        nhc::LayerSource {
+            product,
+            scope: nhc::LayerScope::Storm {
+                id: "al022026".into(),
+            },
+            url: "https://example.test/al022026.kmz".into(),
+            advisory: Some("5".into()),
+            issued: Some("2026-09-01T15:00:00Z".into()),
+        }
+    }
+
+    #[test]
+    fn parse_worker_runs_nhc_phase2_on_the_real_dispatch() {
+        const PM: &str = "<Placemark><name>5-10%</name><LineString><coordinates>-80,25 -81,26</coordinates></LineString></Placemark>";
+        let cone = r#"{"type":"FeatureCollection","features":[{"properties":{"stormname":"Beryl","stormtype":"HU","basin":"AT","stormnum":2,"binnumber":"AT2","advisnum":"5","idp_filedate":1000},"geometry":{"type":"Polygon","coordinates":[[[-80,25],[-81,26],[-80.5,27],[-80,25]]]}}]}"#;
+        let deep = format!("<kml>{PM}{}{}</kml>", "<x>".repeat(128), "</x>".repeat(128));
+        let input = nhc::NhcPhase2Input {
+            cycle: 9,
+            metas: Vec::new(),
+            gis: [
+                nhc::GisInput::Raw(cone.as_bytes().to_vec()),
+                nhc::GisInput::Settled(nhc::LayerMiss::NotFound),
+                nhc::GisInput::Raw(b"null".to_vec()),
+                nhc::GisInput::Settled(nhc::LayerMiss::Failed("timeout".into())),
+            ],
+            kmz: vec![
+                (
+                    phase2_source(nhc::NhcProduct::WindProb34),
+                    Ok(kmz_bytes(&format!("<kml>{PM}</kml>"))),
+                ),
+                (
+                    phase2_source(nhc::NhcProduct::WindProb50),
+                    Ok(kmz_bytes(&format!("<kml>{PM}<Placemark>"))),
+                ),
+                (
+                    phase2_source(nhc::NhcProduct::WindProb64),
+                    Ok(kmz_bytes(&format!("<!DOCTYPE kml><kml>{PM}</kml>"))),
+                ),
+                (
+                    phase2_source(nhc::NhcProduct::EarliestArrival),
+                    Ok(kmz_bytes(&deep)),
+                ),
+                (
+                    phase2_source(nhc::NhcProduct::MostLikelyArrival),
+                    Ok(kmz_bytes("<html/>")),
+                ),
+            ],
+        };
+        let payload = ParsePayload::NhcPhase2(Arc::new(input));
+        assert_eq!(payload.phase(), "nhc_phase2_parse");
+        assert!(payload.payload_size() > cone.len());
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_time()
+            .build()
+            .unwrap();
+        let mut workers = test_workers(&runtime, Arc::new(parse), std::io::sink());
+        workers
+            .try_submit_parse(ParseRequest {
+                generation: 4,
+                payload,
+                submitted_at: Instant::now(),
+            })
+            .ok()
+            .unwrap();
+        let result = receive(&runtime, &mut workers).unwrap();
+        assert_eq!(result.generation, 4);
+        let Ok(ParsedData::NhcPhase2(out)) = result.result else {
+            panic!("expected a phase-two result");
+        };
+        assert_eq!(out.cycle, 9);
+        let s = &out.state;
+        assert!(matches!(
+            s.wind_probs_34kt.outcome,
+            nhc::LayerOutcome::Fresh(_)
+        ));
+        assert_eq!(out.wind_probs_34kt.len(), 1);
+        for failed in [
+            &s.wind_probs_50kt,
+            &s.wind_probs_64kt,
+            &s.earliest_arrival,
+            &s.most_likely_arrival,
+        ] {
+            assert!(matches!(failed.outcome, nhc::LayerOutcome::Failed { .. }));
+            assert!(failed.data_source.is_none());
+        }
+        assert!(out.wind_probs_50kt.is_empty() && out.earliest_arrival.is_empty());
+        assert!(matches!(s.gis.outcome, nhc::LayerOutcome::Fresh(_)));
+        assert_eq!(out.gis_storms.len(), 1);
+        assert_eq!(out.gis_storms[0].name, "Beryl");
+        assert_eq!(out.gis_storms[0].cone.len(), 1);
     }
 
     #[test]

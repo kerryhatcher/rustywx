@@ -164,6 +164,10 @@ pub struct NhcBundle {
     pub earliest_arrival: Vec<ArrivalTimeContour>,
     /// Most likely arrival time of 34-kt winds.
     pub most_likely_arrival: Vec<ArrivalTimeContour>,
+    /// Outcome and provenance of each heavy layer, used to decide whether a
+    /// failed layer may keep its last good data.
+    #[serde(default)]
+    pub layer_state: NhcLayerState,
 }
 
 /// A validated open line or closed ring from a KML contour.
@@ -887,8 +891,12 @@ pub fn parse_gis_layer(body: &str) -> Result<Value> {
 }
 
 /// Validate the top-level shape before treating a GIS response as authoritative.
-#[allow(dead_code)] // Used by the phase-two worker in the next stage.
 pub(crate) fn gis_feature_collection(value: Value) -> std::result::Result<Value, String> {
+    check_feature_collection(&value)?;
+    Ok(value)
+}
+
+fn check_feature_collection(value: &Value) -> std::result::Result<(), String> {
     let object = value.as_object().ok_or("GIS response is not an object")?;
     if object.contains_key("error") {
         return Err("GIS response contains an error".into());
@@ -899,7 +907,7 @@ pub(crate) fn gis_feature_collection(value: Value) -> std::result::Result<Value,
     if !object.get("features").is_some_and(Value::is_array) {
         return Err("GIS FeatureCollection features is not an array".into());
     }
-    Ok(value)
+    Ok(())
 }
 
 /// Parse a GeoJSON Polygon coordinates array into one or more rings.
@@ -1396,6 +1404,418 @@ pub fn parse_gis_storms(
         .chain(weak_groups.into_values())
         .map(assemble_group)
         .collect()
+}
+
+// ── Phase-two batch parse ────────────────────────────────────────────────
+
+/// Number of consecutive failed cycles a layer may keep its last good data.
+pub const MAX_RETAINED_CYCLES: u8 = 2;
+
+/// Provider product behind one heavy layer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NhcProduct {
+    WindProb34,
+    WindProb50,
+    WindProb64,
+    EarliestArrival,
+    MostLikelyArrival,
+    /// One MapServer layer (cone 7, track 6, points 5, watches/warnings 8).
+    Gis(u32),
+    /// The assembled GIS storm set.
+    GisSet,
+}
+
+/// What a source covers: one storm's KMZ or the whole MapServer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LayerScope {
+    Storm { id: String },
+    Basin,
+}
+
+/// Exact request provenance of one layer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayerSource {
+    pub product: NhcProduct,
+    pub scope: LayerScope,
+    pub url: String,
+    /// Advisory number of the CurrentStorms entry that supplied the URL.
+    pub advisory: Option<String>,
+    /// Issuance of that entry (`last_update` or `graphics_issuance`), verbatim.
+    pub issued: Option<String>,
+}
+
+impl LayerSource {
+    /// Retention needs positive evidence: both fields present and not blank.
+    fn has_verified_provenance(&self) -> bool {
+        let known = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.trim().is_empty());
+        known(&self.advisory) && known(&self.issued)
+    }
+
+    fn same_provenance(&self, other: &Self) -> bool {
+        self.product == other.product
+            && self.scope == other.scope
+            && self.url == other.url
+            && self.has_verified_provenance()
+            && other.has_verified_provenance()
+            && self.advisory == other.advisory
+            && self.issued == other.issued
+    }
+}
+
+/// Result of one layer. A valid empty layer is `Fresh` and authoritative.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LayerOutcome {
+    Fresh(LayerSource),
+    #[default]
+    Absent,
+    Failed {
+        source: Option<LayerSource>,
+        why: String,
+    },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayerState {
+    pub outcome: LayerOutcome,
+    /// Source of the data now held in the layer (original, never relabelled).
+    pub data_source: Option<LayerSource>,
+    pub retained_cycles: u8,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NhcLayerState {
+    pub gis: LayerState,
+    pub wind_probs_34kt: LayerState,
+    pub wind_probs_50kt: LayerState,
+    pub wind_probs_64kt: LayerState,
+    pub earliest_arrival: LayerState,
+    pub most_likely_arrival: LayerState,
+}
+
+/// Why a layer has no bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LayerMiss {
+    NotFound,
+    Failed(String),
+}
+
+/// One GIS layer as it enters the batch.
+pub enum GisInput {
+    /// Already a valid FeatureCollection.
+    Parsed(Value),
+    Raw(Vec<u8>),
+    Settled(LayerMiss),
+}
+
+/// Everything the phase-two parse needs, owned and raw.
+pub struct NhcPhase2Input {
+    pub cycle: u64,
+    /// CurrentStorms entries of this cycle, for install-time compatibility.
+    pub metas: Vec<StormMeta>,
+    /// Cone 7, track 6, points 5, watches/warnings 8.
+    pub gis: [GisInput; 4],
+    /// Requested KMZ layers only.
+    pub kmz: Vec<(LayerSource, std::result::Result<Vec<u8>, LayerMiss>)>,
+}
+
+#[derive(Default)]
+pub struct NhcPhase2Output {
+    pub cycle: u64,
+    pub gis_storms: Vec<StormGis>,
+    pub wind_probs_34kt: Vec<WindProbContour>,
+    pub wind_probs_50kt: Vec<WindProbContour>,
+    pub wind_probs_64kt: Vec<WindProbContour>,
+    pub earliest_arrival: Vec<ArrivalTimeContour>,
+    pub most_likely_arrival: Vec<ArrivalTimeContour>,
+    pub state: NhcLayerState,
+}
+
+/// True when the first element of the document is `<kml>`. A clean parse of
+/// an HTML error page is empty and must not count as an authoritative result.
+fn kml_root_is_kml(kml: &str) -> bool {
+    use xml::reader::{ParserConfig, XmlEvent};
+    for event in ParserConfig::new().create_reader(kml.as_bytes()) {
+        match event {
+            Ok(XmlEvent::StartElement { name, .. }) => return name.local_name == "kml",
+            Ok(XmlEvent::EndDocument) | Err(_) => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn kmz_layer<T>(
+    source: &LayerSource,
+    bytes: &std::result::Result<Vec<u8>, LayerMiss>,
+    parse: impl FnOnce(&str) -> KmlParse<T>,
+) -> (Vec<T>, LayerState) {
+    let failed = |why: String| {
+        (
+            Vec::new(),
+            LayerState {
+                outcome: LayerOutcome::Failed {
+                    source: Some(source.clone()),
+                    why,
+                },
+                ..LayerState::default()
+            },
+        )
+    };
+    let bytes = match bytes {
+        Err(LayerMiss::NotFound) => return (Vec::new(), LayerState::default()),
+        Err(LayerMiss::Failed(why)) => return failed(why.clone()),
+        Ok(bytes) => bytes,
+    };
+    let kml = match extract_kml_from_kmz(bytes) {
+        Ok(kml) => kml,
+        Err(e) => return failed(format!("{e:#}")),
+    };
+    if !kml_root_is_kml(&kml) {
+        return failed("KML entry root element is not <kml>".into());
+    }
+    let parsed = parse(&kml);
+    if let Some(stop) = parsed.stop {
+        return failed(format!("KML parse stopped: {stop:?}"));
+    }
+    (
+        parsed.items,
+        LayerState {
+            outcome: LayerOutcome::Fresh(source.clone()),
+            data_source: Some(source.clone()),
+            retained_cycles: 0,
+        },
+    )
+}
+
+fn gis_set_source() -> LayerSource {
+    LayerSource {
+        product: NhcProduct::GisSet,
+        scope: LayerScope::Basin,
+        url: MAPSERVER.to_string(),
+        advisory: None,
+        issued: None,
+    }
+}
+
+/// Parse one phase-two batch. Every layer settles on its own: a failure in
+/// one never discards another, and an integrity stop is never a `Fresh` prefix.
+pub fn parse_phase2(input: &NhcPhase2Input) -> NhcPhase2Output {
+    use std::borrow::Cow;
+    let mut out = NhcPhase2Output {
+        cycle: input.cycle,
+        ..NhcPhase2Output::default()
+    };
+    macro_rules! fill {
+        ($source:expr, $bytes:expr, $data:ident, $state:ident, $parse:expr) => {
+            if out.state.$state.outcome != LayerOutcome::Absent {
+                // A second request for one product cannot be told apart.
+                out.$data = Vec::new();
+                out.state.$state = LayerState {
+                    outcome: LayerOutcome::Failed {
+                        source: Some($source.clone()),
+                        why: "duplicate request for one product".into(),
+                    },
+                    ..LayerState::default()
+                };
+            } else {
+                (out.$data, out.state.$state) = kmz_layer($source, $bytes, $parse);
+            }
+        };
+    }
+    for (source, bytes) in &input.kmz {
+        match source.product {
+            NhcProduct::WindProb34 => fill!(source, bytes, wind_probs_34kt, wind_probs_34kt, |k| {
+                parse_wind_prob_kml_checked(k, 34)
+            }),
+            NhcProduct::WindProb50 => fill!(source, bytes, wind_probs_50kt, wind_probs_50kt, |k| {
+                parse_wind_prob_kml_checked(k, 50)
+            }),
+            NhcProduct::WindProb64 => fill!(source, bytes, wind_probs_64kt, wind_probs_64kt, |k| {
+                parse_wind_prob_kml_checked(k, 64)
+            }),
+            NhcProduct::EarliestArrival => fill!(
+                source,
+                bytes,
+                earliest_arrival,
+                earliest_arrival,
+                parse_arrival_kml_checked
+            ),
+            NhcProduct::MostLikelyArrival => fill!(
+                source,
+                bytes,
+                most_likely_arrival,
+                most_likely_arrival,
+                parse_arrival_kml_checked
+            ),
+            NhcProduct::Gis(_) | NhcProduct::GisSet => {}
+        }
+    }
+
+    let mut valid: [Option<Cow<'_, Value>>; 4] = [None, None, None, None];
+    let mut failures = Vec::new();
+    for (slot, (layer, gis)) in [7u32, 6, 5, 8].into_iter().zip(&input.gis).enumerate() {
+        let checked = match gis {
+            GisInput::Parsed(value) => Ok(Cow::Borrowed(value)),
+            GisInput::Raw(bytes) => std::str::from_utf8(bytes)
+                .map_err(|e| format!("GIS layer {layer} is not valid UTF-8: {e}"))
+                .and_then(|body| parse_gis_layer(body).map_err(|e| format!("{e:#}")))
+                .and_then(|value| {
+                    gis_feature_collection(value)
+                        .map(Cow::Owned)
+                        .map_err(|e| format!("GIS layer {layer}: {e}"))
+                }),
+            GisInput::Settled(LayerMiss::NotFound) => continue,
+            GisInput::Settled(LayerMiss::Failed(why)) => Err(format!("GIS layer {layer}: {why}")),
+        };
+        match checked {
+            Ok(value) => valid[slot] = Some(value),
+            Err(why) => failures.push(why),
+        }
+    }
+    let source = gis_set_source();
+    out.state.gis = if valid.iter().any(Option::is_some) {
+        out.gis_storms = parse_gis_storms(
+            valid[0].as_deref(),
+            valid[1].as_deref(),
+            valid[2].as_deref(),
+            valid[3].as_deref(),
+        );
+        LayerState {
+            outcome: LayerOutcome::Fresh(source.clone()),
+            data_source: Some(source),
+            retained_cycles: 0,
+        }
+    } else if failures.is_empty() {
+        LayerState::default()
+    } else {
+        LayerState {
+            outcome: LayerOutcome::Failed {
+                source: Some(source),
+                why: failures.join("; "),
+            },
+            ..LayerState::default()
+        }
+    };
+    out
+}
+
+/// Decide the data of one KMZ layer against the previous bundle's layer.
+/// `Fresh` and `Absent` always replace. A failed layer keeps old data only
+/// when both sources positively name the same product, scope, URL, advisory
+/// and issuance, and the retention bound is not used up.
+fn settle_layer<T>(
+    old_data: &mut Vec<T>,
+    old: &mut LayerState,
+    new_data: &mut Vec<T>,
+    new: &mut LayerState,
+) {
+    match &new.outcome {
+        LayerOutcome::Fresh(source) => {
+            new.data_source = Some(source.clone());
+            new.retained_cycles = 0;
+        }
+        LayerOutcome::Absent => {
+            new_data.clear();
+            *new = LayerState::default();
+        }
+        LayerOutcome::Failed { source, .. } => {
+            let keep = old.retained_cycles < MAX_RETAINED_CYCLES
+                && matches!(
+                    (source, &old.data_source),
+                    (Some(now), Some(then)) if now.same_provenance(then)
+                );
+            if keep {
+                *new_data = std::mem::take(old_data);
+                new.data_source = old.data_source.take();
+                new.retained_cycles = old.retained_cycles + 1;
+            } else {
+                new_data.clear();
+                new.data_source = None;
+                new.retained_cycles = 0;
+            }
+        }
+    }
+}
+
+/// Install a new bundle, retaining last good heavy layers under the bounded,
+/// compatible-only rule (see `settle_layer`). GIS is kept per storm and only
+/// when the whole GIS outcome failed: a track identity and a positive advisory
+/// must match a current storm. Cached and fresh fragments are never mixed.
+pub fn install_bundle(slot: &mut Option<NhcBundle>, mut new: NhcBundle) {
+    let mut old = slot.take().unwrap_or_default();
+    settle_layer(
+        &mut old.wind_probs_34kt,
+        &mut old.layer_state.wind_probs_34kt,
+        &mut new.wind_probs_34kt,
+        &mut new.layer_state.wind_probs_34kt,
+    );
+    settle_layer(
+        &mut old.wind_probs_50kt,
+        &mut old.layer_state.wind_probs_50kt,
+        &mut new.wind_probs_50kt,
+        &mut new.layer_state.wind_probs_50kt,
+    );
+    settle_layer(
+        &mut old.wind_probs_64kt,
+        &mut old.layer_state.wind_probs_64kt,
+        &mut new.wind_probs_64kt,
+        &mut new.layer_state.wind_probs_64kt,
+    );
+    settle_layer(
+        &mut old.earliest_arrival,
+        &mut old.layer_state.earliest_arrival,
+        &mut new.earliest_arrival,
+        &mut new.layer_state.earliest_arrival,
+    );
+    settle_layer(
+        &mut old.most_likely_arrival,
+        &mut old.layer_state.most_likely_arrival,
+        &mut new.most_likely_arrival,
+        &mut new.layer_state.most_likely_arrival,
+    );
+
+    match new.layer_state.gis.outcome {
+        LayerOutcome::Fresh(_) => new.layer_state.gis.retained_cycles = 0,
+        LayerOutcome::Absent => new.layer_state.gis = LayerState::default(),
+        LayerOutcome::Failed { .. } => {
+            let state = &mut new.layer_state.gis;
+            let usable = old.layer_state.gis.data_source.is_some()
+                && old.layer_state.gis.retained_cycles < MAX_RETAINED_CYCLES;
+            let kept: Vec<StormGis> = if usable {
+                std::mem::take(&mut old.gis_storms)
+                    .into_iter()
+                    .filter(|storm| gis_storm_is_current(storm, &new.metas))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if kept.is_empty() {
+                new.gis_storms.clear();
+                state.data_source = None;
+                state.retained_cycles = 0;
+            } else {
+                new.gis_storms = kept;
+                state.data_source = old.layer_state.gis.data_source.take();
+                state.retained_cycles = old.layer_state.gis.retained_cycles + 1;
+            }
+        }
+    }
+    *slot = Some(new);
+}
+
+/// A cached storm stays only when its track identity names a current storm
+/// and both advisories are positively known and equal.
+fn gis_storm_is_current(storm: &StormGis, metas: &[StormMeta]) -> bool {
+    let Some(identity) = &storm.track_identity else {
+        return false;
+    };
+    let advisory = storm.advisory_num.trim();
+    !advisory.is_empty()
+        && metas.iter().any(|meta| {
+            storm_id_identity(&meta.id)
+                .is_some_and(|(basin, num)| basin == identity.basin && num == identity.storm_num)
+                && meta.advisory_num.trim() == advisory
+        })
 }
 
 // ── Fetch state machine ──────────────────────────────────────────────────
@@ -3241,5 +3661,624 @@ mod transport_tests {
             state.poll_with(&mut net),
             Some(Ok(NhcPoll::Complete(_)))
         ));
+    }
+}
+
+#[cfg(test)]
+mod phase2_tests {
+    use super::*;
+
+    const PM: &str = "<Placemark><name>5-10%</name><LineString><coordinates>-80,25 -81,26</coordinates></LineString></Placemark>";
+
+    fn kmz(content: &[u8]) -> Vec<u8> {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut w = zip::ZipWriter::new(&mut buf);
+            w.start_file("a.kml", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            std::io::Write::write_all(&mut w, content).unwrap();
+            w.finish().unwrap();
+        }
+        buf.into_inner()
+    }
+
+    fn good_kmz() -> Vec<u8> {
+        kmz(format!("<kml><Document>{PM}</Document></kml>").as_bytes())
+    }
+
+    fn source(
+        product: NhcProduct,
+        storm: &str,
+        advisory: Option<&str>,
+        issued: Option<&str>,
+    ) -> LayerSource {
+        LayerSource {
+            product,
+            scope: LayerScope::Storm { id: storm.into() },
+            url: format!("https://example.test/{storm}.kmz"),
+            advisory: advisory.map(Into::into),
+            issued: issued.map(Into::into),
+        }
+    }
+
+    fn known(product: NhcProduct, storm: &str) -> LayerSource {
+        source(product, storm, Some("5"), Some("2026-09-01T15:00:00Z"))
+    }
+
+    fn input(
+        gis: [GisInput; 4],
+        kmz: Vec<(LayerSource, Result<Vec<u8>, LayerMiss>)>,
+    ) -> NhcPhase2Input {
+        NhcPhase2Input {
+            cycle: 3,
+            metas: Vec::new(),
+            gis,
+            kmz,
+        }
+    }
+
+    fn no_gis() -> [GisInput; 4] {
+        std::array::from_fn(|_| GisInput::Settled(LayerMiss::NotFound))
+    }
+
+    fn raw(body: &str) -> GisInput {
+        GisInput::Raw(body.as_bytes().to_vec())
+    }
+
+    fn feature(layer: &str, advisory: &str, geometry: &str) -> String {
+        format!(
+            r#"{{"type":"FeatureCollection","features":[{{"properties":{{"stormname":"Beryl","stormtype":"HU","basin":"AT","stormnum":2,"binnumber":"AT2","advisnum":"{advisory}","idp_filedate":{}}},"geometry":{geometry}}}]}}"#,
+            if layer == "cone" { 1000 } else { 2000 },
+        )
+    }
+
+    fn cone(advisory: &str) -> String {
+        feature(
+            "cone",
+            advisory,
+            r#"{"type":"Polygon","coordinates":[[[-80,25],[-81,26],[-80.5,27],[-80,25]]]}"#,
+        )
+    }
+
+    fn track(advisory: &str) -> String {
+        feature(
+            "track",
+            advisory,
+            r#"{"type":"LineString","coordinates":[[-80,25],[-81,26]]}"#,
+        )
+    }
+
+    fn meta(id: &str, advisory: &str) -> StormMeta {
+        StormMeta {
+            id: id.into(),
+            name: "Beryl".into(),
+            classification: "HU".into(),
+            intensity_kt: 80,
+            pressure_mb: 980,
+            lat: 25.0,
+            lon: -80.0,
+            movement_dir_deg: None,
+            movement_speed_kt: None,
+            last_update: "2026-09-01T15:00:00Z".into(),
+            bin_number: "AT2".into(),
+            advisory_num: advisory.into(),
+            graphics_url: String::new(),
+            graphics_issuance: String::new(),
+            earliest_arrival_kmz: String::new(),
+            most_likely_arrival_kmz: String::new(),
+            wind_probs_34kt_kmz: String::new(),
+            wind_probs_50kt_kmz: String::new(),
+            wind_probs_64kt_kmz: String::new(),
+        }
+    }
+
+    fn to_bundle(out: NhcPhase2Output, metas: Vec<StormMeta>) -> NhcBundle {
+        NhcBundle {
+            metas,
+            gis_storms: out.gis_storms,
+            wind_probs_34kt: out.wind_probs_34kt,
+            wind_probs_50kt: out.wind_probs_50kt,
+            wind_probs_64kt: out.wind_probs_64kt,
+            earliest_arrival: out.earliest_arrival,
+            most_likely_arrival: out.most_likely_arrival,
+            layer_state: out.state,
+            ..NhcBundle::default()
+        }
+    }
+
+    fn kmz_bundle(
+        kmz_layers: Vec<(LayerSource, Result<Vec<u8>, LayerMiss>)>,
+        gis: [GisInput; 4],
+        metas: Vec<StormMeta>,
+    ) -> NhcBundle {
+        to_bundle(parse_phase2(&input(gis, kmz_layers)), metas)
+    }
+
+    fn failed(source: LayerSource) -> (LayerSource, Result<Vec<u8>, LayerMiss>) {
+        (source, Err(LayerMiss::Failed("timeout".into())))
+    }
+
+    #[test]
+    fn phase2_input_and_output_cross_threads() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<NhcPhase2Input>();
+        assert_send_sync::<NhcPhase2Output>();
+    }
+
+    #[test]
+    fn parse_phase2_isolates_each_layer() {
+        let html = kmz(b"<html><body/></html>");
+        let doctype = kmz(format!("<!DOCTYPE kml><kml>{PM}</kml>").as_bytes());
+        let kmz_layers = vec![
+            (known(NhcProduct::WindProb34, "al022026"), Ok(good_kmz())),
+            (known(NhcProduct::WindProb50, "al022026"), Ok(doctype)),
+            (
+                known(NhcProduct::WindProb64, "al022026"),
+                Err(LayerMiss::NotFound),
+            ),
+            (
+                known(NhcProduct::EarliestArrival, "al022026"),
+                Ok(kmz(b"<kml/>")),
+            ),
+            (known(NhcProduct::MostLikelyArrival, "al022026"), Ok(html)),
+        ];
+        let gis = [
+            raw(&cone("5")),
+            raw(r#"{"error":{"code":400}}"#),
+            raw("null"),
+            GisInput::Settled(LayerMiss::NotFound),
+        ];
+        let out = parse_phase2(&input(gis, kmz_layers));
+        assert_eq!(out.cycle, 3);
+        let s = &out.state;
+        assert!(matches!(s.wind_probs_34kt.outcome, LayerOutcome::Fresh(_)));
+        assert_eq!(out.wind_probs_34kt.len(), 1);
+        assert!(matches!(
+            s.wind_probs_50kt.outcome,
+            LayerOutcome::Failed { .. }
+        ));
+        assert!(out.wind_probs_50kt.is_empty());
+        assert_eq!(s.wind_probs_64kt.outcome, LayerOutcome::Absent);
+        // A valid empty document is fresh and authoritative.
+        assert!(matches!(s.earliest_arrival.outcome, LayerOutcome::Fresh(_)));
+        assert!(out.earliest_arrival.is_empty());
+        // A clean, empty HTML document is not KML, so it is not authoritative.
+        match &s.most_likely_arrival.outcome {
+            LayerOutcome::Failed { why, .. } => assert!(why.contains("not <kml>"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(s.most_likely_arrival.data_source.is_none());
+        // One valid cone makes GIS fresh; the bad layers do not discard it.
+        assert!(matches!(s.gis.outcome, LayerOutcome::Fresh(_)));
+        assert_eq!(out.gis_storms.len(), 1);
+        assert_eq!(out.gis_storms[0].cone.len(), 1);
+    }
+
+    #[test]
+    fn missing_source_and_transport_error_are_distinct() {
+        let layers = vec![failed(known(NhcProduct::WindProb34, "al022026"))];
+        let out = parse_phase2(&input(no_gis(), layers));
+        match out.state.wind_probs_34kt.outcome {
+            LayerOutcome::Failed { source, why } => {
+                assert_eq!(source.unwrap().url, "https://example.test/al022026.kmz");
+                assert_eq!(why, "timeout");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(out.state.wind_probs_50kt.outcome, LayerOutcome::Absent);
+    }
+
+    #[test]
+    fn kmz_integrity_stops_are_failed_never_a_fresh_prefix() {
+        let deep = format!("<kml>{PM}{}{}</kml>", "<x>".repeat(128), "</x>".repeat(128));
+        let cases = [
+            kmz(format!("<kml>{PM}<Placemark>").as_bytes()),
+            kmz(format!("<kml>{PM}</wrong>").as_bytes()),
+            kmz(format!("<!DOCTYPE kml><kml>{PM}</kml>").as_bytes()),
+            kmz(deep.as_bytes()),
+            kmz(b"not xml at all"),
+            kmz(&[0xff, 0xfe, 0xfd]),
+            vec![1, 2, 3],
+        ];
+        for bytes in cases {
+            let out = parse_phase2(&input(
+                no_gis(),
+                vec![(known(NhcProduct::EarliestArrival, "al022026"), Ok(bytes))],
+            ));
+            assert!(
+                matches!(
+                    out.state.earliest_arrival.outcome,
+                    LayerOutcome::Failed { .. }
+                ),
+                "{:?}",
+                out.state.earliest_arrival.outcome
+            );
+            assert!(out.earliest_arrival.is_empty());
+        }
+    }
+
+    #[test]
+    fn kmz_over_32mib_inflated_is_failed() {
+        let big = kmz(&vec![b' '; 32 * 1024 * 1024 + 1]);
+        let out = parse_phase2(&input(
+            no_gis(),
+            vec![(known(NhcProduct::WindProb34, "al022026"), Ok(big))],
+        ));
+        match out.state.wind_probs_34kt.outcome {
+            LayerOutcome::Failed { why, .. } => assert!(why.contains("cap"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn duplicate_product_request_is_failed() {
+        let layers = vec![
+            (known(NhcProduct::WindProb34, "al022026"), Ok(good_kmz())),
+            (known(NhcProduct::WindProb34, "al032026"), Ok(good_kmz())),
+        ];
+        let out = parse_phase2(&input(no_gis(), layers));
+        assert!(matches!(
+            out.state.wind_probs_34kt.outcome,
+            LayerOutcome::Failed { .. }
+        ));
+        assert!(out.wind_probs_34kt.is_empty());
+    }
+
+    #[test]
+    fn gis_outcomes_follow_layer_validity() {
+        let all_missing = parse_phase2(&input(no_gis(), Vec::new()));
+        assert_eq!(all_missing.state.gis.outcome, LayerOutcome::Absent);
+        assert!(all_missing.gis_storms.is_empty());
+
+        let none_valid = parse_phase2(&input(
+            [
+                raw("null"),
+                GisInput::Settled(LayerMiss::NotFound),
+                GisInput::Settled(LayerMiss::Failed("timeout".into())),
+                GisInput::Raw(vec![0xff]),
+            ],
+            Vec::new(),
+        ));
+        match &none_valid.state.gis.outcome {
+            LayerOutcome::Failed { why, .. } => {
+                assert!(why.contains("timeout") && why.contains("UTF-8"), "{why}");
+            }
+            other => panic!("{other:?}"),
+        }
+
+        // A valid empty cone is fresh; the valid track still assembles.
+        let out = parse_phase2(&input(
+            [
+                raw(r#"{"type":"FeatureCollection","features":[]}"#),
+                raw(&track("5")),
+                raw("[]"),
+                GisInput::Settled(LayerMiss::Failed("boom".into())),
+            ],
+            Vec::new(),
+        ));
+        assert!(matches!(out.state.gis.outcome, LayerOutcome::Fresh(_)));
+        assert_eq!(out.gis_storms.len(), 1);
+        assert!(out.gis_storms[0].cone.is_empty());
+        assert_eq!(out.gis_storms[0].track.len(), 1);
+
+        // Pre-parsed values are used as they are, and match the raw result.
+        let parsed = GisInput::Parsed(parse_gis_layer(&track("5")).unwrap());
+        let out2 = parse_phase2(&input(
+            [
+                GisInput::Settled(LayerMiss::NotFound),
+                parsed,
+                GisInput::Settled(LayerMiss::NotFound),
+                GisInput::Settled(LayerMiss::NotFound),
+            ],
+            Vec::new(),
+        ));
+        assert_eq!(out2.gis_storms[0].track, out.gis_storms[0].track);
+    }
+
+    fn data_len(b: &NhcBundle) -> usize {
+        b.wind_probs_34kt.len()
+    }
+
+    fn install(
+        slot: &mut Option<NhcBundle>,
+        layers: Vec<(LayerSource, Result<Vec<u8>, LayerMiss>)>,
+    ) {
+        install_bundle(slot, kmz_bundle(layers, no_gis(), Vec::new()));
+    }
+
+    #[test]
+    fn failed_layer_from_other_storm_or_url_is_not_retained() {
+        let mut slot = None;
+        install(
+            &mut slot,
+            vec![(known(NhcProduct::WindProb34, "al022026"), Ok(good_kmz()))],
+        );
+        assert_eq!(data_len(slot.as_ref().unwrap()), 1);
+        // Storm B is selected now, and its layer fails.
+        install(
+            &mut slot,
+            vec![failed(known(NhcProduct::WindProb34, "al032026"))],
+        );
+        let b = slot.as_ref().unwrap();
+        assert_eq!(data_len(b), 0);
+        assert!(b.layer_state.wind_probs_34kt.data_source.is_none());
+        assert!(matches!(
+            b.layer_state.wind_probs_34kt.outcome,
+            LayerOutcome::Failed { .. }
+        ));
+        // Same storm id but another URL is not the same product either.
+        install(
+            &mut slot,
+            vec![(known(NhcProduct::WindProb34, "al032026"), Ok(good_kmz()))],
+        );
+        let mut moved = known(NhcProduct::WindProb34, "al032026");
+        moved.url.push_str("?v=2");
+        install(&mut slot, vec![failed(moved)]);
+        assert_eq!(data_len(slot.as_ref().unwrap()), 0);
+    }
+
+    #[test]
+    fn retention_is_bounded_and_keeps_original_source() {
+        let src = known(NhcProduct::WindProb34, "al022026");
+        let mut slot = None;
+        install(&mut slot, vec![(src.clone(), Ok(good_kmz()))]);
+        for cycle in 1..=2u8 {
+            install(&mut slot, vec![failed(src.clone())]);
+            let state = &slot.as_ref().unwrap().layer_state.wind_probs_34kt;
+            assert_eq!(data_len(slot.as_ref().unwrap()), 1, "cycle {cycle}");
+            assert_eq!(state.retained_cycles, cycle);
+            assert_eq!(state.data_source.as_ref(), Some(&src));
+            assert!(matches!(state.outcome, LayerOutcome::Failed { .. }));
+        }
+        install(&mut slot, vec![failed(src.clone())]);
+        let b = slot.as_ref().unwrap();
+        assert_eq!(data_len(b), 0);
+        assert!(b.layer_state.wind_probs_34kt.data_source.is_none());
+        assert_eq!(b.layer_state.wind_probs_34kt.retained_cycles, 0);
+    }
+
+    #[test]
+    fn fresh_layer_resets_retention_and_absent_clears() {
+        let src = known(NhcProduct::WindProb34, "al022026");
+        let mut slot = None;
+        install(&mut slot, vec![(src.clone(), Ok(good_kmz()))]);
+        install(&mut slot, vec![failed(src.clone())]);
+        install(&mut slot, vec![(src.clone(), Ok(good_kmz()))]);
+        assert_eq!(
+            slot.as_ref()
+                .unwrap()
+                .layer_state
+                .wind_probs_34kt
+                .retained_cycles,
+            0
+        );
+        // Not requested at all (no storm has a URL): authoritative nothing.
+        install(&mut slot, Vec::new());
+        assert_eq!(data_len(slot.as_ref().unwrap()), 0);
+        // And a 404 clears too.
+        install(&mut slot, vec![(src.clone(), Ok(good_kmz()))]);
+        install(&mut slot, vec![(src, Err(LayerMiss::NotFound))]);
+        assert_eq!(data_len(slot.as_ref().unwrap()), 0);
+    }
+
+    #[test]
+    fn advisory_or_issuance_change_clears() {
+        for (advisory, issued) in [
+            (Some("6"), Some("2026-09-01T15:00:00Z")),
+            (Some("5"), Some("2026-09-01T21:00:00Z")),
+        ] {
+            let mut slot = None;
+            install(
+                &mut slot,
+                vec![(known(NhcProduct::WindProb34, "al022026"), Ok(good_kmz()))],
+            );
+            install(
+                &mut slot,
+                vec![failed(source(
+                    NhcProduct::WindProb34,
+                    "al022026",
+                    advisory,
+                    issued,
+                ))],
+            );
+            assert_eq!(data_len(slot.as_ref().unwrap()), 0);
+        }
+    }
+
+    #[test]
+    fn retention_needs_positive_advisory_and_issuance_on_both_sides() {
+        let blanks = [
+            (None, None),
+            (Some(""), Some("")),
+            (Some("5"), None),
+            (None, Some("2026-09-01T15:00:00Z")),
+            (Some("  "), Some("2026-09-01T15:00:00Z")),
+            (Some("5"), Some(" ")),
+        ];
+        for (advisory, issued) in blanks {
+            let unknown = source(NhcProduct::WindProb34, "al022026", advisory, issued);
+            // Equal unknown provenance on both sides is still unproven.
+            let mut slot = None;
+            install(&mut slot, vec![(unknown.clone(), Ok(good_kmz()))]);
+            install(&mut slot, vec![failed(unknown.clone())]);
+            assert_eq!(
+                data_len(slot.as_ref().unwrap()),
+                0,
+                "{advisory:?} {issued:?}"
+            );
+            // Known old data, unknown new request.
+            let mut slot = None;
+            install(
+                &mut slot,
+                vec![(known(NhcProduct::WindProb34, "al022026"), Ok(good_kmz()))],
+            );
+            install(&mut slot, vec![failed(unknown.clone())]);
+            assert_eq!(data_len(slot.as_ref().unwrap()), 0);
+            // Unknown old data, known new request.
+            let mut slot = None;
+            install(&mut slot, vec![(unknown, Ok(good_kmz()))]);
+            install(
+                &mut slot,
+                vec![failed(known(NhcProduct::WindProb34, "al022026"))],
+            );
+            assert_eq!(data_len(slot.as_ref().unwrap()), 0);
+        }
+    }
+
+    #[test]
+    fn install_without_previous_bundle_keeps_empty_failed_layers() {
+        let mut slot = None;
+        install(
+            &mut slot,
+            vec![failed(known(NhcProduct::WindProb34, "al022026"))],
+        );
+        let b = slot.unwrap();
+        assert_eq!(data_len(&b), 0);
+        assert!(matches!(
+            b.layer_state.wind_probs_34kt.outcome,
+            LayerOutcome::Failed { .. }
+        ));
+    }
+
+    #[test]
+    fn bundle_without_layer_state_deserializes() {
+        let mut value = serde_json::to_value(NhcBundle::default()).unwrap();
+        value.as_object_mut().unwrap().remove("layer_state");
+        let bundle: NhcBundle = serde_json::from_value(value).unwrap();
+        assert_eq!(bundle.layer_state, NhcLayerState::default());
+        assert_eq!(bundle.layer_state.gis.outcome, LayerOutcome::Absent);
+    }
+
+    fn gis_bundle(advisory: &str, metas: Vec<StormMeta>) -> NhcBundle {
+        kmz_bundle(
+            Vec::new(),
+            [
+                raw(&cone(advisory)),
+                raw(&track(advisory)),
+                GisInput::Settled(LayerMiss::NotFound),
+                GisInput::Settled(LayerMiss::NotFound),
+            ],
+            metas,
+        )
+    }
+
+    fn failed_gis_bundle(metas: Vec<StormMeta>) -> NhcBundle {
+        kmz_bundle(
+            Vec::new(),
+            [
+                raw("null"),
+                GisInput::Settled(LayerMiss::Failed("timeout".into())),
+                GisInput::Settled(LayerMiss::NotFound),
+                GisInput::Settled(LayerMiss::NotFound),
+            ],
+            metas,
+        )
+    }
+
+    #[test]
+    fn failed_gis_keeps_only_matching_storm_and_advisory_within_bound() {
+        let mut slot = Some(gis_bundle("5", vec![meta("al022026", "5")]));
+        let before = slot.as_ref().unwrap().gis_storms.clone();
+        assert_eq!(before.len(), 1);
+        assert!(before[0].track_identity.is_some());
+        for cycle in 1..=2u8 {
+            install_bundle(&mut slot, failed_gis_bundle(vec![meta("al022026", "5")]));
+            let b = slot.as_ref().unwrap();
+            assert_eq!(b.gis_storms.len(), 1, "cycle {cycle}");
+            assert_eq!(b.gis_storms[0].track_identity, before[0].track_identity);
+            assert_eq!(b.layer_state.gis.retained_cycles, cycle);
+            assert_eq!(b.layer_state.gis.data_source, Some(gis_set_source()));
+        }
+        install_bundle(&mut slot, failed_gis_bundle(vec![meta("al022026", "5")]));
+        assert!(slot.as_ref().unwrap().gis_storms.is_empty());
+        assert!(slot.as_ref().unwrap().layer_state.gis.data_source.is_none());
+    }
+
+    #[test]
+    fn failed_gis_clears_on_new_advisory_other_storm_or_unknown_advisory() {
+        let cases = [
+            vec![meta("al022026", "6")],
+            vec![meta("al032026", "5")],
+            vec![meta("ep022026", "5")],
+            vec![meta("al022026", "")],
+            Vec::new(),
+        ];
+        for metas in cases {
+            let mut slot = Some(gis_bundle("5", vec![meta("al022026", "5")]));
+            install_bundle(&mut slot, failed_gis_bundle(metas));
+            assert!(slot.as_ref().unwrap().gis_storms.is_empty());
+        }
+        // The cached storm itself has no advisory: unproven, so not kept.
+        let mut slot = Some(gis_bundle("", vec![meta("al022026", "")]));
+        install_bundle(&mut slot, failed_gis_bundle(vec![meta("al022026", "")]));
+        assert!(slot.as_ref().unwrap().gis_storms.is_empty());
+    }
+
+    #[test]
+    fn fresh_partial_gis_does_not_mix_cached_fragments() {
+        let mut slot = Some(gis_bundle("5", vec![meta("al022026", "5")]));
+        // The new cycle has a valid points layer only (no cone, no track).
+        let points = r#"{"type":"FeatureCollection","features":[{"properties":{"stormname":"Beryl","stormtype":"HU","basin":"AT","stormnum":2,"binnumber":"AT2","advisnum":"6","tau":12},"geometry":{"type":"Point","coordinates":[-80,25]}}]}"#;
+        let fresh = kmz_bundle(
+            Vec::new(),
+            [
+                raw("null"),
+                raw(r#"{"error":{"code":500}}"#),
+                raw(points),
+                GisInput::Settled(LayerMiss::NotFound),
+            ],
+            vec![meta("al022026", "5")],
+        );
+        let expected = fresh.gis_storms.clone();
+        install_bundle(&mut slot, fresh);
+        let b = slot.as_ref().unwrap();
+        assert!(matches!(b.layer_state.gis.outcome, LayerOutcome::Fresh(_)));
+        assert_eq!(b.layer_state.gis.retained_cycles, 0);
+        assert_eq!(b.gis_storms.len(), expected.len());
+        assert!(
+            b.gis_storms
+                .iter()
+                .all(|s| s.cone.is_empty() && s.track.is_empty())
+        );
+    }
+
+    #[test]
+    fn no_storm_cycle_clears_everything() {
+        let src = known(NhcProduct::WindProb34, "al022026");
+        let mut slot = Some(kmz_bundle(
+            vec![(src.clone(), Ok(good_kmz()))],
+            [
+                raw(&cone("5")),
+                raw(&track("5")),
+                GisInput::Settled(LayerMiss::NotFound),
+                GisInput::Settled(LayerMiss::NotFound),
+            ],
+            vec![meta("al022026", "5")],
+        ));
+        assert!(!slot.as_ref().unwrap().gis_storms.is_empty());
+        let next = kmz_bundle(
+            Vec::new(),
+            [
+                GisInput::Settled(LayerMiss::Failed("timeout".into())),
+                GisInput::Settled(LayerMiss::Failed("timeout".into())),
+                GisInput::Settled(LayerMiss::Failed("timeout".into())),
+                GisInput::Settled(LayerMiss::Failed("timeout".into())),
+            ],
+            Vec::new(),
+        );
+        install_bundle(&mut slot, next);
+        let b = slot.unwrap();
+        assert!(b.gis_storms.is_empty() && b.wind_probs_34kt.is_empty());
+        assert_eq!(b.layer_state.wind_probs_34kt.outcome, LayerOutcome::Absent);
+    }
+
+    #[test]
+    fn public_parse_api_is_unchanged() {
+        let _: fn(&[u8]) -> Result<String> = extract_kml_from_kmz;
+        let _: fn(&str, u32) -> Vec<WindProbContour> = parse_wind_prob_kml;
+        let _: fn(&str) -> Vec<ArrivalTimeContour> = parse_arrival_kml;
+        let _: fn(&str) -> Result<Value> = parse_gis_layer;
+        let _: fn(Option<&Value>, Option<&Value>, Option<&Value>, Option<&Value>) -> Vec<StormGis> =
+            parse_gis_storms;
     }
 }

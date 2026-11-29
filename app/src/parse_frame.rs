@@ -689,6 +689,7 @@ mod tests {
                 ParsePayload::Borders { states, .. } => format!("borders:{states}"),
                 ParsePayload::Alerts(a) => format!("alerts:{a}"),
                 ParsePayload::NhcMetadata { storms, .. } => format!("nhc:{storms}"),
+                ParsePayload::NhcPhase2(input) => format!("nhc-phase2:{}", input.cycle),
                 ParsePayload::ADeck { storm_id, gz } => format!("adeck:{storm_id}:{gz:?}"),
             });
             if gated {
@@ -699,7 +700,9 @@ mod tests {
                         let _ = guard.recv();
                         return Ok(ParsedData::Borders(Vec::new()));
                     }
-                    ParsePayload::Alerts(_) | ParsePayload::ADeck { .. } => {
+                    ParsePayload::Alerts(_)
+                    | ParsePayload::ADeck { .. }
+                    | ParsePayload::NhcPhase2(_) => {
                         let guard = rx_a.lock().unwrap();
                         let _ = entered_tx.lock().unwrap().send("a-gate");
                         let _ = guard.recv();
