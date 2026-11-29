@@ -739,6 +739,9 @@ mod tests {
             Err(ParseSubmitError::Full(r)) => assert_request(r, 42, submitted_at),
             _ => panic!("expected full"),
         }
+        assert!(!workers.parse_admission_closed());
+        assert!(!workers.parse_queue_has_capacity());
+        assert!(matches!(workers.poll_parse_status(), ParsePoll::Empty));
         drop(release_tx);
         for generation in 0..=QUEUE_CAPACITY {
             let result = receive(&runtime, &mut workers).unwrap();
@@ -746,6 +749,12 @@ mod tests {
             assert!(result.result.is_ok());
         }
         workers.kill_parse_worker_for_test();
+        assert!(workers.parse_admission_closed());
+        assert!(!workers.parse_queue_has_capacity());
+        assert!(matches!(
+            workers.poll_parse_status(),
+            ParsePoll::Disconnected
+        ));
         let rejected = request(43);
         let submitted_at = rejected.submitted_at;
         match workers.try_submit_parse(rejected) {

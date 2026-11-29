@@ -27,6 +27,7 @@
 //! can replace `PlyNet` without touching the parser, renderer, or scheduler.
 
 use crate::adeck::{GuidanceStore, InsertOutcome, StormGuidance, adeck_url};
+use crate::background_work::ParseAvailability;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::time::{Duration, Instant};
@@ -180,6 +181,7 @@ impl Clock for SystemClock {
 /// What the NHC panel shows for a storm with no (or refreshing) guidance.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SlotStatus {
+    Unavailable,
     Idle,
     OlderCycleReturned,
     Downloading,
@@ -197,6 +199,7 @@ pub enum SlotStatus {
 
 pub fn status_message(status: &SlotStatus) -> String {
     match status {
+        SlotStatus::Unavailable => "Model guidance unavailable this session".to_string(),
         SlotStatus::OlderCycleReturned => {
             "Older cycle returned; showing last accepted cycle".to_string()
         }
@@ -291,6 +294,7 @@ fn record_failure(slot: &mut Slot, now: Instant, quiet: bool, not_found: bool) -
 pub struct AdeckFetcher {
     slots: BTreeMap<String, Slot>,
     clock: Box<dyn Clock>,
+    parse_terminal: bool,
 }
 
 impl Default for AdeckFetcher {
@@ -304,6 +308,7 @@ impl AdeckFetcher {
         Self {
             slots: BTreeMap::new(),
             clock: Box::new(SystemClock),
+            parse_terminal: false,
         }
     }
 
@@ -315,6 +320,7 @@ impl AdeckFetcher {
         Self {
             slots: BTreeMap::new(),
             clock: Box::new(clock),
+            parse_terminal: false,
         }
     }
 
@@ -332,6 +338,25 @@ impl AdeckFetcher {
         net: &mut impl NetPort,
         parse_cutoff: Instant,
     ) -> TickReport {
+        self.tick_after_parse_drain_with_availability(
+            active,
+            net,
+            parse_cutoff,
+            ParseAvailability::Accepting,
+        )
+    }
+
+    /// Drive downloads using the parse supervisor's current availability.
+    pub fn tick_after_parse_drain_with_availability(
+        &mut self,
+        active: &[String],
+        net: &mut impl NetPort,
+        parse_cutoff: Instant,
+        availability: ParseAvailability,
+    ) -> TickReport {
+        if availability == ParseAvailability::Terminal {
+            self.enter_parse_terminal(net);
+        }
         let mut report = TickReport::default();
         let now = self.clock.now();
         let wanted: Vec<(String, String)> = active
@@ -371,8 +396,17 @@ impl AdeckFetcher {
         }
 
         for (storm_id, slot) in self.slots.iter_mut() {
+            if self.parse_terminal {
+                if matches!(slot.phase, Phase::InFlight { .. }) {
+                    net.cancel(&slot.net_id);
+                }
+                slot.phase = Phase::Idle;
+                continue;
+            }
             match slot.phase {
-                Phase::Idle if now >= slot.next_due => {
+                Phase::Idle
+                    if availability == ParseAvailability::Accepting && now >= slot.next_due =>
+                {
                     net.get(&slot.net_id, &slot.url);
                     slot.phase = Phase::InFlight { started_at: now };
                 }
@@ -441,7 +475,7 @@ impl AdeckFetcher {
     /// reverting the old `main.rs`-only `!has_parsing()` check can't
     /// silently regress this — a direct test on this method catches it.
     pub fn take_parse_job(&mut self, generation: u64) -> Option<(String, Vec<u8>)> {
-        if self.has_parsing() {
+        if self.parse_terminal || self.has_parsing() {
             return None;
         }
         let submitted_at = self.clock.now();
@@ -461,6 +495,41 @@ impl AdeckFetcher {
                 slot.phase = other;
                 None
             }
+        }
+    }
+
+    /// Restore an unadmitted payload only if this generation still owns it.
+    pub fn return_parse_job(&mut self, generation: u64, bytes: Vec<u8>) -> bool {
+        if let Some(slot) = self
+            .slots
+            .values_mut()
+            .find(|s| matches!(s.phase, Phase::Parsing { generation: g, .. } if g == generation))
+        {
+            slot.phase = Phase::Downloaded(bytes);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Quietly back off a lost accepted generation.
+    pub fn abandon_parsing(&mut self, generation: u64) -> Option<String> {
+        let now = self.clock.now();
+        let (id, slot) = self.slots.iter_mut().find(
+            |(_, s)| matches!(s.phase, Phase::Parsing { generation: g, .. } if g == generation),
+        )?;
+        record_failure(slot, now, true, false);
+        Some(id.clone())
+    }
+
+    /// Permanently stop parse-dependent downloads for this session.
+    pub fn enter_parse_terminal(&mut self, net: &mut impl NetPort) {
+        self.parse_terminal = true;
+        for slot in self.slots.values_mut() {
+            if matches!(slot.phase, Phase::InFlight { .. }) {
+                net.cancel(&slot.net_id);
+            }
+            slot.phase = Phase::Idle;
         }
     }
 
@@ -530,6 +599,9 @@ impl AdeckFetcher {
     }
 
     pub fn status(&self, storm_id: &str) -> SlotStatus {
+        if self.parse_terminal {
+            return SlotStatus::Unavailable;
+        }
         let Some(slot) = self.slots.get(&storm_id.to_ascii_lowercase()) else {
             return SlotStatus::Idle;
         };
@@ -667,6 +739,146 @@ mod tests {
         net.respond(EP, NetPoll::Done(Ok(vec![2])));
         fetcher.tick(&active, &mut net);
         (clock, fetcher, net, active)
+    }
+
+    #[test]
+    fn unavailable_gates_idle_but_drains_in_flight_and_restores_payload() {
+        let clock = FakeClock::new();
+        let mut f = AdeckFetcher::with_clock(clock.clone());
+        let mut net = FakeNet::default();
+        let active = ids(&["al092026"]);
+        for _ in 0..10 {
+            f.tick_after_parse_drain_with_availability(
+                &active,
+                &mut net,
+                clock.now(),
+                ParseAvailability::Unavailable,
+            );
+            clock.advance(Duration::from_secs(60));
+        }
+        assert_eq!(net.fired.len(), 0);
+        f.tick_after_parse_drain_with_availability(
+            &active,
+            &mut net,
+            clock.now(),
+            ParseAvailability::Accepting,
+        );
+        assert_eq!(net.fired.len(), 1);
+        net.respond(AL, NetPoll::Done(Ok(vec![1, 2, 3])));
+        f.tick_after_parse_drain_with_availability(
+            &active,
+            &mut net,
+            clock.now(),
+            ParseAvailability::Unavailable,
+        );
+        let (_, bytes) = f.take_parse_job(7).unwrap();
+        assert!(!f.return_parse_job(8, vec![9]));
+        assert!(f.return_parse_job(7, bytes));
+        assert_eq!(f.take_parse_job(7).unwrap().1, vec![1, 2, 3]);
+        assert_eq!(net.fired.len(), 1);
+        assert_eq!(f.abandon_parsing(7).as_deref(), Some("al092026"));
+        assert_eq!(f.parse_finished(7, ParseResult::Accepted), None);
+        clock.advance(Duration::from_secs(60));
+        f.tick_after_parse_drain_with_availability(
+            &active,
+            &mut net,
+            clock.now(),
+            ParseAvailability::Unavailable,
+        );
+        assert_eq!(f.slots["al092026"].failures, 1);
+        assert!(!f.slots["al092026"].toast_shown_in_streak);
+        assert_eq!(net.fired.len(), 1);
+    }
+
+    #[test]
+    fn terminal_cancels_and_stays_terminal_across_new_storms_and_toggle() {
+        let clock = FakeClock::new();
+        let mut f = AdeckFetcher::with_clock(clock.clone());
+        let mut net = FakeNet::default();
+        let active = ids(&["al092026", "ep182026"]);
+        f.tick(&active, &mut net);
+        net.respond(EP, NetPoll::Done(Ok(vec![4])));
+        f.tick_after_parse_drain_with_availability(
+            &active,
+            &mut net,
+            clock.now(),
+            ParseAvailability::Unavailable,
+        );
+        assert_eq!(net.fired.len(), 2);
+        f.enter_parse_terminal(&mut net);
+        assert!(net.cancelled.contains(&AL.to_owned()));
+        assert!(f.slots.values().all(|s| matches!(s.phase, Phase::Idle)));
+        assert_eq!(f.status("al092026"), SlotStatus::Unavailable);
+        assert_eq!(
+            status_message(&SlotStatus::Unavailable),
+            "Model guidance unavailable this session"
+        );
+        assert_eq!(f.take_parse_job(1), None);
+        f.disable(&mut net);
+        let newer = ids(&["al092026", "ep182026", "cp012026"]);
+        for _ in 0..60 {
+            clock.advance(Duration::from_secs(60));
+            f.tick_after_parse_drain_with_availability(
+                &newer,
+                &mut net,
+                clock.now(),
+                ParseAvailability::Accepting,
+            );
+        }
+        assert_eq!(net.fired.len(), 2);
+        assert_eq!(f.status("cp012026"), SlotStatus::Unavailable);
+        assert_eq!(f.take_parse_job(2), None);
+    }
+
+    #[test]
+    fn disable_while_unavailable_cancels_and_forgets_owned_work() {
+        let (clock, mut f, mut net, active) = downloaded_pair();
+        f.take_parse_job(9).unwrap();
+        f.tick_after_parse_drain_with_availability(
+            &active,
+            &mut net,
+            clock.now(),
+            ParseAvailability::Unavailable,
+        );
+        f.disable(&mut net);
+        assert_eq!(f.parse_finished(9, ParseResult::Accepted), None);
+        assert!(!f.is_active());
+        assert_eq!(net.fired.len(), 2);
+    }
+
+    #[test]
+    fn terminal_drops_owned_parse_and_disable_cancels_waiting_download() {
+        let clock = FakeClock::new();
+        let mut f = AdeckFetcher::with_clock(clock.clone());
+        let mut net = FakeNet::default();
+        let active = ids(&["al092026", "ep182026"]);
+        f.tick(&active, &mut net);
+        net.respond(EP, NetPoll::Done(Ok(vec![8])));
+        f.tick_after_parse_drain_with_availability(
+            &active,
+            &mut net,
+            clock.now(),
+            ParseAvailability::Unavailable,
+        );
+        f.take_parse_job(11).unwrap();
+        f.enter_parse_terminal(&mut net);
+        assert_eq!(f.parse_finished(11, ParseResult::Accepted), None);
+        assert!(net.cancelled.contains(&AL.to_owned()));
+        assert!(f.slots.values().all(|s| matches!(s.phase, Phase::Idle)));
+
+        let mut f = AdeckFetcher::with_clock(clock.clone());
+        let mut net = FakeNet::default();
+        f.tick(&active, &mut net);
+        f.tick_after_parse_drain_with_availability(
+            &active,
+            &mut net,
+            clock.now(),
+            ParseAvailability::Unavailable,
+        );
+        f.disable(&mut net);
+        assert_eq!(net.cancelled.len(), 2);
+        assert_eq!(net.fired.len(), 2);
+        assert!(!f.is_active());
     }
 
     #[test]
