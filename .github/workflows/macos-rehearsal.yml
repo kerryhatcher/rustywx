@@ -24,7 +24,7 @@ jobs:
           test "$(uname -m)" = arm64
           cargo build --release --locked --target aarch64-apple-darwin
           file target/aarch64-apple-darwin/release/rustywx
-          lipo -verify_arch arm64 target/aarch64-apple-darwin/release/rustywx
+          lipo target/aarch64-apple-darwin/release/rustywx -verify_arch arm64
       - name: Stage and ad-hoc sign bundle
         run: |
           version=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "rustywx"))')
