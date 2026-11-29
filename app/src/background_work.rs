@@ -616,10 +616,7 @@ pub(crate) fn parse(payload: ParsePayload) -> Result<ParsedData, String> {
             // A body that is not a FeatureCollection is a settled failure. It
             // is never refetched or parsed a second time on the frame.
             let parse_gis = |g: nhc::GisPhase1| match g {
-                nhc::GisPhase1::Body(body) => match nhc::parse_gis_layer(&body)
-                    .map_err(|e| format!("{e:#}"))
-                    .and_then(nhc::gis_feature_collection)
-                {
+                nhc::GisPhase1::Body(body) => match nhc::parse_gis_body(&body) {
                     Ok(value) => nhc::GisMeta::Parsed(value),
                     Err(why) => nhc::GisMeta::Settled(nhc::LayerMiss::Failed(why)),
                 },
@@ -951,8 +948,10 @@ mod tests {
     fn metadata_parse_keeps_each_gis_outcome_typed() {
         let Ok(ParsedData::NhcMetadata(meta)) = parse(ParsePayload::NhcMetadata {
             storms: r#"{"activeStorms":[]}"#.into(),
-            gis_cone: nhc::GisPhase1::Body(r#"{"type":"FeatureCollection","features":[]}"#.into()),
-            gis_track: nhc::GisPhase1::Body(r#"{"error":{"code":400}}"#.into()),
+            gis_cone: nhc::GisPhase1::Body(
+                br#"{"type":"FeatureCollection","features":[]}"#.to_vec().into(),
+            ),
+            gis_track: nhc::GisPhase1::Body(br#"{"error":{"code":400}}"#.to_vec().into()),
             gis_points: nhc::GisPhase1::Settled(nhc::LayerMiss::NotFound),
             gis_ww: nhc::GisPhase1::NotSettled,
         }) else {

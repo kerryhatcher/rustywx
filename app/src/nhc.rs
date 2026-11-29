@@ -539,6 +539,18 @@ fn format_bin(bin: &str) -> String {
 /// a zip entry's declared size can't be trusted before it's actually
 /// decompressed (review R2-11).
 const MAX_KML_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_LAYER_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
+// Bound the input to the parse worker. The transport has already received the
+// response, so this does not limit the network client's download buffer.
+fn bounded_layer_body(body: NetBody) -> std::result::Result<NetBody, LayerMiss> {
+    if body.len() > MAX_LAYER_RESPONSE_BYTES {
+        return Err(LayerMiss::Failed(format!(
+            "layer response exceeds the {MAX_LAYER_RESPONSE_BYTES} byte cap"
+        )));
+    }
+    Ok(body)
+}
 
 /// Decompress a KMZ (ZIP) byte slice and return the KML content.
 pub fn extract_kml_from_kmz(bytes: &[u8]) -> Result<String> {
@@ -881,6 +893,12 @@ fn parse_prob_range(s: &str) -> (u32, u32) {
 // ── GeoJSON parsing helpers (MapServer) ──────────────────────────────────
 
 /// Parse a GeoJSON feature collection from a MapServer layer response.
+pub(crate) fn parse_gis_body(bytes: &NetBody) -> std::result::Result<Value, String> {
+    let text = std::str::from_utf8(bytes.as_bytes()).map_err(|e| format!("invalid UTF-8: {e}"))?;
+    let value = parse_gis_layer(text).map_err(|e| format!("{e:#}"))?;
+    gis_feature_collection(value)
+}
+
 pub fn parse_gis_layer(body: &str) -> Result<Value> {
     serde_json::from_str(body).map_err(|e| anyhow!("parsing GIS layer: {e}"))
 }
@@ -1516,7 +1534,7 @@ impl LayerMiss {
 
 /// One GIS layer as phase one saw it (before any parsing).
 pub enum GisPhase1 {
-    Body(String),
+    Body(NetBody),
     Settled(LayerMiss),
     /// Still in flight, or evicted: only this state becomes a phase-two request.
     NotSettled,
@@ -1760,14 +1778,9 @@ pub fn parse_phase2(input: &NhcPhase2Input) -> NhcPhase2Output {
     for (slot, (layer, gis)) in [7u32, 6, 5, 8].into_iter().zip(&input.gis).enumerate() {
         let checked = match gis {
             GisInput::Parsed(value) => Ok(Cow::Borrowed(value)),
-            GisInput::Raw(bytes) => std::str::from_utf8(bytes.as_bytes())
-                .map_err(|e| format!("GIS layer {layer} is not valid UTF-8: {e}"))
-                .and_then(|body| parse_gis_layer(body).map_err(|e| format!("{e:#}")))
-                .and_then(|value| {
-                    gis_feature_collection(value)
-                        .map(Cow::Owned)
-                        .map_err(|e| format!("GIS layer {layer}: {e}"))
-                }),
+            GisInput::Raw(bytes) => parse_gis_body(bytes)
+                .map(Cow::Owned)
+                .map_err(|e| format!("GIS layer {layer}: {e}")),
             GisInput::Settled(LayerMiss::NotFound) => continue,
             GisInput::Settled(LayerMiss::Failed(why)) => Err(format!("GIS layer {layer}: {why}")),
         };
@@ -2140,9 +2153,9 @@ impl NhcFetchState {
             }
         };
         let body = |poll| match poll {
-            NetPoll::Done(Ok(bytes)) => match String::from_utf8(bytes) {
-                Ok(body) => GisPhase1::Body(body),
-                Err(e) => GisPhase1::Settled(LayerMiss::Failed(format!("invalid UTF-8: {e}"))),
+            NetPoll::Done(Ok(bytes)) => match bounded_layer_body(bytes) {
+                Ok(bytes) => GisPhase1::Body(bytes),
+                Err(miss) => GisPhase1::Settled(miss),
             },
             NetPoll::Done(Err(e)) => GisPhase1::Settled(LayerMiss::from_error(e)),
             NetPoll::Pending | NetPoll::Missing => GisPhase1::NotSettled,
@@ -2150,10 +2163,10 @@ impl NhcFetchState {
         self.phase = NhcFetchPhase::AwaitingMetadata;
         Some(Ok(NhcPoll::Metadata(NhcMetadataBodies {
             storms,
-            gis_cone: body(net.poll(&format!("{NET_ID_GIS_PREFIX}7"))),
-            gis_track: body(net.poll(&format!("{NET_ID_GIS_PREFIX}6"))),
-            gis_points: body(net.poll(&format!("{NET_ID_GIS_PREFIX}5"))),
-            gis_ww: body(net.poll(&format!("{NET_ID_GIS_PREFIX}8"))),
+            gis_cone: body(net.poll_shared(&format!("{NET_ID_GIS_PREFIX}7"))),
+            gis_track: body(net.poll_shared(&format!("{NET_ID_GIS_PREFIX}6"))),
+            gis_points: body(net.poll_shared(&format!("{NET_ID_GIS_PREFIX}5"))),
+            gis_ww: body(net.poll_shared(&format!("{NET_ID_GIS_PREFIX}8"))),
         })))
     }
 
@@ -2440,10 +2453,13 @@ impl NhcFetchState {
                 match net.poll_shared(&req.net_id) {
                     NetPoll::Pending | NetPoll::Missing => still_pending.push(req),
                     NetPoll::Done(Ok(body)) => match req.kind {
-                        PendingKind::Kmz(source) => kmz.push((source, Ok(body))),
+                        PendingKind::Kmz(source) => kmz.push((source, bounded_layer_body(body))),
                         PendingKind::GisLayer { layer } => {
                             if let Some(slot) = gis_slot(layer) {
-                                gis[slot] = Some(GisInput::Raw(body));
+                                gis[slot] = Some(match bounded_layer_body(body) {
+                                    Ok(body) => GisInput::Raw(body),
+                                    Err(miss) => GisInput::Settled(miss),
+                                });
                             }
                         }
                         PendingKind::TextProduct { .. } | PendingKind::Image { .. } => {}
@@ -4091,7 +4107,7 @@ mod transport_tests {
         let Some(Ok(NhcPoll::Metadata(b))) = state.poll_with(&mut net) else {
             panic!("expected metadata");
         };
-        assert!(matches!(b.gis_cone, GisPhase1::Body(ref s) if s == "{}"));
+        assert!(matches!(b.gis_cone, GisPhase1::Body(ref bytes) if bytes.as_bytes() == b"{}"));
         assert!(matches!(
             b.gis_track,
             GisPhase1::Settled(LayerMiss::NotFound)
@@ -4796,6 +4812,48 @@ mod settle_tests {
             Some(Ok(NhcPoll::Phase2(input))) => input,
             _ => panic!("expected the phase-two handoff"),
         }
+    }
+
+    #[test]
+    fn oversized_gis_and_kmz_bodies_settle_without_reaching_the_parser() {
+        let clock = FakeClock::new();
+        let mut net = FakeNet::default();
+        let mut state = NhcFetchState::with_clock(clock.clone());
+        state.start_with(&mut net);
+        net.respond(NET_ID_CURRENT_STORMS, NetPoll::Done(Ok(b"{}".to_vec())));
+        net.respond(
+            "nhc-gis-7",
+            NetPoll::Done(Ok(vec![0; MAX_LAYER_RESPONSE_BYTES + 1])),
+        );
+        let Some(Ok(NhcPoll::Metadata(meta))) = state.poll_with(&mut net) else {
+            panic!("expected the metadata handoff");
+        };
+        let GisPhase1::Settled(miss @ LayerMiss::Failed(_)) = meta.gis_cone else {
+            panic!("oversized GIS must fail before parsing");
+        };
+        state.accept_metadata_with(
+            &mut net,
+            metas_with_kmz(),
+            [
+                GisMeta::Settled(miss),
+                GisMeta::NotSettled,
+                GisMeta::NotSettled,
+                GisMeta::NotSettled,
+            ],
+        );
+        net.respond(
+            "nhc-kmz-windprob-34",
+            NetPoll::Done(Ok(vec![0; MAX_LAYER_RESPONSE_BYTES + 1])),
+        );
+        clock.advance(AFTER);
+        let input = handoff(&mut state, &mut net);
+        assert!(
+            matches!(&input.gis[0], GisInput::Settled(LayerMiss::Failed(why)) if why.contains("byte cap"))
+        );
+        assert!(input.kmz.iter().any(|(source, body)| {
+            source.product == NhcProduct::WindProb34
+                && matches!(body, Err(LayerMiss::Failed(why)) if why.contains("byte cap"))
+        }));
     }
 
     #[test]
