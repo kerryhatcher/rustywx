@@ -1165,6 +1165,7 @@ async fn main() {
         }
 
         // ── Apply completed background parses ────────────────────
+        let parse_drain_cutoff = std::time::Instant::now();
         while let Some(parsed) = background.poll_parse() {
             let age_ms = parsed.submitted_at.elapsed().as_millis();
             eprintln!(
@@ -1576,9 +1577,12 @@ async fn main() {
                 .map(|b| b.metas.iter().map(|m| m.id.clone()).collect())
                 .unwrap_or_default();
             state.model_guidance.retain_active(&active);
-            // Parse results are drained above before the watchdog runs, so a
-            // reply available at the deadline wins.
-            if state.adeck_fetch.tick(&active, &mut ply_net).show_toast {
+            // Only expire parses whose deadline passed before the drain.
+            if state
+                .adeck_fetch
+                .tick_after_parse_drain(&active, &mut ply_net, parse_drain_cutoff)
+                .show_toast
+            {
                 show_toast(&mut state, now, toast_widget::ErrorKind::Network);
             }
             // The shared parse queue has only QUEUE_CAPACITY slots, and the

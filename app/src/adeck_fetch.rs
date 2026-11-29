@@ -321,6 +321,17 @@ impl AdeckFetcher {
     /// Per-frame driver. `active` are `CurrentStorms.json` ids; unsupported
     /// ids are ignored. Never blocks: it only fires, polls, and cancels.
     pub fn tick(&mut self, active: &[String], net: &mut impl NetPort) -> TickReport {
+        let cutoff = self.clock.now();
+        self.tick_after_parse_drain(active, net, cutoff)
+    }
+
+    /// Use the pre-drain instant only for parse watchdog expiry.
+    pub fn tick_after_parse_drain(
+        &mut self,
+        active: &[String],
+        net: &mut impl NetPort,
+        parse_cutoff: Instant,
+    ) -> TickReport {
         let mut report = TickReport::default();
         let now = self.clock.now();
         let wanted: Vec<(String, String)> = active
@@ -403,7 +414,9 @@ impl AdeckFetcher {
                 Phase::Parsing {
                     generation,
                     submitted_at,
-                } if now.saturating_duration_since(submitted_at).as_secs_f64()
+                } if parse_cutoff
+                    .saturating_duration_since(submitted_at)
+                    .as_secs_f64()
                     >= PARSE_TIMEOUT_SECS =>
                 {
                     let _ = writeln!(
@@ -687,6 +700,28 @@ mod tests {
         assert_eq!(f.slots["al092026"].failures, 0);
         assert!(matches!(f.slots["al092026"].phase, Phase::Idle));
         assert!(f.slots["al092026"].next_due > clock.now());
+    }
+
+    #[test]
+    fn queued_result_survives_deadline_after_parse_drain() {
+        let (clock, mut f, mut net, active) = downloaded_pair();
+        f.take_parse_job(1).unwrap();
+        clock.advance(Duration::from_millis(59_999));
+        let cutoff = clock.now();
+        clock.advance(Duration::from_millis(2));
+        f.tick_after_parse_drain(&active, &mut net, cutoff);
+        assert!(f.owns_generation(1));
+        let guidance = StormGuidance {
+            storm_id: "al092026".into(),
+            init: 2026010100,
+            has_official: false,
+            tracks: vec![],
+            intensity: vec![],
+            fetched_at_unix: 0,
+        };
+        let mut store = GuidanceStore::default();
+        assert!(apply_parse_result(&mut f, &mut store, 1, guidance, 20).is_some());
+        assert!(store.get("al092026").is_some());
     }
 
     #[test]
