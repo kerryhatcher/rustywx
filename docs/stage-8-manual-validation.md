@@ -46,6 +46,9 @@ This document lists hardware-gated validation items that require manual testing 
 
 ## Screen Reader Accessibility
 
+For the current evidence, limitations, isolated Linux procedure, and native
+desktop checklist, see [Keyboard and assistive technology checks](accessibility-checks.md).
+
 **Platforms:** Linux (Orca via AT-SPI), macOS (VoiceOver)
 
 **How to test:**
