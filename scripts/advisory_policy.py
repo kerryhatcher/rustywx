@@ -361,6 +361,8 @@ def run_cargo_audit(root: pathlib.Path, extra: list[str]) -> tuple[object, int, 
 
 DENY_UNVERIFIED = (
     "unable to check for yanked crates",
+    "couldn't open crates.io index",
+    "couldn't check if the package is yanked",
     "index-failure",
     "failed to load index cache",
     "failed to fetch",

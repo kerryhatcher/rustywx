@@ -278,7 +278,13 @@ class AuditInvocationTests(unittest.TestCase):
 
     def test_index_failure_in_audit_stderr_fails(self):
         self.assertEqual(ap.index_errors("cargo audit", "Fetching advisory database\n"), [])
-        self.assertTrue(ap.index_errors("cargo audit", "error: Unable to check for yanked crates: boom"))
+        for diagnostic in (
+            "Unable to check for yanked crates",
+            "Couldn't open crates.io index",
+            "Couldn't check if the package is yanked",
+        ):
+            with self.subTest(diagnostic):
+                self.assertTrue(ap.index_errors("cargo audit", f"warning: {diagnostic}: boom"))
 
     def test_disabled_yanked_config_rejected_before_audit(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(ap.subprocess, "run") as run:
