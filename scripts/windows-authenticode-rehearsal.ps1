@@ -6,19 +6,17 @@ $certificate = $null
 $root = $null
 $rootOpen = $false
 
-function Assert-Signature([string] $Path, [string] $Thumbprint) {
-    $signature = Get-AuthenticodeSignature -LiteralPath $Path
-    if ($signature.Status -ne 'Valid') { throw "Signature status: $($signature.Status)" }
-    if ($null -eq $signature.SignerCertificate -or
-        $signature.SignerCertificate.Thumbprint -ne $Thumbprint) {
-        throw 'Unexpected signer thumbprint'
-    }
+function Test-ExpectedSigner($Signature, [string] $Thumbprint) {
+    return $Signature.Status -eq 'Valid' -and
+        $null -ne $Signature.SignerCertificate -and
+        $Signature.SignerCertificate.Thumbprint -eq $Thumbprint
 }
 
-function Assert-Rejected([string] $Label, [scriptblock] $Check) {
-    $rejected = $false
-    try { & $Check } catch { $rejected = $true; Write-Host "$Label rejected: $_" }
-    if (-not $rejected) { throw "$Label unexpectedly passed" }
+function Assert-Status($Signature, [string] $Expected, [string] $Label) {
+    if ($Signature.Status -ne $Expected) {
+        throw "$Label expected $Expected, got $($Signature.Status): $($Signature.StatusMessage)"
+    }
+    Write-Host "$Label status: $Expected"
 }
 
 try {
@@ -44,19 +42,26 @@ try {
 
     $result = Set-AuthenticodeSignature -LiteralPath $binary -Certificate $certificate -HashAlgorithm SHA256
     if ($result.Status -ne 'Valid') { throw "Signing failed: $($result.Status) $($result.StatusMessage)" }
-    Assert-Signature $binary $certificate.Thumbprint
-    Assert-Rejected 'Unsigned binary' { Assert-Signature $unsigned $certificate.Thumbprint }
+    $signedSignature = Get-AuthenticodeSignature -LiteralPath $binary
+    if (-not (Test-ExpectedSigner $signedSignature $certificate.Thumbprint)) {
+        throw 'Signed binary did not have a valid signature from the expected signer'
+    }
+    $unsignedSignature = Get-AuthenticodeSignature -LiteralPath $unsigned
+    Assert-Status $unsignedSignature 'NotSigned' 'Unsigned binary'
     $bytes = [IO.File]::ReadAllBytes($binary)
     $bytes[$offset] = $bytes[$offset] -bxor 1
     [IO.File]::WriteAllBytes($altered, $bytes)
-    Assert-Rejected 'Altered signed binary' { Assert-Signature $altered $certificate.Thumbprint }
+    $alteredSignature = Get-AuthenticodeSignature -LiteralPath $altered
+    Assert-Status $alteredSignature 'HashMismatch' 'Altered signed binary'
     $wrongThumbprint = if ($certificate.Thumbprint -eq ('0' * 40)) { '1' * 40 } else { '0' * 40 }
-    Assert-Rejected 'Wrong expected signer' { Assert-Signature $binary $wrongThumbprint }
+    Assert-Status $signedSignature 'Valid' 'Wrong-signer fixture'
+    if ($null -eq $signedSignature.SignerCertificate -or
+        $signedSignature.SignerCertificate.Thumbprint -eq $wrongThumbprint -or
+        (Test-ExpectedSigner $signedSignature $wrongThumbprint)) {
+        throw 'Wrong expected signer was not rejected'
+    }
     Write-Host "Verified exact built binary and signer $($certificate.Thumbprint); all negative checks rejected."
-    @'
-### Authenticode rehearsal
-The exact native x64 build passed signature and signer checks with an ephemeral, locally trusted self-signed certificate. Unsigned, altered, and wrong-signer checks were rejected. This does not establish public Windows trust, SmartScreen reputation, timestamping, or application launch.
-'@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
 } finally {
     try {
         if ($null -ne $certificate -and $rootOpen) {
@@ -69,3 +74,8 @@ The exact native x64 build passed signature and signer checks with an ephemeral,
         }
     }
 }
+
+@'
+### Authenticode rehearsal
+The exact native x64 build passed signature and signer checks with an ephemeral, locally trusted self-signed certificate. Unsigned, altered, and wrong-signer checks were rejected, and the temporary certificate was removed. This does not establish public Windows trust, SmartScreen reputation, timestamping, or application launch.
+'@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
