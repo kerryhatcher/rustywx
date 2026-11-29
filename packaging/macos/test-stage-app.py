@@ -35,11 +35,12 @@ class StageAppTest(unittest.TestCase):
             self.assertEqual(info['CFBundlePackageType'], 'APPL')
             self.assertEqual(info['CFBundleShortVersionString'], '0.11.0')
             self.assertEqual(info['CFBundleVersion'], '0.11.0')
-            self.assertEqual(info['NSLocationWhenInUseUsageDescription'],
+            self.assertEqual(info['NSLocationUsageDescription'],
                              'rustywx uses your location to show local weather conditions.')
+            self.assertNotIn('NSLocationWhenInUseUsageDescription', info)
             self.assertNotEqual(run(first).returncode, 0)
             self.assertEqual(exe.read_bytes(), binary.read_bytes())
-            for version in ('', '1', '1.2.3.4', '1.2&bad', '../1.2'):
+            for version in ('', '1', '1.2', '1.2.3.4', '1.2&bad', '../1.2'):
                 self.assertNotEqual(run(root / 'bad.app', version).returncode, 0)
                 self.assertFalse((root / 'bad.app').exists())
             self.assertNotEqual(run(root / 'missing.app', source=root / 'missing').returncode, 0)

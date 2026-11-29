@@ -15,8 +15,8 @@ def main():
     parser.add_argument('--version', required=True, help='numeric bundle version, e.g. 0.11.0')
     parser.add_argument('--output', required=True, type=Path, help='new .app directory')
     args = parser.parse_args()
-    if not re.fullmatch(r'[0-9]+(?:\.[0-9]+){1,2}', args.version):
-        parser.error('version must contain two or three numeric components')
+    if not re.fullmatch(r'[0-9]+(?:\.[0-9]+){2}', args.version):
+        parser.error('version must contain three numeric components')
     if not args.binary.is_file():
         parser.error('binary must be an existing regular file')
     if args.output.suffix != '.app':
@@ -43,7 +43,7 @@ def main():
             'CFBundleVersion': args.version,
             'LSApplicationCategoryType': 'public.app-category.weather',
             'NSHighResolutionCapable': True,
-            'NSLocationWhenInUseUsageDescription': 'rustywx uses your location to show local weather conditions.',
+            'NSLocationUsageDescription': 'rustywx uses your location to show local weather conditions.',
         }
         with (contents / 'Info.plist').open('wb') as output:
             plistlib.dump(info, output, sort_keys=True)

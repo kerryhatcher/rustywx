@@ -2,7 +2,9 @@
 
 `stage-app.py` creates an unsigned `rustywx.app` from an existing macOS
 binary. Python 3 is the only requirement. Supply an output path that does not
-already exist; its parent must exist.
+already exist; its parent must exist and remain stable and trusted for the
+entire staging operation, including cleanup on failure. Do not use a parent
+that another user or process can replace or modify concurrently.
 
 ```sh
 python3 packaging/macos/stage-app.py \
@@ -10,7 +12,7 @@ python3 packaging/macos/stage-app.py \
 python3 packaging/macos/test-stage-app.py
 ```
 
-The version must have two or three numeric components. The input bytes are
+The version must have exactly three numeric components. The input bytes are
 copied unchanged to `Contents/MacOS/rustywx`, with mode 755. The generated
 `Info.plist` identifies the app and supplies the location permission text used
 by the app. The fixture checks the directory structure and repeatable file
