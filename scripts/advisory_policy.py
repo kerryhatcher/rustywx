@@ -4,7 +4,10 @@
 `deny.toml` `[advisories] ignore` is the single canonical list of accepted
 advisories. Every entry must be an inline table whose `reason` carries:
 
-    owner=@handle; review-by=YYYY-MM-DDTHH:MM:SSZ; category=unmaintained; <why>
+    owner=@handle; review-by=YYYY-MM-DDTHH:MM:SSZ; category=unmaintained; rationale=<why>
+
+All four fields are required, in this order (`rationale` takes the rest and
+needs 20 characters or more).
 
 Subcommands (all offline except what `cargo audit` itself does):
 
@@ -16,20 +19,28 @@ Subcommands (all offline except what `cargo audit` itself does):
           would otherwise exit 0), was killed, or printed nothing.
   audit   `check`, then run `cargo audit --json` with NO ignore flags and
           judge every finding against the policy generated from deny.toml.
-          Fail closed: any vulnerability, any warning not excepted, any
-          excepted ID whose advisory category differs from the declared one,
-          and any exception that no longer matches a finding all fail.
+          The report must prove an unfiltered scan: no severity threshold, no
+          target OS or architecture filter, all informational categories
+          (unmaintained, unsound, notice) enabled. Fail closed: any
+          vulnerability, any warning (any category or severity) not excepted,
+          any excepted ID whose advisory category differs from the declared
+          one, any exception that no longer matches a finding, and any sign
+          that the yanked/advisory index could not be read.
 
-Run with `python3 -I scripts/advisory_policy.py <cmd>`. `--now` (ISO UTC) and
-`--report FILE` (a saved `cargo audit --json` document) exist for tests and
-offline replay. Extra arguments after `--` go to `cargo audit`
-(for example `-- --no-fetch --stale`).
+Run with `python3 -I scripts/advisory_policy.py <cmd>`. `--root DIR` selects
+the checkout: policy files are read from it and cargo runs inside it.
+`--now` (ISO UTC) is for tests; `--report FILE` (a saved `cargo audit --json`
+document) is for tests and offline replay and is accepted only by `audit`.
+Extra arguments after `--` go to `cargo audit`, but only `--no-fetch` and
+`--stale` are allowed (for example `-- --no-fetch --stale`); every flag that
+could narrow the scan is rejected.
 """
 
 from __future__ import annotations
 
 import argparse
 import datetime as dt
+import importlib.util
 import json
 import pathlib
 import re
@@ -40,6 +51,18 @@ import tomllib
 from dataclasses import dataclass
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+
+def _sibling(name: str):
+    """Load scripts/<name>.py by path: `python3 -I` keeps the script dir off sys.path."""
+    spec = importlib.util.spec_from_file_location(name, pathlib.Path(__file__).resolve().parent / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+ci_pins = _sibling("ci_pins")
 ID_RE = re.compile(r"^RUSTSEC-\d{4}-\d{4}$")
 TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 OWNER_RE = re.compile(r"^@[A-Za-z0-9][A-Za-z0-9-]*$")
@@ -71,6 +94,7 @@ DRIFT_PATTERNS = [
 ]
 TOOLS = {"audit": ("cargo-audit", "0.22.2"), "deny": ("cargo-deny", "0.20.2")}  # keep in step with CI pins
 EXPECTED_WARNING_KINDS = {"unmaintained", "unsound", "notice", "yanked"}
+ALLOWED_AUDIT_ARGS = {"--no-fetch", "--stale"}  # nothing that could narrow the scan
 
 
 @dataclass(frozen=True)
@@ -90,16 +114,16 @@ def parse_now(value: str | None) -> dt.datetime:
     return dt.datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
 
 
-def field(reason: str, key: str) -> str | None:
-    m = re.search(rf"(?:^|;)\s*{re.escape(key)}=([^;\s]+)", reason)
-    return m.group(1) if m else None
-
-
 def load_policy(deny_path: pathlib.Path) -> tuple[list[Exception_], list[str]]:
     """Return (exceptions, errors) parsed from deny.toml."""
     errors: list[str] = []
-    doc = tomllib.loads(deny_path.read_text())
+    try:
+        doc = tomllib.loads(deny_path.read_text())
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        return [], [f"cannot read {deny_path.name}: {exc}"]
     adv = doc.get("advisories", {})
+    if not isinstance(adv, dict) or not isinstance(adv.get("ignore", []), list):
+        return [], ["deny.toml [advisories] must be a table with an ignore list"]
     if adv.get("unmaintained") != "all":
         errors.append('deny.toml [advisories] unmaintained must be "all" (explicit, fail-closed)')
     if adv.get("unsound") != "all":
@@ -114,27 +138,26 @@ def load_policy(deny_path: pathlib.Path) -> tuple[list[Exception_], list[str]]:
             continue
         adv_id = entry.get("id", "")
         reason = entry.get("reason", "")
-        if not ID_RE.match(adv_id):
+        if not isinstance(adv_id, str) or not ID_RE.match(adv_id):
             errors.append(f"ignore id {adv_id!r} is not a RUSTSEC-YYYY-NNNN id")
             continue
         if adv_id in seen:
             errors.append(f"{adv_id}: duplicate ignore entry")
         seen.add(adv_id)
-        owner = field(reason, "owner")
-        stamp = field(reason, "review-by")
-        category = field(reason, "category")
+        fields, err = ci_pins.parse_fields(reason, ("owner", "review-by", "category", "rationale"))
+        if err:
+            errors.append(f"{adv_id}: reason {err}")
+            continue
+        owner, stamp, category = fields["owner"], fields["review-by"], fields["category"]
         bad = False
-        if not owner or not OWNER_RE.match(owner):
+        if not OWNER_RE.match(owner):
             errors.append(f"{adv_id}: reason needs owner=@handle")
             bad = True
-        if not stamp or not TS_RE.match(stamp):
+        if not TS_RE.match(stamp):
             errors.append(f"{adv_id}: reason needs review-by=YYYY-MM-DDTHH:MM:SSZ (UTC)")
             bad = True
         if category not in CATEGORIES:
             errors.append(f"{adv_id}: category must be one of {sorted(CATEGORIES)}, got {category!r}")
-            bad = True
-        if len(reason.split(";", 3)[-1].strip()) < 20:
-            errors.append(f"{adv_id}: reason needs a rationale after the fields")
             bad = True
         if bad:
             continue
@@ -153,6 +176,14 @@ def check_expiry(policy: list[Exception_], now: dt.datetime) -> tuple[list[str],
         elif e.review_by - now <= WARN_WINDOW:
             warnings.append(f"{e.id}: review-by {e.review_by:%Y-%m-%dT%H:%M:%SZ} is within {WARN_WINDOW.days} days")
     return errors, warnings
+
+
+def pin_errors(root: pathlib.Path) -> list[str]:
+    """CI `install-action` pins of cargo-audit/cargo-deny must equal TOOLS (parsed YAML)."""
+    try:
+        return ci_pins.tool_pin_errors(root, {name: ver for name, ver in TOOLS.values()})
+    except ci_pins.PinError as exc:
+        return [str(exc)]
 
 
 def check_drift(root: pathlib.Path) -> list[str]:
@@ -192,8 +223,15 @@ def validate_report(report: object) -> list[str]:
     settings = report.get("settings")
     if not isinstance(settings, dict):
         errs.append("report.settings missing")
-    elif settings.get("ignore") != []:
-        errs.append(f"report.settings.ignore must be [] (no ignore flags), got {settings.get('ignore')!r}")
+    else:
+        # An unfiltered scan: nothing ignored, no severity floor, no OS/arch
+        # filter, every informational category on (cargo-audit 0.22 defaults).
+        for key, want in (("ignore", []), ("severity", None), ("target_os", []), ("target_arch", [])):
+            if settings.get(key) != want:
+                errs.append(f"report.settings.{key} must be {want!r} (unfiltered scan), got {settings.get(key)!r}")
+        info = settings.get("informational_warnings")
+        if not isinstance(info, list) or {"unmaintained", "unsound", "notice"} - set(info):
+            errs.append(f"report.settings.informational_warnings must include unmaintained, unsound and notice, got {info!r}")
     vulns = report.get("vulnerabilities")
     if not isinstance(vulns, dict) or not isinstance(vulns.get("found"), bool) \
             or not _is_int(vulns.get("count")) or not isinstance(vulns.get("list"), list):
@@ -282,11 +320,24 @@ def vulns_ids(vulns: dict) -> set[str]:
     return {v["advisory"]["id"] for v in vulns.get("list", [])}
 
 
-def run_cargo_audit(extra: list[str]) -> tuple[object, int]:
-    """Run cargo audit; return (parsed JSON, exit status). Fail closed on anything else."""
+def index_errors(tool: str, output: str) -> list[str]:
+    """Signs that a tool could not read the advisory or yanked index: silently omitted data."""
+    low = output.lower()
+    return [f"{tool} could not complete a check ({m!r}); yanked crates were NOT verified"
+            for m in DENY_UNVERIFIED if m in low]
+
+
+def audit_arg_errors(extra: list[str]) -> list[str]:
+    return [f"cargo audit argument {a!r} is not allowed (only {sorted(ALLOWED_AUDIT_ARGS)}): it could narrow the scan"
+            for a in extra if a not in ALLOWED_AUDIT_ARGS]
+
+
+def run_cargo_audit(root: pathlib.Path, extra: list[str]) -> tuple[object, int, str]:
+    """Run cargo audit in `root`; return (parsed JSON, exit status, stderr). Fail closed on anything else."""
     try:
         proc = subprocess.run(
-            ["cargo", "audit", "--json", *extra], cwd=ROOT, capture_output=True, text=True, check=False
+            ["cargo", "audit", "--json", "--file", str(root / "Cargo.lock"), *extra],
+            cwd=root, capture_output=True, text=True, check=False,
         )
     except FileNotFoundError:
         raise SystemExit("cargo or cargo-audit is not installed (need cargo-audit 0.22.2); see docs/supply-chain.md")
@@ -294,7 +345,7 @@ def run_cargo_audit(extra: list[str]) -> tuple[object, int]:
         sys.stderr.write(proc.stderr)
         raise SystemExit(f"cargo audit exited {proc.returncode} with an empty report")
     try:
-        return json.loads(proc.stdout), proc.returncode
+        return json.loads(proc.stdout), proc.returncode, proc.stderr
     except json.JSONDecodeError:
         sys.stderr.write(proc.stderr)
         raise SystemExit(f"cargo audit exited {proc.returncode} with a report that is not JSON")
@@ -305,6 +356,8 @@ DENY_UNVERIFIED = (
     "index-failure",
     "failed to load index cache",
     "failed to fetch",
+    "failed to update",
+    "couldn't update",
 )
 
 
@@ -316,8 +369,7 @@ def deny_errors(returncode: int, output: str) -> list[str]:
         except ValueError:
             name = str(-returncode)
         return [f"cargo deny was killed by {name}"]
-    errs = [f"cargo deny could not complete a check ({m!r}); yanked crates were NOT verified"
-            for m in DENY_UNVERIFIED if m in output]
+    errs = index_errors("cargo deny", output)
     if returncode != 0:
         errs.append(f"cargo deny exited {returncode}")
     if not output.strip():
@@ -325,10 +377,12 @@ def deny_errors(returncode: int, output: str) -> list[str]:
     return errs
 
 
-def run_cargo_deny(extra: list[str]) -> list[str]:
+def run_cargo_deny(root: pathlib.Path) -> list[str]:
     try:
         proc = subprocess.run(
-            ["cargo", "deny", "--locked", "check", *extra], cwd=ROOT, capture_output=True, text=True, check=False
+            ["cargo", "deny", "--locked", "--manifest-path", str(root / "Cargo.toml"),
+             "--config", str(root / "deny.toml"), "check"],
+            cwd=root, capture_output=True, text=True, check=False,
         )
     except FileNotFoundError:
         return ["cargo or cargo-deny is not installed (need cargo-deny 0.20.2); see docs/supply-chain.md"]
@@ -344,13 +398,17 @@ def version_errors(sub: str, output: str) -> list[str]:
     return []
 
 
-def tool_errors(subs: list[str]) -> list[str]:
+def tool_errors(subs: list[str], root: pathlib.Path = ROOT) -> list[str]:
     errs: list[str] = []
     if sys.version_info < (3, 11):
         errs.append("python3 >= 3.11 is required (tomllib)")
+    try:
+        ci_pins._yaml()
+    except ci_pins.PinError as exc:
+        errs.append(str(exc))
     for sub in subs:
         try:
-            proc = subprocess.run(["cargo", sub, "--version"], cwd=ROOT, capture_output=True, text=True, check=False)
+            proc = subprocess.run(["cargo", sub, "--version"], cwd=root, capture_output=True, text=True, check=False)
         except FileNotFoundError:
             errs.append("cargo is not installed")
             continue
@@ -375,28 +433,42 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("extra", nargs="*", help="after --, arguments for cargo audit")
     args = p.parse_args(argv)
     now = parse_now(args.now)
+    root = args.root.resolve()
+
+    if args.report and args.cmd != "audit":
+        p.error("--report is only meaningful for `audit`")
+    if args.extra and args.cmd != "audit":
+        p.error(f"`{args.cmd}` takes no extra arguments (they could narrow the check)")
 
     if args.cmd == "tools":
-        errs = tool_errors(["audit", "deny"])
+        errs = tool_errors(["audit", "deny"], root)
         report("error", errs)
         print("tools: ok" if not errs else "tools: FAIL")
         return 1 if errs else 0
 
-    policy, errors = load_policy(args.root / "deny.toml")
+    policy, errors = load_policy(root / "deny.toml")
     exp_errors, warnings = check_expiry(policy, now)
-    errors += exp_errors + check_drift(args.root)
+    errors += exp_errors + check_drift(root) + pin_errors(root)
+    if args.cmd == "audit":
+        errors += audit_arg_errors(args.extra)
     if not errors and args.cmd in ("audit", "deny") and not args.report:
-        errors += tool_errors([args.cmd])
+        errors += tool_errors([args.cmd], root)
     report("warning", warnings)
     if args.cmd == "audit" and not errors:
+        stderr = ""
         if args.report:
-            doc, rc = json.loads(args.report.read_text()), None
+            try:
+                doc, rc = json.loads(args.report.read_text()), None
+            except (OSError, ValueError) as exc:
+                doc, rc = None, None
+                errors.append(f"cannot read --report {args.report}: {exc}")
         else:
-            doc, rc = run_cargo_audit(args.extra)
-        errors += validate_report(doc)
+            doc, rc, stderr = run_cargo_audit(root, args.extra)
+        errors += index_errors("cargo audit", stderr)
+        errors += validate_report(doc) if doc is not None else []
         if not errors and rc is not None:
             errors += status_errors(doc, rc)
-        out = args.root / "target" / "advisory-policy"
+        out = root / "target" / "advisory-policy"
         out.mkdir(parents=True, exist_ok=True)
         (out / "policy.json").write_text(
             json.dumps(
@@ -407,7 +479,7 @@ def main(argv: list[str] | None = None) -> int:
         if not errors:
             errors += evaluate(policy, doc)
     if args.cmd == "deny" and not errors:
-        errors += run_cargo_deny(args.extra)
+        errors += run_cargo_deny(root)
     report("error", errors)
     if errors:
         print(f"advisory policy: FAIL ({len(errors)} problem(s))", file=sys.stderr)

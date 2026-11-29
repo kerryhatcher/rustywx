@@ -33,6 +33,7 @@ jobs:
         with:
           tool: cargo-audit@0.22.2,cargo-deny@0.20.2
       - uses: ./.github/actions/install-cargo-vet
+      - uses: ./.github/actions/setup-supply-chain-python
       # Same commands as `just deny`, `just audit` and `just vet`.
       - run: python3 -I -m unittest discover -s scripts/tests
       - run: python3 -I scripts/advisory_policy.py tools

@@ -24,11 +24,12 @@ def load(name):
     return mod
 
 
+load("ci_pins")
 ap = load("advisory_policy")
 td = load("check_target_deps")
 vp = load("vet_policy")
 NOW = dt.datetime(2026, 11, 29, tzinfo=dt.timezone.utc)
-GOOD = "owner=@kerryhatcher; review-by=2027-02-28T00:00:00Z; category=unmaintained; rationale long enough to pass."
+GOOD = "owner=@kerryhatcher; review-by=2027-02-28T00:00:00Z; category=unmaintained; rationale=long enough to pass."
 
 
 def deny(entries, header='unmaintained = "all"\nunsound = "all"\nyanked = "deny"\n'):
@@ -56,6 +57,9 @@ class PolicyTests(unittest.TestCase):
 
     def test_missing_fields_fail(self):
         for reason in ["just prose that is long enough", GOOD.replace("owner=@kerryhatcher; ", ""),
+                       GOOD.replace("; rationale=long enough to pass.", ""),  # no rationale field
+                       GOOD.replace("rationale=long enough to pass.", "rationale=short"),
+                       GOOD.replace("owner=@kerryhatcher; review-by=2027-02-28T00:00:00Z", "review-by=2027-02-28T00:00:00Z; owner=@kerryhatcher"),
                        GOOD.replace("2027-02-28T00:00:00Z", "2027-02-28"),
                        GOOD.replace("category=unmaintained", "category=vulnerability")]:
             _, errs = load_text(deny([("RUSTSEC-2026-0001", reason)]))
@@ -144,7 +148,8 @@ def good_report(**over):
     doc = {
         "database": {"advisory-count": 10, "last-commit": None, "last-updated": None},
         "lockfile": {"dependency-count": 5},
-        "settings": {"ignore": []},
+        "settings": {"ignore": [], "severity": None, "target_os": [], "target_arch": [],
+                     "informational_warnings": ["unmaintained", "unsound", "notice"]},
         "vulnerabilities": {"found": False, "count": 0, "list": []},
         "warnings": {"unmaintained": [finding("RUSTSEC-2026-0001")]},
     }
@@ -165,6 +170,11 @@ class ReportTests(unittest.TestCase):
             good_report(lockfile={"dependency-count": 0}),
             good_report(lockfile={"dependency-count": True}),
             good_report(settings={"ignore": ["RUSTSEC-2026-0001"]}),
+            good_report(settings=dict(good_report()["settings"], severity="high")),
+            good_report(settings=dict(good_report()["settings"], target_os=["linux"])),
+            good_report(settings=dict(good_report()["settings"], target_arch=["x86_64"])),
+            good_report(settings=dict(good_report()["settings"], informational_warnings=["unmaintained"])),
+            good_report(settings=dict(good_report()["settings"], informational_warnings=None)),
             good_report(settings=None),
             good_report(vulnerabilities={"found": True, "count": 0, "list": []}),
             good_report(vulnerabilities={"found": False, "count": 1, "list": []}),
@@ -214,11 +224,11 @@ class RunAuditTests(unittest.TestCase):
     def run_with(self, result):
         with mock.patch.object(ap.subprocess, "run", side_effect=result if isinstance(result, Exception) else None,
                                return_value=None if isinstance(result, Exception) else result):
-            return ap.run_cargo_audit([])
+            return ap.run_cargo_audit(ap.ROOT, [])
 
     def test_valid_payload_and_status_returned(self):
-        doc, rc = self.run_with(completed(json.dumps(good_report()), 0))
-        self.assertEqual((ap.validate_report(doc), rc), ([], 0))
+        doc, rc, err = self.run_with(completed(json.dumps(good_report()), 0, "note"))
+        self.assertEqual((ap.validate_report(doc), rc, err), ([], 0, "note"))
 
     def test_empty_missing_and_garbage_payloads_exit(self):
         for result in (completed("", 0), completed("  \n", 1), completed("", -15),
@@ -227,12 +237,12 @@ class RunAuditTests(unittest.TestCase):
                 self.run_with(result)
 
     def test_sigterm_with_valid_payload_still_fails(self):
-        doc, rc = self.run_with(completed(json.dumps(good_report()), -15))
+        doc, rc, _ = self.run_with(completed(json.dumps(good_report()), -15))
         self.assertTrue(ap.status_errors(doc, rc))
 
     def test_non_object_payloads_fail_validation(self):
         for text in ("[]", "null", "42", '"x"'):
-            doc, _ = self.run_with(completed(text, 0))
+            doc, _, _ = self.run_with(completed(text, 0))
             self.assertTrue(ap.validate_report(doc), text)
 
 
@@ -256,8 +266,53 @@ class DenyTests(unittest.TestCase):
 
     def test_missing_tool_fails(self):
         with mock.patch.object(ap.subprocess, "run", side_effect=FileNotFoundError()):
-            self.assertTrue(ap.run_cargo_deny([]))
+            self.assertTrue(ap.run_cargo_deny(ap.ROOT))
             self.assertTrue(ap.tool_errors(["audit"]))
+
+
+class AuditInvocationTests(unittest.TestCase):
+    def test_only_non_narrowing_args_allowed(self):
+        self.assertEqual(ap.audit_arg_errors(["--no-fetch", "--stale"]), [])
+        for bad in ("--ignore", "--severity-threshold", "--target-os", "--target-arch", "-D", "--deny", "--db", "--file"):
+            self.assertTrue(ap.audit_arg_errors([bad]), bad)
+
+    def test_index_failure_in_audit_stderr_fails(self):
+        self.assertEqual(ap.index_errors("cargo audit", "Fetching advisory database\n"), [])
+        self.assertTrue(ap.index_errors("cargo audit", "error: Unable to check for yanked crates: boom"))
+
+    def test_run_uses_selected_root(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(
+                ap.subprocess, "run", return_value=completed(json.dumps(good_report()), 0)) as run:
+            root = pathlib.Path(d)
+            ap.run_cargo_audit(root, ["--no-fetch"])
+            self.assertEqual(run.call_args.kwargs["cwd"], root)
+            self.assertIn(str(root / "Cargo.lock"), run.call_args.args[0])
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(
+                ap.subprocess, "run", return_value=completed(DenyTests.OK, 0)) as run:
+            root = pathlib.Path(d)
+            ap.run_cargo_deny(root)
+            self.assertEqual(run.call_args.kwargs["cwd"], root)
+            argv = run.call_args.args[0]
+            self.assertIn(str(root / "Cargo.toml"), argv)
+            self.assertIn(str(root / "deny.toml"), argv)
+
+    def test_report_only_for_audit_and_no_stray_args(self):
+        for cmd in ("check", "deny", "tools"):
+            with self.assertRaises(SystemExit) as cm, mock.patch.object(sys, "stderr"):
+                ap.main([cmd, "--report", "x.json"])
+            self.assertEqual(cm.exception.code, 2, cmd)
+        with self.assertRaises(SystemExit) as cm, mock.patch.object(sys, "stderr"):
+            ap.main(["deny", "--", "licenses"])
+        self.assertEqual(cm.exception.code, 2)
+
+    def test_main_audit_rejects_narrowing_args_before_running(self):
+        with mock.patch.object(ap.subprocess, "run") as run, mock.patch.object(sys, "stderr"):
+            self.assertEqual(ap.main(["audit", "--", "--ignore", "RUSTSEC-2026-0001"]), 1)
+        run.assert_not_called()
+
+    def test_unreadable_report_is_a_controlled_error(self):
+        with mock.patch.object(sys, "stderr"):
+            self.assertEqual(ap.main(["audit", "--report", "/nonexistent/report.json"]), 1)
 
 
 class ToolVersionTests(unittest.TestCase):
@@ -330,19 +385,23 @@ jobs:
         self.assertTrue(td.problems("x86_64-pc-windows-msvc", {"accesskit_windows"}))  # windows-sys missing
 
 
-VET_NOTES = "owner=@kerryhatcher; review-by=2027-05-31T00:00:00Z; baseline review debt, not audited."
+VET_NOTES = "owner=@kerryhatcher; review-by=2027-05-31T00:00:00Z; rationale=baseline review debt, not audited."
 
 
-def vet_store(exempt=None, ceiling=None, extra="", notes=VET_NOTES):
-    """Write a throwaway supply-chain store; default has every sentinel crate."""
-    names = exempt if exempt is not None else sorted(set().union(*vp.sentinels().values()))
+def vet_store(exempt=None, ceiling=None, extra="", notes=VET_NOTES, lock=None, audits="[audits]\n", criteria='"safe-to-deploy"'):
+    """Write a throwaway supply-chain store; default has every sentinel crate in Cargo.lock and exempted."""
+    every = sorted(set().union(*vp.sentinels().values()))
+    names = exempt if exempt is not None else every
     cfg = '[cargo-vet]\nversion = "0.10"\n' + extra
     for n in names:
-        cfg += f'\n[[exemptions.{n}]]\nversion = "1.0.0"\ncriteria = "safe-to-deploy"\nnotes = "{notes}"\n'
+        cfg += f'\n[[exemptions.{n}]]\nversion = "1.0.0"\ncriteria = {criteria}\nnotes = "{notes}"\n'
     d = tempfile.TemporaryDirectory()
     root = pathlib.Path(d.name)
     (root / "supply-chain").mkdir()
     (root / "supply-chain" / "config.toml").write_text(cfg)
+    (root / "supply-chain" / "audits.toml").write_text(audits)
+    (root / "Cargo.lock").write_text("".join(
+        f'[[package]]\nname = "{n}"\nversion = "1.0.0"\n\n' for n in (lock if lock is not None else every)))
     cap = len(names) if ceiling is None else ceiling
     (root / "supply-chain" / "policy.toml").write_text(f"max-exemptions = {cap}\n")
     return d, root
@@ -375,25 +434,27 @@ class VetPolicyTests(unittest.TestCase):
         self.assertEqual(len(warns), 1)
 
     def test_missing_or_bad_notes_fail(self):
-        for notes in ("", "owner=@kerryhatcher; a rationale that is long enough",
-                      "review-by=2027-05-31T00:00:00Z; no owner but a long rationale",
-                      "owner=kerry; review-by=2027-05-31T00:00:00Z; handle lacks the at sign",
-                      "owner=@kerryhatcher; review-by=2027-05-31; date lacks UTC time of day",
-                      "owner=@kerryhatcher; review-by=2027-05-31T00:00:00Z; short"):
+        for notes in ("", "owner=@kerryhatcher; rationale=a rationale that is long enough",
+                      "review-by=2027-05-31T00:00:00Z; rationale=no owner but a long rationale",
+                      "owner=kerry; review-by=2027-05-31T00:00:00Z; rationale=handle lacks the at sign",
+                      "owner=@kerryhatcher; review-by=2027-05-31; rationale=date lacks UTC time of day",
+                      "owner=@kerryhatcher; review-by=2027-05-31T00:00:00Z; rationale=short"):
             with self.subTest(notes=notes):
                 self.assertTrue(self.run_check(notes=notes)[0])
 
-    def test_rationale_requires_distinct_fields_and_a_remainder(self):
+    def test_rationale_field_is_required_in_order(self):
         for notes in (
             "owner=@kerryhatcher; review-by=2027-05-31T00:00:00Z",
-            "review-by=2027-05-31T00:00:00Z; owner=@kerryhatcher",
-            "owner=@kerryhatcher; review-by=2027-05-31T00:00:00Z;   ",
+            "owner=@kerryhatcher; review-by=2027-05-31T00:00:00Z; baseline review debt, not audited.",  # unlabeled
+            "review-by=2027-05-31T00:00:00Z; owner=@kerryhatcher; rationale=baseline review debt, not audited.",
+            "owner=@kerryhatcher; review-by=2027-05-31T00:00:00Z; rationale=   ",
             "owner=@kerryhatcher; owner=@kerryhatcher; review-by=2027-05-31T00:00:00Z",
-            "review-by=2027-05-31T00:00:00Z; review-by=2027-05-31T00:00:00Z; owner=@kerryhatcher",
+            "owner=@kerryhatcher; review-by=2027-05-31T00:00:00Z; category=unmaintained",
         ):
             with self.subTest(notes=notes):
-                self.assertTrue(any("rationale" in e for e in self.run_check(notes=notes)[0]))
-        self.assertEqual(self.run_check(notes="review-by=2027-05-31T00:00:00Z; owner=@kerryhatcher; baseline review debt, not audited.")[0], [])
+                self.assertTrue(any("notes" in e for e in self.run_check(notes=notes)[0]))
+        ok = "owner=@kerryhatcher; review-by=2027-05-31T00:00:00Z; rationale=review debt; kept, not audited."
+        self.assertEqual(self.run_check(notes=ok)[0], [])  # the rationale may contain ';'
 
     def test_growth_past_ceiling_fails(self):
         self.assertTrue(any("max-exemptions" in e for e in self.run_check(ceiling=1)[0]))
@@ -404,9 +465,51 @@ class VetPolicyTests(unittest.TestCase):
             with self.subTest(extra=extra):
                 self.assertTrue(any("not allowed" in e for e in self.run_check(extra=extra)[0]))
 
-    def test_missing_target_sentinel_fails(self):
+    def test_audits_toml_trust_is_rejected(self):
+        for audits in ('[audits]\n\n[[trusted.serde]]\ncriteria = "safe-to-deploy"\nuser-id = 3618\nstart = "2026-01-01"\nend = "2026-12-01"\n',
+                       '[[wildcard-audits.serde]]\ncriteria = "safe-to-deploy"\nuser-id = 3618\nstart = "2026-01-01"\nend = "2026-12-01"\n'):
+            with self.subTest(audits=audits):
+                self.assertTrue(any("audits.toml" in e and "not allowed" in e for e in self.run_check(audits=audits)[0]))
+        self.assertTrue(any("audits.toml" in e for e in self.run_check(audits="[audits\n")[0]))
+
+    def test_missing_target_sentinel_fails_on_the_lockfile(self):
+        every = sorted(set().union(*vp.sentinels().values()))
+        names = [n for n in every if n != "objc2-core-location"]
+        self.assertTrue(any("objc2-core-location" in e for e in self.run_check(lock=names)[0]))
+
+    def test_sentinels_do_not_depend_on_exemptions(self):
+        # An audited crate has no exemption; that must not read as a missing target.
         names = sorted(set().union(*vp.sentinels().values()) - {"objc2-core-location"})
-        self.assertTrue(any("objc2-core-location" in e for e in self.run_check(exempt=names)[0]))
+        self.assertEqual(self.run_check(exempt=names, ceiling=len(names))[0], [])
+
+    def test_list_criteria_are_normalized_with_controlled_errors(self):
+        self.assertEqual(vp.normalize_criteria("safe-to-run"), (["safe-to-run"], None))
+        self.assertEqual(vp.normalize_criteria(["safe-to-run", "safe-to-deploy"])[1], None)
+        for bad in (None, 3, [], [1], ["safe-to-run", 2], ["nope"], {"a": 1}, ["safe-to-run", ["x"]]):
+            self.assertTrue(vp.normalize_criteria(bad)[1], bad)
+        self.assertEqual(self.run_check(criteria='["safe-to-deploy", "safe-to-run"]')[0], [])
+        self.assertTrue(any("criteria" in e for e in self.run_check(criteria='[["safe-to-deploy"]]')[0]))
+        self.assertTrue(any("criteria" in e for e in self.run_check(criteria='{ a = 1 }')[0]))
+
+    def test_malformed_exemption_shapes_are_controlled_errors(self):
+        for extra in ('\n[exemptions.serde]\nversion = "1"\n',  # table, not array of tables
+                      '\n[[exemptions.serde]]\nversion = 1\ncriteria = "safe-to-run"\nnotes = "x"\n',
+                      '\n[[exemptions.serde]]\ncriteria = "safe-to-run"\nnotes = 5\n'):
+            with self.subTest(extra=extra):
+                self.assertTrue(self.run_check(extra=extra)[0])
+
+    def test_selected_root_is_used_by_run(self):
+        d, root = vet_store()
+        with d, mock.patch.object(vp.subprocess, "run", return_value=mock.Mock(
+                returncode=0, stdout="Vetting Succeeded\n", stderr="")) as run:
+            self.assertEqual(vp.run_vet(root, []), [])
+            self.assertEqual(run.call_args.kwargs["cwd"], root)
+            self.assertIn(str(root / "Cargo.toml"), run.call_args.args[0])
+
+    def test_extra_args_only_for_run(self):
+        with self.assertRaises(SystemExit) as cm, mock.patch.object(sys, "stderr"):
+            vp.main(["check", "--", "--frozen"])
+        self.assertEqual(cm.exception.code, 2)
 
     def test_bad_criteria_and_duplicates_fail(self):
         d, root = vet_store()
@@ -433,7 +536,95 @@ class VetPolicyTests(unittest.TestCase):
         for proc, ok in ((fake(0, "Vetting Succeeded (1 exempted)\n"), True), (fake(255, "Vetting Failed!\n"), False),
                          (fake(0, ""), False), (fake(0, "all fine\n"), False), (fake(-15, ""), False)):
             with self.subTest(rc=proc.returncode, out=proc.stdout), mock.patch.object(vp.subprocess, "run", return_value=proc):
-                self.assertEqual(vp.run_vet([]) == [], ok)
+                self.assertEqual(vp.run_vet(vp.ROOT, []) == [], ok)
+
+
+cp = sys.modules["ci_pins"]
+
+
+def make_repo(files):
+    d = tempfile.TemporaryDirectory()
+    root = pathlib.Path(d.name)
+    for rel, text in files.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(text)
+    return d, root
+
+
+INSTALL = """name: x
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        VET_VERSION: "0.10.4"
+        VET_SHA256: e367f8ac156208711511274abab0c309e19ed0f11ef2bbe8a7b0294f824cb032
+      run: |
+        set -euo pipefail
+        curl --proto '=https' --tlsv1.2 -fsSL -o a.tar.xz "https://example.invalid/v${VET_VERSION}"
+        echo "${VET_SHA256}  a.tar.xz" | sha256sum --check --strict -
+        tar -xJf a.tar.xz
+"""
+
+
+class CiPinTests(unittest.TestCase):
+    def test_pyyaml_pin_matches_requirements_and_runtime(self):
+        reqs = (SCRIPTS / "requirements.txt").read_text()
+        self.assertIn(f"PyYAML=={cp.PYYAML_VERSION} ", reqs)
+        self.assertIn("--hash=sha256:", reqs)
+        self.assertEqual(cp._yaml().__version__, cp.PYYAML_VERSION)
+
+    def test_wrong_or_missing_pyyaml_is_a_controlled_error(self):
+        with mock.patch.dict(sys.modules, {"yaml": None}), self.assertRaises(cp.PinError):
+            cp._yaml()
+        with mock.patch.dict(sys.modules, {"yaml": mock.Mock(__version__="0.0.1")}), self.assertRaises(cp.PinError):
+            cp._yaml()
+
+    def test_matrix_parsing_is_structural(self):
+        flow = "jobs:\n  build:\n    strategy: {matrix: {include: [{target: x86_64-unknown-linux-gnu}, {runner: r, target: \"aarch64-apple-darwin\"}]}}\n"
+        d, root = make_repo({".github/workflows/release-please.yml": flow})
+        with d:
+            self.assertEqual(cp.release_triples(root), {"x86_64-unknown-linux-gnu", "aarch64-apple-darwin"})
+        for bad in ("jobs:\n  build:\n    strategy:\n      matrix:\n        include: [{target: 5}]\n",
+                    "jobs:\n  build:\n    strategy:\n      matrix:\n        include: []\n",
+                    "jobs: [1]\n", "- a\n", "a: [unclosed\n",
+                    "jobs:\n  build:\n    strategy:\n      matrix:\n        include: [3]\n"):
+            d, root = make_repo({".github/workflows/release-please.yml": bad})
+            with d, self.assertRaises(cp.PinError, msg=bad):
+                cp.release_triples(root)
+
+    def test_install_action_tool_pins_are_checked(self):
+        wf = ("jobs:\n  a:\n    steps:\n"
+              "      - uses: taiki-e/install-action@abc  # v2\n        with:\n          tool: cargo-audit@0.22.2,cargo-deny@0.20.3,typos-cli\n")
+        d, root = make_repo({".github/workflows/ci.yml": wf})
+        with d:
+            errs = cp.tool_pin_errors(root, {"cargo-audit": "0.22.2", "cargo-deny": "0.20.2"})
+        self.assertEqual(len(errs), 1)
+        self.assertIn("cargo-deny@0.20.3", errs[0])
+        d, root = make_repo({".github/workflows/ci.yml": "jobs:\n  a:\n    steps:\n      - uses: taiki-e/install-action@x\n"})
+        with d, self.assertRaises(cp.PinError):
+            cp.tool_pin_errors(root, {})
+
+    def test_repository_pins_match_the_scripts(self):
+        self.assertEqual(cp.tool_pin_errors(ap.ROOT, {n: v for n, v in ap.TOOLS.values()}), [])
+        self.assertEqual(cp.installer_errors(vp.ROOT, vp.VET_VERSION), [])
+
+    def test_installer_lint(self):
+        def errors(text):
+            d, root = make_repo({".github/actions/install-cargo-vet/action.yml": text})
+            with d:
+                return cp.installer_errors(root, "0.10.4")
+        self.assertEqual(errors(INSTALL), [])
+        self.assertTrue(errors(INSTALL.replace('"0.10.4"', "0.10")))            # float, not the pinned string
+        self.assertTrue(errors(INSTALL.replace("e367f8ac", "E367F8AC")))        # not lowercase hex
+        self.assertTrue(errors(INSTALL.replace("set -euo pipefail", "set -e")))
+        self.assertTrue(errors(INSTALL.replace(" --tlsv1.2", "")))
+        self.assertTrue(errors(INSTALL.replace("--proto '=https'", "")))
+        self.assertTrue(errors(INSTALL.replace("--check --strict", "--check")))
+        self.assertTrue(errors(INSTALL + "        curl -s https://x | sh\n"))
+        self.assertTrue(errors(INSTALL.replace("echo \"${VET_SHA256}  a.tar.xz\" | sha256sum --check --strict -\n        tar -xJf a.tar.xz",
+                                               "tar -xJf a.tar.xz\n        echo \"${VET_SHA256}  a.tar.xz\" | sha256sum --check --strict -")))
+        self.assertEqual(cp.installer_errors(pathlib.Path("/nonexistent"), "0.10.4"), [])
 
 
 if __name__ == "__main__":

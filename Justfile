@@ -39,27 +39,37 @@ test-doc:
 # category). The wrapper judges `cargo audit` against it and fails closed.
 # CI and the scheduled scan run these same recipes' commands.
 # Pinned tools (same pins as ci.yml and supply-chain.yml): cargo-audit 0.22.2,
-# cargo-deny 0.20.2, cargo-vet 0.10.4, python3 >= 3.11 (tomllib). `just supply-chain-tools` checks them.
+# cargo-deny 0.20.2, cargo-vet 0.10.4, python3 >= 3.11 (tomllib) and the one
+# Python dependency, hash-pinned PyYAML 6.0.3 (scripts/requirements.txt).
+# `just supply-chain-tools` checks them. If PyYAML is missing, run
+# `just supply-chain-venv` and export SUPPLY_CHAIN_PYTHON=target/supply-chain-venv/bin/python
+py := env_var_or_default("SUPPLY_CHAIN_PYTHON", "python3")
+
+supply-chain-venv:
+    python3 -m venv target/supply-chain-venv
+    target/supply-chain-venv/bin/python -m pip install --disable-pip-version-check --quiet --require-hashes -r scripts/requirements.txt
+    @echo "export SUPPLY_CHAIN_PYTHON=$PWD/target/supply-chain-venv/bin/python"
+
 supply-chain-tools:
-    python3 -I scripts/advisory_policy.py tools
-    python3 -I scripts/vet_policy.py tools
+    {{py}} -I scripts/advisory_policy.py tools
+    {{py}} -I scripts/vet_policy.py tools
 
 audit:
-    python3 -I scripts/advisory_policy.py audit
+    {{py}} -I scripts/advisory_policy.py audit
 
 audit-offline:
-    python3 -I scripts/advisory_policy.py audit -- --no-fetch --stale
+    {{py}} -I scripts/advisory_policy.py audit -- --no-fetch --stale
 
 deny:
-    python3 -I scripts/advisory_policy.py deny
-    python3 -I scripts/check_target_deps.py
+    {{py}} -I scripts/advisory_policy.py deny
+    {{py}} -I scripts/check_target_deps.py
 
 # cargo-vet: exemption policy (owner, UTC review-by, ceiling), then `cargo vet --locked`.
 vet:
-    python3 -I scripts/vet_policy.py run
+    {{py}} -I scripts/vet_policy.py run
 
 supply-chain-test:
-    python3 -I -m unittest discover -s scripts/tests
+    {{py}} -I -m unittest discover -s scripts/tests
 
 # ── Secrets detection ───────────────────────────────────────────
 gitleaks:

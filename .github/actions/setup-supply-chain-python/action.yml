@@ -1,0 +1,17 @@
+name: Set up supply-chain Python
+description: >-
+  Create a virtual environment with the hash-pinned PyYAML from
+  scripts/requirements.txt and put it first on PATH, so `python3 -I
+  scripts/...` finds the one dependency of the supply-chain scripts. Needs
+  python3 >= 3.11 (preinstalled on GitHub-hosted ubuntu runners).
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        set -euo pipefail
+        venv="$RUNNER_TEMP/supply-chain-venv"
+        python3 -m venv "$venv"
+        "$venv/bin/python" -m pip install --disable-pip-version-check --quiet \
+          --require-hashes --only-binary=:all: -r scripts/requirements.txt
+        echo "$venv/bin" >> "$GITHUB_PATH"

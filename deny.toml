@@ -22,11 +22,11 @@ yanked = "deny"
 # review-by is UTC; the exception is invalid from that instant. Renewal needs a
 # commit that re-states the rationale against the then-current lockfile.
 ignore = [
-    { id = "RUSTSEC-2026-0192", reason = "owner=@kerryhatcher; review-by=2027-02-28T00:00:00Z; category=unmaintained; ttf-parser 0.21.1 via ply-engine -> macroquad-ply -> fontdue 0.9.3, also held by our own fontdue =0.9.3 dev-dependency pin. Present in every shipped target. Revisit on a fontdue or macroquad-ply release." },
-    { id = "RUSTSEC-2026-0370", reason = "owner=@kerryhatcher; review-by=2027-02-28T00:00:00Z; category=unmaintained; zvariant 5.15.1 via ply-engine -> accesskit_unix 0.20 -> zbus 5.18 (AT-SPI). Linux only, but both Linux release artifacts (x86_64 and aarch64) ship it. Revisit on an accesskit_unix or zbus release." },
-    { id = "RUSTSEC-2026-0371", reason = "owner=@kerryhatcher; review-by=2027-02-28T00:00:00Z; category=unmaintained; zbus_names 4.3.5, same path and Linux-only scope as RUSTSEC-2026-0370. Revisit on an accesskit_unix or zbus release." },
-    { id = "RUSTSEC-2026-0372", reason = "owner=@kerryhatcher; review-by=2027-02-28T00:00:00Z; category=unmaintained; zvariant_derive 5.15.1, same path and Linux-only scope as RUSTSEC-2026-0370. Revisit on an accesskit_unix or zbus release." },
-    { id = "RUSTSEC-2026-0543", reason = "owner=@kerryhatcher; review-by=2027-02-28T00:00:00Z; category=unmaintained; chrono 0.4.45, a direct dependency and also required by nexrad-data and nexrad-decode (all targets). No migration issue exists yet; the owner must open one for the jiff or time move. Revisit on a nexrad release." },
+    { id = "RUSTSEC-2026-0192", reason = "owner=@kerryhatcher; review-by=2027-02-28T00:00:00Z; category=unmaintained; rationale=ttf-parser 0.21.1 via ply-engine -> macroquad-ply -> fontdue 0.9.3, also held by our own fontdue =0.9.3 dev-dependency pin. Present in every shipped target. Revisit on a fontdue or macroquad-ply release." },
+    { id = "RUSTSEC-2026-0370", reason = "owner=@kerryhatcher; review-by=2027-02-28T00:00:00Z; category=unmaintained; rationale=zvariant 5.15.1 via ply-engine -> accesskit_unix 0.20 -> zbus 5.18 (AT-SPI). Linux only, but both Linux release artifacts (x86_64 and aarch64) ship it. Revisit on an accesskit_unix or zbus release." },
+    { id = "RUSTSEC-2026-0371", reason = "owner=@kerryhatcher; review-by=2027-02-28T00:00:00Z; category=unmaintained; rationale=zbus_names 4.3.5, same path and Linux-only scope as RUSTSEC-2026-0370. Revisit on an accesskit_unix or zbus release." },
+    { id = "RUSTSEC-2026-0372", reason = "owner=@kerryhatcher; review-by=2027-02-28T00:00:00Z; category=unmaintained; rationale=zvariant_derive 5.15.1, same path and Linux-only scope as RUSTSEC-2026-0370. Revisit on an accesskit_unix or zbus release." },
+    { id = "RUSTSEC-2026-0543", reason = "owner=@kerryhatcher; review-by=2027-02-28T00:00:00Z; category=unmaintained; rationale=chrono 0.4.45, a direct dependency and also required by nexrad-data and nexrad-decode (all targets). No migration issue exists yet; the owner must open one for the jiff or time move. Revisit on a nexrad release." },
 ]
 
 [licenses]

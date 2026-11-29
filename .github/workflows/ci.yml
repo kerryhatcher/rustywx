@@ -83,6 +83,7 @@ jobs:
       - uses: taiki-e/install-action@07b4745e0c39a41822af610387492e3e53aa222b  # v2
         with:
           tool: cargo-audit@0.22.2
+      - uses: ./.github/actions/setup-supply-chain-python
       - run: python3 -I scripts/advisory_policy.py audit
 
   # ── License + advisory + source check (cargo-deny) ─────────
@@ -98,6 +99,7 @@ jobs:
       - uses: taiki-e/install-action@07b4745e0c39a41822af610387492e3e53aa222b  # v2
         with:
           tool: cargo-deny@0.20.2
+      - uses: ./.github/actions/setup-supply-chain-python
       # Identical to supply-chain.yml and `just deny`.
       - run: python3 -I -m unittest discover -s scripts/tests
       - run: python3 -I scripts/advisory_policy.py deny
@@ -115,6 +117,7 @@ jobs:
         with:
           toolchain: stable
       - uses: ./.github/actions/install-cargo-vet
+      - uses: ./.github/actions/setup-supply-chain-python
       - run: python3 -I scripts/vet_policy.py run
 
   # ── Secrets detection (gitleaks) ────────────────────────────

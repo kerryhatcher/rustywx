@@ -24,17 +24,26 @@ PR CI and the scheduled scan install the same pinned tools directly with
 | `cargo-audit` | 0.22.2 | `ci.yml` audit job, `supply-chain.yml`, `just supply-chain-tools` |
 | `cargo-deny` | 0.20.2 | `ci.yml` deny job, `supply-chain.yml`, `just supply-chain-tools` |
 | `cargo-vet` | 0.10.4, SHA-256 `e367f8ac…cb032` | `.github/actions/install-cargo-vet`, `ci.yml` vet job, `supply-chain.yml`, `just supply-chain-tools` |
-| `python3` | 3.11 or newer (`tomllib`) | run as `python3 -I`; PyYAML is not needed |
+| `python3` | 3.11 or newer (`tomllib`) | run as `python3 -I` |
+| `PyYAML` | 6.0.3, hash-pinned in `scripts/requirements.txt` | the only Python dependency: parses the release matrix and CI action inputs. CI: `.github/actions/setup-supply-chain-python` (venv, `--require-hashes`). Local: `just supply-chain-venv`, then `export SUPPLY_CHAIN_PYTHON=target/supply-chain-venv/bin/python` |
 
 `advisory_policy.py audit|deny` and `vet_policy.py run` check the installed
-version first and fail on a mismatch. `just supply-chain-tools` checks all three.
+version first and fail on a mismatch. `just supply-chain-tools` checks all of them, PyYAML included. The scripts also read the workflows as YAML and fail if an `install-action` `tool:` pin of cargo-audit or cargo-deny, or the cargo-vet installer's version, checksum or shell/TLS hygiene, drifts from the scripts' pins.
 
 ## Fail-closed behaviour
 
 - `audit` validates the `cargo audit --json` report schema (database,
-  lockfile, `settings.ignore == []`, vulnerabilities, warnings, each entry's
-  package and advisory id). Missing, empty, non-JSON or schema-drifted output
-  fails; it is never read as "no findings".
+  lockfile, vulnerabilities, warnings, each entry's package and advisory id)
+  and that the scan was unfiltered: `settings.ignore == []`, no severity floor,
+  no target OS or architecture filter, and `unmaintained`, `unsound` and
+  `notice` all enabled. Missing, empty, non-JSON or schema-drifted output
+  fails; it is never read as "no findings". Only `--no-fetch` and `--stale`
+  may follow `--`; any flag that could narrow the scan is rejected, and so is
+  `--report` on anything but `audit`.
+- Any sign on stderr that the advisory or yanked index could not be read fails
+  the audit, as for `deny`.
+- `--root DIR` selects the checkout for everything: policy files, and the
+  `cargo audit`, `cargo deny` and `cargo vet` runs themselves.
 - The exit status must agree with the report: 0 with no vulnerabilities, 1 with
   vulnerabilities. A signal (such as SIGTERM) or any other status fails.
 - `deny` fails if `cargo deny` is killed, prints nothing, exits non-zero, or
@@ -69,10 +78,11 @@ with no matrix is an error.
 ## Advisory exceptions
 
 `deny.toml [advisories] ignore` is the only list. Each entry is
-`{ id, reason }` and `reason` must read:
+`{ id, reason }` and `reason` must read (all four fields, in this order; `rationale` takes the rest
+and needs 20 or more characters):
 
 ```
-owner=@handle; review-by=YYYY-MM-DDTHH:MM:SSZ; category=unmaintained; <rationale>
+owner=@handle; review-by=YYYY-MM-DDTHH:MM:SSZ; category=unmaintained; rationale=<why>
 ```
 
 - `review-by` is UTC. The exception is invalid from that instant. It may not
@@ -128,7 +138,9 @@ and cargo-vet publishes none. Raising the version means updating the action,
 `audit-as-crates-io = false`). cargo-vet resolves every target of the lock, so
 the Linux, macOS and Windows crates are all in it. `scripts/vet_policy.py`
 fails if sentinel crates of any shipped platform (the list in
-`scripts/check_target_deps.py`) lose their exemption.
+`scripts/check_target_deps.py`) are missing from `Cargo.lock`. That check reads
+the lockfile, not the exemptions, so replacing an exemption with a real audit
+never trips it.
 
 **Exemptions are review debt, not reviews.** There are 393, all
 `safe-to-deploy`, and `audits.toml` and `imports.lock` hold nothing: no audit
@@ -137,14 +149,16 @@ was done or implied, nothing is imported from other organizations, and no
 exemption states its debt in `notes`:
 
 ```
-owner=@handle; review-by=YYYY-MM-DDTHH:MM:SSZ; <rationale>
+owner=@handle; review-by=YYYY-MM-DDTHH:MM:SSZ; rationale=<why>
 ```
 
 All 393 are owned by `@kerryhatcher` and expire at **2027-05-31T00:00:00Z**
 (UTC; invalid from that instant). `scripts/vet_policy.py check` fails on a
 missing or malformed field, a past or more than 190 day away `review-by`, a
-duplicate, an unknown criteria, any `[imports.*]` or `[[trusted.*]]`, a lost
-target sentinel, and a count above `max-exemptions` in
+duplicate, an unknown or malformed criteria (a string or a list of strings is
+accepted), any `[imports.*]` or `[[trusted.*]]` in `config.toml`, any
+`[[trusted.*]]` or `[[wildcard-audits.*]]` in `audits.toml`, a target sentinel
+missing from `Cargo.lock`, and a count above `max-exemptions` in
 `supply-chain/policy.toml` (393: it may only shrink; raising it needs an
 owner-reviewed commit). A crate added to `Cargo.lock` without an exemption
 fails `cargo vet --locked` itself, and one added with `cargo vet add-exemption`
