@@ -91,6 +91,20 @@ class StampTests(unittest.TestCase):
         raw["metadata"]["component"]["description"] = f"built in {self.repo}"
         self.fails("build path appears", raw=raw)
 
+    def test_encoded_checkout_is_rewritten_in_component_and_dependency(self):
+        repo = self.repo.with_name("release work")
+        repo.mkdir()
+        (repo / "Cargo.lock").write_bytes(b"lock\n")
+        raw = raw_doc()
+        ref = f"path+{repo.as_uri()}/app#rustywx@1.2.3"
+        raw["metadata"]["component"]["bom-ref"] = ref
+        raw["dependencies"][0]["ref"] = ref
+        self.stamp(raw=raw, root=repo)
+        bom = json.loads(self.out.read_bytes())
+        self.assertEqual(bom["metadata"]["component"]["bom-ref"], "path+file://./app#rustywx@1.2.3")
+        self.assertEqual(bom["dependencies"][0]["ref"], bom["metadata"]["component"]["bom-ref"])
+        self.assertNotIn(repo.as_uri(), self.out.read_text(encoding="utf-8"))
+
     def test_checkout_uri_prefix_is_not_rewritten(self):
         raw = self._rooted()
         raw["metadata"]["component"]["purl"] = f"pkg:cargo/rustywx?download_url=file://{self.repo}-other"

@@ -47,6 +47,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+from urllib.parse import unquote
 
 HERE = pathlib.Path(__file__).resolve().parent
 _spec = importlib.util.spec_from_file_location("release_evidence", HERE / "release_evidence.py")
@@ -119,19 +120,25 @@ def stamp(raw, *, root, lock, graph, target, version, subject, source_sha, out):
     need(got == graph, "SBOM components differ from the locked graph: only in SBOM "
          f"{sorted(got - graph)[:5]}, only in lock graph {sorted(graph - got)[:5]}")
 
-    base = str(root)
-    checkout_uri = re.compile(re.escape(f"file://{base}") + r"(?=[/\\?#]|$)")
+    checkout_uris = (f"file://{root}", root.as_uri())
+    checkout_uri = re.compile(
+        "(?:" + "|".join(re.escape(uri) for uri in checkout_uris) + r")(?=[/\\?#]|$)"
+    )
+
+    def contains_checkout(value):
+        decoded = unquote(value)
+        return str(root) in decoded or root.as_posix() in decoded
 
     def portable(value, field=None):
         if isinstance(value, dict):
-            need(all(base not in key for key in value), "build path appears in a JSON key")
+            need(not any(contains_checkout(key) for key in value), "build path appears in a JSON key")
             return {key: portable(item, key) for key, item in value.items()}
         if isinstance(value, list):
             return [portable(item, field) for item in value]
         if isinstance(value, str):
             if field in {"bom-ref", "purl", "ref", "dependsOn", "provides"}:
                 value = checkout_uri.sub("file://.", value)
-            need(base not in value, "build path appears outside recognised SBOM references")
+            need(not contains_checkout(value), "build path appears outside recognised SBOM references")
         return value
 
     doc = portable(raw)
