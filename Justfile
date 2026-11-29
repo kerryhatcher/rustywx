@@ -31,11 +31,30 @@ check:
 test:
     cargo test --locked --all-features
 
+test-live:
+    cargo test -p rustywx --test network --test borders_network -- --ignored --test-threads=1
+
 test-doc:
     cargo test --locked --doc
 
 msrv:
     cargo +$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "rustywx") | .rust_version') test --locked --release --all-features
+
+# Offline tests inside a verified network-less namespace (Linux only)
+test-offline:
+    cargo test --locked --all-features --lib --bins --tests --no-run
+    scripts/netns-exec.sh cargo test --locked --offline --all-features --lib --bins --tests
+
+# Bounded startup probe against a debug build (needs a display or xvfb-run)
+startup-smoke:
+    cargo build --locked --all-features
+    scripts/startup-smoke.sh -- target/debug/rustywx
+
+startup-smoke-selftest:
+    scripts/tests/startup-smoke-selftest.sh
+
+netns-selftest:
+    scripts/tests/netns-selftest.sh
 
 # ── Security ────────────────────────────────────────────────────
 audit:

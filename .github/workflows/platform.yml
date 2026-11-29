@@ -1,0 +1,189 @@
+# Native platform gate for issue #43. Kept in its own file so that #42 and #44
+# can edit ci.yml without conflicting with this matrix.
+#
+# Per platform it (1) checks that the toolchain host is the target, (2) links
+# the lib, bin and every test binary, (3) runs the same deterministic offline
+# selection, and (4) launches the app with a bounded startup probe.
+# Doctests stay in ci.yml (`cargo test --doc`); the existing `cargo test` job is
+# unchanged until #44 coordinates the required checks.
+name: Platform
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: platform-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  platform-test:
+    name: test (${{ matrix.slug }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - slug: linux-x86_64
+            runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            # Network-less test execution is enforced and verified here only.
+            netns: true
+            test_features: --all-features
+          - slug: linux-aarch64
+            runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            netns: false
+            test_features: --all-features
+          - slug: macos-aarch64
+            runner: macos-15
+            target: aarch64-apple-darwin
+            netns: false
+            test_features: --no-default-features
+          - slug: windows-x86_64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            netns: false
+            test_features: --no-default-features
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+
+      - name: Install Linux build and X11 test dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            iproute2 \
+            util-linux \
+            libx11-dev \
+            libxi-dev \
+            libxcursor-dev \
+            libxrandr-dev \
+            libxinerama-dev \
+            libgl1-mesa-dev \
+            libasound2-dev \
+            libudev-dev \
+            libgl1-mesa-dri \
+            xauth \
+            xvfb
+
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9  # v1
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae  # v2
+        with:
+          key: platform-${{ matrix.slug }}
+
+      - name: Check toolchain host matches the target
+        shell: bash
+        run: |
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          echo "rustc host: $host; matrix target: ${{ matrix.target }}"
+          test "$host" = "${{ matrix.target }}"
+
+      # ply-engine 1.1.1 runs the native a11y adapter inside Ply::eval() even for
+      # Ply::new_headless(). On macOS/Windows that adapter reads miniquad's
+      # NATIVE_DISPLAY, which only a real window sets, so headless eval tests
+      # panic. Hosted macOS/Windows therefore run the headless suites without
+      # the app's `a11y` feature. Linux keeps --all-features (its AT-SPI adapter
+      # needs no display). The a11y-enabled native code is still compiled by the
+      # "Link ... default features" step and launched by the startup probe.
+      - name: Link lib, bin and all test binaries
+        run: cargo test --locked ${{ matrix.test_features }} --target ${{ matrix.target }} --lib --bins --tests --no-run
+
+      - name: Link test binaries with default features (a11y on)
+        if: matrix.test_features == '--no-default-features'
+        run: cargo test --locked --target ${{ matrix.target }} --lib --bins --tests --no-run
+
+      - name: Run tests in a verified network-less namespace
+        if: matrix.netns
+        run: |
+          scripts/netns-exec.sh \
+            cargo test --locked --offline ${{ matrix.test_features }} --target ${{ matrix.target }} --lib --bins --tests
+
+      - name: Run tests
+        if: ${{ !matrix.netns }}
+        run: cargo test --locked ${{ matrix.test_features }} --target ${{ matrix.target }} --lib --bins --tests
+
+      - name: Probe script self-test
+        if: runner.os != 'Windows'
+        run: scripts/tests/startup-smoke-selftest.sh
+
+      - name: Namespace verifier self-test
+        if: runner.os == 'Linux'
+        run: scripts/tests/netns-selftest.sh
+
+      - name: Build the app binary
+        run: cargo build --locked --all-features --target ${{ matrix.target }}
+
+      - name: Startup probe (Linux, X11 under Xvfb)
+        if: runner.os == 'Linux'
+        env:
+          RUSTYWX_LINUX_BACKEND: x11
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: |
+          mkdir -p artifacts/startup
+          unset WAYLAND_DISPLAY
+          xvfb-run -a -s "-screen 0 1280x1024x24" \
+            scripts/startup-smoke.sh \
+              --log-dir artifacts/startup \
+              --expect-log 'Linux window backend: X11Only' \
+              -- target/${{ matrix.target }}/debug/rustywx
+
+      - name: Startup probe (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          mkdir -p artifacts/startup
+          rc=0
+          scripts/startup-smoke.sh --allow-graphics-advisory --allow-macos-gl-advisory --log-dir artifacts/startup \
+            -- target/${{ matrix.target }}/debug/rustywx || rc=$?
+          if [ "$rc" -eq 77 ]; then
+            echo "::warning title=startup advisory (${{ matrix.slug }})::known graphics diagnostic on this runner; see the startup log"
+          elif [ "$rc" -ne 0 ]; then
+            exit "$rc"
+          fi
+
+      - name: Startup probe (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path artifacts/startup | Out-Null
+          & ./scripts/startup-smoke.ps1 `
+            -Binary "target/${{ matrix.target }}/debug/rustywx.exe" `
+            -AllowGraphicsAdvisory -AllowWindowsWglAdvisory -LogDir artifacts/startup
+          $rc = $LASTEXITCODE
+          if ($rc -eq 77) {
+            Write-Host "::warning title=startup advisory (${{ matrix.slug }})::known graphics diagnostic on this runner; see the startup log"
+            # pwsh exits with the last native exit code; clear the advisory 77.
+            exit 0
+          } elseif ($rc -ne 0) {
+            exit $rc
+          }
+          exit 0
+
+      - name: Upload startup logs
+        if: always()
+        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808  # v4
+        with:
+          name: startup-logs-${{ matrix.slug }}
+          path: artifacts/startup
+          if-no-files-found: warn
+
+      - name: Tree must be clean
+        shell: bash
+        run: git diff --exit-code

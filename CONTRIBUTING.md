@@ -43,10 +43,67 @@ geometry math, color banding, scan-model conversion, and rasterization, all
 using synthetic data built from `nexrad-model`'s public constructors — no
 network access needed, and they run in milliseconds.
 
-[`tests/network.rs`](tests/network.rs) is `#[ignore]`d by default because it
+[`app/tests/network.rs`](app/tests/network.rs) is `#[ignore]`d by default because it
 downloads and decodes a real volume from S3. Run it explicitly when you
 change anything in [`src/data.rs`](app/src/data.rs)'s fetch path, or after
 bumping the `nexrad-data`/`nexrad-model` dependency versions.
+
+Offline integration fixtures are documented in [`app/tests/fixtures/README.md`](app/tests/fixtures/README.md). Keep them small and deterministic, and record the source and capture date for captured data. Live tests are ignored by default, opt-in only, and never required. `cargo --offline` prevents dependency downloads but does not isolate test sockets; verified network namespaces can enforce that isolation on Linux. Other platforms run the same deterministic fixtures without that Linux enforcement. `just test-live` runs both live tests from the repository root.
+
+### Platform workflow and startup probes
+
+[`.github/workflows/platform.yml`](.github/workflows/platform.yml) is a
+standalone workflow, so changes to `ci.yml` do not conflict with it. It emits
+`test (linux-x86_64)`, `test (linux-aarch64)`, `test (macos-aarch64)` and
+`test (windows-x86_64)`. Each leg checks that `rustc`'s host is the target,
+links the lib, bin and every test binary (`--locked --no-run`), runs the same
+offline selection, builds the app and runs a startup probe. Doctests stay in
+`ci.yml`; the existing `cargo test` job is unchanged until #44 settles the
+required checks.
+
+- **Network isolation is Linux x86_64 only.** `scripts/netns-exec.sh` runs the
+  tests in a fresh network namespace. Before the command starts it requires
+  `ip` to enumerate successfully and show loopback as the only interface and
+  empty IPv4 and IPv6 route tables. Any failed or ambiguous check stops the
+  run, and there is no un-isolated fallback. The runner needs `iproute2` and
+  `util-linux` (the workflow installs both). Other legs run the same
+  deterministic fixtures without a namespace. Setup downloads happen before
+  the namespace and are outside the guarantee. Locally: `just test-offline`.
+- **Startup probes** (`scripts/startup-smoke.sh`, `scripts/startup-smoke.ps1`)
+  start the binary with a fresh storage root (`XDG_*` on Linux, `HOME` on macOS,
+  `APPDATA` on Windows), wait up to 10 s for `startup phase=storage_ready` and
+  `startup phase=settings_ready`, require the process to be alive and stderr to
+  have no `panicked`, then terminate that exact process and delete the storage.
+  A pass means the app entered the frame loop and loaded settings. It does not
+  mean a frame rendered, and it does not depend on any feed endpoint.
+  Exit codes: `0` pass, `77` graphics advisory, `1` failure. Self-tests:
+  `just startup-smoke-selftest` and `just netns-selftest`.
+- **Process contract.** The probe owns one process: the app PID it launched.
+  It sends that PID SIGTERM then SIGKILL (POSIX) or `Stop-Process -Force`
+  (Windows) on every exit path, and reports a failure if that PID survives.
+  It does not kill a process tree, because tree cleanup is not portable. An app
+  that spawns long-lived children must clean them up itself.
+- **Linux** runs the probe under `xvfb-run` with `RUSTYWX_LINUX_BACKEND=x11` and
+  asserts the log says `X11Only`. Wayland stays in `native Wayland smoke test`.
+- **macOS and Windows** launch the real binary. The advisory (exit 77, shown
+  as a `startup advisory` warning) applies only when the process exited before
+  both startup phases and its stderr ends in a known terminal graphics
+  diagnostic (for example a `WGL:` panic or a failure to open a display). A
+  timeout, an unrelated panic, a graphics-looking line that is not the
+  terminal error, or any other early exit fails the job. The native link and
+  offline tests stay required on every leg. Hosted macOS also passes
+  `--allow-macos-gl-advisory`, which accepts one more signature: a single panic
+  from `miniquad-ply` `native/macos.rs` with `assertion failed:
+  !glpixelformat_obj.is_null()` (no GL pixel format on the runner). Both the
+  location and the assertion must be in the same panic, and any other panic
+  still fails. This is a startup advisory only: the native link and the real
+  offline tests ran and passed on that leg before the probe. Hosted Windows
+  likewise passes `-AllowWindowsWglAdvisory` for one paired signature: a panic
+  from `miniquad-ply` `native/windows/wgl.rs` with `WGL_ARB_pixel_format is
+  required`. The broad `WGL: ` match is not enough on its own for that message.
+  If a runner proves to support
+  graphics, drop `--allow-graphics-advisory` / `-AllowGraphicsAdvisory` for
+  that leg.
 
 ## Linting and formatting
 

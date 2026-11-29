@@ -11,8 +11,22 @@ keywords = ["weather", "radar", "nexrad", "meteorology", "gui"]
 categories = ["visualization", "gui", "science"]
 publish = true
 
+[features]
+# Screen-reader support through ply-engine's AccessKit adapters. On by default,
+# so release and debug binaries keep it. Only the hosted macOS/Windows *test*
+# step turns it off: ply-engine 1.1.1 (latest published) runs the native a11y
+# adapter from `Ply::eval()` even for `Ply::new_headless`, and on macOS/Windows
+# that adapter reads the miniquad NATIVE_DISPLAY, which only a real window
+# sets, so headless eval tests panic ("Backend has not initialized
+# NATIVE_DISPLAY yet"). Remove that carve-out once ply-engine skips the sync
+# when headless.
+default = ["a11y"]
+a11y = ["ply-engine/a11y"]
+
 [dependencies]
-ply-engine = { version = "1.1", features = ["net", "net-json", "storage", "built-in-shaders", "text-styling"] }
+# `a11y` is ply-engine's default feature; it is re-exposed as the app's own
+# `a11y` feature (see [features]) so a test build can opt out of it.
+ply-engine = { version = "1.1", default-features = false, features = ["net", "net-json", "storage", "built-in-shaders", "text-styling"] }
 nexrad-data = "=1.0.0-rc.7"
 nexrad-model = "=1.0.0-rc.2"
 # Direct dep so we can read Nyquist velocity off the Message 31 Radial Data
@@ -42,6 +56,9 @@ objc2 = "0.6"
 objc2-core-location = { version = "0.3", features = ["CLLocation", "CLLocationManager"] }
 
 [dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "macros"] }
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 fontdue = "=0.9.3"
 criterion = "0.5"
 
