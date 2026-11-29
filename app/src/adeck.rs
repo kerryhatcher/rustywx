@@ -366,7 +366,7 @@ pub struct StormGuidance {
     /// Intensity series with at least two points.
     pub intensity: Vec<IntensitySeries>,
     /// Wall-clock time (unix seconds) the UI accepted this parse. Set by
-    /// `main.rs`, 0 until then. Drives the "updated N min ago" label.
+    /// `main.rs`, 0 until then. Drives the "checked N min ago" label.
     pub fetched_at_unix: i64,
 }
 
@@ -751,7 +751,7 @@ mod tests {
         // including STORMNAME at field 28 and several userdefined fields
         // after it; every fixture elsewhere in this module is cut down to
         // about 17-36 fields (review L19 fixture gap).
-        let line = "AL, 14, 2026100912, 03, OFCL,  24, 275N,  800W,  95, 970, HU,  34, NEQ,  120,   90,   70,  100,  200,  300,   20,  115,   25, AL1, 10, WW, 300,   12,     MILTON,     D,  10, WW,   8,   9,  10,  11,   S,   M,   W, HRD,   0,   0,   0,   0,   0,   0,";
+        let line = "AL, 14, 2026100912, 03, OFCL,  24, 275N,  800W,  95, 970, HU,  34, NEQ,  120,   90,   70,  100,  200,  300,   20,  115,   25, L, 10, WW, 300,   12,     KYLE,     D,  10, WW,   8,   9,  10,  11,   S,   M,   W, HRD,   0,   0,   0,   0,   0,   0,";
         let r = parse_adeck_line(line).expect("wide row with trailing fields parses");
         assert_eq!(r.tech, "OFCL");
         assert_eq!(r.tau_h, 24);
@@ -1012,6 +1012,20 @@ mod tests {
         multi.extend(gzip(b"second member\n"));
         let text = gunzip_limited(&multi, MAX_UNCOMPRESSED_BYTES).unwrap();
         assert_eq!(text, "first member\nsecond member\n");
+    }
+
+    #[test]
+    fn gunzip_rejects_trailing_zero_padding() {
+        // Characterize the pinned MultiGzDecoder: padding is treated as an
+        // invalid next member. NHC has not been observed to pad these files.
+        for padding in [1, 7, 512] {
+            let mut gz = gzip(b"a-deck\n");
+            gz.extend(vec![0; padding]);
+            assert!(
+                gunzip_limited(&gz, MAX_UNCOMPRESSED_BYTES).is_err(),
+                "padding: {padding}"
+            );
+        }
     }
 
     #[test]

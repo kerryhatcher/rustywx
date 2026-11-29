@@ -7,8 +7,6 @@ extend-exclude = [
     "target/",
     "app/target/",
     "docs/research/",
-    "docs/reviews/",
-    "docs/superpowers/plans/",
     "*.png",
     "*.jpg",
     "*.gif",
@@ -27,6 +25,12 @@ extend-exclude = [
 extend-ignore-re = [
     # Hex color codes
     "\\b[0-9a-fA-F]{6}\\b",
+    # Preserve exact historical review and plan wording.
+    "an unparseable `init` is never dimmed or marked stale",
+    "The `unparseable` identifier allowance is now obsolete",
+    "the obsolete `unparseable` allowance",
+    'unparseable volume name: \{\}',
+    'Empty string if unparseable\.',
     # Crate names
     "nexrad",
     "ureq",
@@ -81,7 +85,5 @@ Observatory = "Observatory"
 Buda = "Buda"
 Vermillion = "Vermillion"
 Flippin = "Flippin"
-# Alternate spelling
-unparseable = "unparseable"
 # Journal abbreviation (IEEE Trans. Ultrason. Ferroelectr. Freq. Control)
 Ultrason = "Ultrason"

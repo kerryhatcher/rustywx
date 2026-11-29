@@ -172,8 +172,8 @@ pub enum LegendMode {
     /// lines from review S1 (cycle age / fetch age) and the OFCL-state text
     /// from review S4, plus the short "not an official forecast" warning.
     /// Everything else — wind-category swatches, the GIS/CARQ rows, the
-    /// per-model dash key, and the source/consult lines — is dropped to fit
-    /// a short or mobile window.
+    /// per-model dash key, and the consult line — is dropped to fit
+    /// a short or mobile window. The source line remains.
     Compact,
 }
 
@@ -494,6 +494,7 @@ mod tests {
                     adeck_style::OfficialLegendState::Drawn,
                     adeck_style::OfficialLegendState::SuppressedForGis,
                     adeck_style::OfficialLegendState::NotIssued,
+                    adeck_style::OfficialLegendState::AdvisoryTrackOnly,
                 ] {
                     let budget = if state == adeck_style::OfficialLegendState::Drawn {
                         CONTENT_W - 22.0 - 6.0
@@ -609,6 +610,7 @@ mod tests {
                         adeck_style::OfficialLegendState::Drawn,
                         adeck_style::OfficialLegendState::SuppressedForGis,
                         adeck_style::OfficialLegendState::NotIssued,
+                        adeck_style::OfficialLegendState::AdvisoryTrackOnly,
                     ] {
                         let (baseline, _) =
                             measured_frame(mode, state, "cycle", dyslexic, dpi, false);

@@ -3258,7 +3258,7 @@ async fn main() {
                         state.nhc_overlays.show_track,
                     );
                     let ofcl_state =
-                        rustywx::adeck_style::official_legend_state(any_drawn, any_suppressed);
+                        rustywx::adeck_style::official_legend_state(any_drawn, any_suppressed, state.model_guidance.iter().any(|g| rustywx::adeck_style::storm_official_legend_state(g, bundle_metas, bundle_gis, state.nhc_overlays.show_track) == rustywx::adeck_style::OfficialLegendState::AdvisoryTrackOnly));
                     decided.map(|mode| rustywx::widgets::model_legend::LegendDraw {
                         mode, cycle_line, cycle_stale, age_line, fetch_stale, ofcl_state,
                     })

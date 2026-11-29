@@ -525,7 +525,10 @@ pub fn extract_kml_from_kmz(bytes: &[u8]) -> Result<String> {
         let Ok(name) = file.name().map(|n| n.to_string()) else {
             continue;
         };
-        if name.ends_with(".kml") {
+        if name
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("kml"))
+        {
             let mut buf = Vec::new();
             file.take(MAX_KML_BYTES + 1)
                 .read_to_end(&mut buf)
@@ -1614,6 +1617,26 @@ mod tests {
         let kmz = build_kmz("34kt_wind_probs.kml", b"<kml>contents</kml>");
         let kml = extract_kml_from_kmz(&kmz).unwrap();
         assert_eq!(kml, "<kml>contents</kml>");
+    }
+
+    #[test]
+    fn extract_kml_from_kmz_accepts_case_insensitive_extensions() {
+        for name in ["doc.KML", "Track.Kml"] {
+            let mut buf = std::io::Cursor::new(Vec::new());
+            {
+                let mut writer = zip::ZipWriter::new(&mut buf);
+                let opts = zip::write::SimpleFileOptions::default();
+                writer.start_file("notkml.txt", opts).unwrap();
+                std::io::Write::write_all(&mut writer, b"ignored").unwrap();
+                writer.start_file(name, opts).unwrap();
+                std::io::Write::write_all(&mut writer, b"<kml>case</kml>").unwrap();
+                writer.finish().unwrap();
+            }
+            assert_eq!(
+                extract_kml_from_kmz(&buf.into_inner()).unwrap(),
+                "<kml>case</kml>"
+            );
+        }
     }
 
     #[test]
