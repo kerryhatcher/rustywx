@@ -576,11 +576,29 @@ fn take_if(slot: &mut Option<u64>, generation: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::adeck::{GuidanceStore, InsertOutcome, StormGuidance};
+    use crate::adeck_fetch::{self, Clock, SlotStatus};
     use crate::background_work::{NhcMetadata, ParseFn, ParseSink, ParsedData};
     use crate::net_port::{FakeNet, NetPoll};
     use crate::nhc;
+    use std::cell::Cell;
     use std::io::Write;
+    use std::rc::Rc;
     use std::sync::{Arc, Mutex, mpsc};
+
+    /// Shared fake monotonic clock for the a-deck scheduler.
+    #[derive(Clone)]
+    struct FakeClock(Rc<Cell<Instant>>);
+    impl Clock for FakeClock {
+        fn now(&self) -> Instant {
+            self.0.get()
+        }
+    }
+    impl FakeClock {
+        fn advance(&self, d: Duration) {
+            self.0.set(self.0.get() + d);
+        }
+    }
 
     struct Signal(mpsc::Sender<()>);
     impl Write for Signal {
@@ -607,6 +625,8 @@ mod tests {
         last_alert: f64,
         last_nhc: f64,
         t0: Instant,
+        clock: FakeClock,
+        store: GuidanceStore,
         /// Release borders/alerts parse jobs (when gated).
         gate_b: mpsc::Sender<()>,
         #[allow(dead_code)] // held so the alerts gate stays open for the rig's life
@@ -633,7 +653,7 @@ mod tests {
                 ParsePayload::Borders { states, .. } => format!("borders:{states}"),
                 ParsePayload::Alerts(a) => format!("alerts:{a}"),
                 ParsePayload::NhcMetadata { storms, .. } => format!("nhc:{storms}"),
-                ParsePayload::ADeck { storm_id, .. } => format!("adeck:{storm_id}"),
+                ParsePayload::ADeck { storm_id, gz } => format!("adeck:{storm_id}:{gz:?}"),
             });
             if gated {
                 match p {
@@ -641,7 +661,7 @@ mod tests {
                         let _ = rx_b.lock().unwrap().recv();
                         return Ok(ParsedData::Borders(Vec::new()));
                     }
-                    ParsePayload::Alerts(_) => {
+                    ParsePayload::Alerts(_) | ParsePayload::ADeck { .. } => {
                         let _ = rx_a.lock().unwrap().recv();
                     }
                     _ => {}
@@ -656,18 +676,28 @@ mod tests {
                     gis_points: None,
                     gis_ww: None,
                 }),
+                ParsePayload::ADeck { storm_id, .. } => ParsedData::ADeck(StormGuidance {
+                    storm_id,
+                    init: 2026100912,
+                    has_official: true,
+                    tracks: Vec::new(),
+                    intensity: Vec::new(),
+                    fetched_at_unix: 0,
+                }),
                 _ => ParsedData::Alerts(Vec::new()),
             })
         });
         let (sig_tx, sig_rx) = mpsc::channel();
         let sink: ParseSink = Arc::new(Mutex::new(Box::new(Signal(sig_tx))));
         let bg = BackgroundWorkers::with_parse_fn(rt.handle(), parse_fn, sink);
+        let t0 = Instant::now();
+        let clock = FakeClock(Rc::new(Cell::new(t0)));
         Rig {
             rt,
             bg,
             frame: ParseFrame::new(),
             net: FakeNet::default(),
-            adeck: AdeckFetcher::new(),
+            adeck: AdeckFetcher::with_clock(clock.clone()),
             nhc: NhcFetchState::new(),
             borders_loaded: false,
             has_bundle: false,
@@ -676,7 +706,9 @@ mod tests {
             nf: false,
             last_alert: 0.0,
             last_nhc: 0.0,
-            t0: Instant::now(),
+            t0,
+            clock,
+            store: GuidanceStore::default(),
             gate_b,
             gate_a,
             sig: Some(sig_rx),
@@ -1118,6 +1150,483 @@ mod tests {
         let fired = r.fired();
         assert!(r.nhc(t, 1e6).1.is_none());
         assert_eq!(r.fired(), fired);
+    }
+
+    const AL: &str = "al092026";
+    const AL_ID: &str = "nhc-adeck-al092026";
+
+    fn ids(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    /// What the production drain loop in `main.rs` would apply.
+    #[derive(Default, Debug)]
+    struct Applied {
+        borders: Vec<u64>,
+        alerts: Vec<u64>,
+        nhc: Vec<u64>,
+        adeck: Vec<(u64, InsertOutcome)>,
+        stale: Vec<u64>,
+    }
+
+    impl Rig {
+        fn adeck_frame(&mut self, active: &[String]) -> Vec<FrameEffect> {
+            let a = self.avail();
+            let now = self.clock.now();
+            self.frame.adeck_step(
+                &self.bg,
+                &mut self.adeck,
+                &mut self.net,
+                active,
+                now,
+                a,
+                now,
+            )
+        }
+        /// Claim/apply exactly as the `main.rs` match arms do.
+        fn apply(&mut self, results: Vec<ParseResult>) -> Applied {
+            let mut out = Applied::default();
+            for p in results {
+                let g = p.generation;
+                match p.result {
+                    Ok(ParsedData::Borders(_)) if self.frame.claim_borders(g) => {
+                        out.borders.push(g)
+                    }
+                    Ok(ParsedData::Alerts(_)) if self.frame.claim_alerts(g) => out.alerts.push(g),
+                    Ok(ParsedData::NhcMetadata(_)) if self.frame.claim_nhc(g) => out.nhc.push(g),
+                    Ok(ParsedData::ADeck(guidance)) => {
+                        match adeck_fetch::apply_parse_result(
+                            &mut self.adeck,
+                            &mut self.store,
+                            g,
+                            guidance,
+                            1_000,
+                        ) {
+                            Some(o) => out.adeck.push((g, o)),
+                            None => out.stale.push(g),
+                        }
+                    }
+                    _ => out.stale.push(g),
+                }
+            }
+            out
+        }
+        fn drain_n(&mut self, n: usize) -> Vec<ParseResult> {
+            let mut got = Vec::new();
+            for _ in 0..500 {
+                got.extend(self.frame.drain(&mut self.bg).results);
+                if got.len() >= n {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            got
+        }
+        fn wait_seen(&self, n: usize) {
+            for _ in 0..500 {
+                if self.seen.lock().unwrap().len() >= n {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("worker never saw {n} payloads");
+        }
+    }
+
+    fn respond_text(r: &mut Rig, id: &str, body: &str) {
+        r.net
+            .respond(id, NetPoll::Done(Ok(body.as_bytes().to_vec())));
+    }
+
+    #[test]
+    fn healthy_full_queue_keeps_every_payload_then_admits_the_same_bytes_once() {
+        let mut r = rig(true);
+        let now = r.t0;
+        let active = ids(&[AL]);
+        let req = |g: u64, n: usize| ParseRequest {
+            generation: g,
+            payload: ParsePayload::Alerts(format!("fill{n}")),
+            submitted_at: now,
+        };
+        // The gated first filler occupies the worker; the rest fill the queue.
+        assert!(r.bg.try_submit_parse(req(900, 0)).is_ok());
+        r.wait_seen(1);
+        let mut filler = 1usize;
+        loop {
+            match r.bg.try_submit_parse(req(900 + filler as u64, filler)) {
+                Ok(()) => filler += 1,
+                Err(ParseSubmitError::Full(_)) => break,
+                Err(ParseSubmitError::Closed(_)) => panic!("worker closed"),
+            }
+            assert!(filler < 20);
+        }
+        assert!(!r.bg.parse_queue_has_capacity());
+        assert_eq!(r.avail(), ParseAvailability::Accepting);
+
+        r.borders(now);
+        for (id, body) in [
+            (borders::NET_ID_STATES, "S1"),
+            (borders::NET_ID_COAST, "C1"),
+            (borders::NET_ID_COUNTRY, "K1"),
+        ] {
+            respond_text(&mut r, id, body);
+        }
+        let fx = r.borders(now);
+        assert!(logs(&fx).contains("borders_parse_queue_full"));
+        r.alerts(now, 100.0);
+        respond_text(&mut r, alerts::NET_ID, "A1");
+        let fx = r.alerts(now, 100.0);
+        assert!(logs(&fx).contains("alerts_parse_queue_full"));
+        r.nhc(now, 100.0);
+        respond_text(&mut r, nhc::NET_ID_CURRENT_STORMS, "{\"activeStorms\":[7]}");
+        let (fx, out) = r.nhc(now, 100.0);
+        assert!(out.is_none());
+        assert!(logs(&fx).contains("nhc_metadata_parse_queue_full"));
+        r.adeck_frame(&active);
+        r.net.respond(AL_ID, NetPoll::Done(Ok(vec![1, 2, 3])));
+        r.adeck_frame(&active);
+        assert_eq!(r.adeck.status(AL), SlotStatus::Parsing, "Downloaded, held");
+        assert!(!r.adeck.has_parsing());
+        let parked_fired = r.fired();
+        assert!(r.frame.pending_borders.is_some());
+        assert!(r.frame.pending_alerts.is_some());
+        assert!(r.frame.pending_nhc.is_some());
+        for _ in 0..100 {
+            let mut all = r.borders(now);
+            all.extend(r.alerts(now, 100.0));
+            all.extend(r.nhc(now, 100.0).0);
+            all.extend(r.adeck_frame(&active));
+            assert!(all.is_empty(), "repeat Full is silent: {all:?}");
+        }
+        assert_eq!(r.fired(), parked_fired, "no refetch while Full");
+        assert_eq!(r.frame.next_generation(), 1, "Full burns no number");
+        assert!(r.frame.borders_owner.is_none() && r.frame.alerts_owner.is_none());
+        assert!(r.frame.nhc_owner.is_none());
+        assert_eq!(r.adeck.parsing_generation(), None);
+        assert_eq!(r.frame.health(), ParseWorkerHealth::Healthy);
+
+        // Open the gates: fillers + alerts + a-deck share one, borders the other.
+        for _ in 0..filler + 2 {
+            r.gate_a.send(()).unwrap();
+        }
+        r.gate_b.send(()).unwrap();
+        let mut got = Vec::new();
+        for _ in 0..500 {
+            got.extend(r.frame.drain(&mut r.bg).results);
+            r.borders(now);
+            r.alerts(now, 100.0);
+            r.nhc(now, 100.0);
+            r.adeck_frame(&active);
+            if got.len() >= filler + 4 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(got.len(), filler + 4);
+        assert!(r.frame.pending_borders.is_none());
+        assert!(r.frame.pending_alerts.is_none());
+        assert!(r.frame.pending_nhc.is_none());
+        assert_eq!(r.fired(), parked_fired, "admitted without any refetch");
+        let seen = r.seen.lock().unwrap().clone();
+        for want in [
+            "borders:S1",
+            "alerts:A1",
+            "nhc:{\"activeStorms\":[7]}",
+            "adeck:al092026:[1, 2, 3]",
+        ] {
+            assert_eq!(seen.iter().filter(|s| *s == want).count(), 1, "{want}");
+        }
+        let owners = (
+            r.frame.borders_owner.unwrap(),
+            r.frame.alerts_owner.unwrap(),
+            r.frame.nhc_owner.unwrap(),
+        );
+        let applied = r.apply(got);
+        assert_eq!(applied.borders, [owners.0]);
+        assert_eq!(applied.alerts, [owners.1]);
+        assert_eq!(applied.nhc, [owners.2]);
+        assert_eq!(applied.adeck.len(), 1);
+        assert_eq!(applied.adeck[0].1, InsertOutcome::Replaced);
+        assert_eq!(applied.stale.len(), filler, "fillers are stale");
+    }
+
+    #[test]
+    fn adeck_closed_admission_rolls_back_download_then_admits_same_bytes() {
+        let mut r = rig(false);
+        let active = ids(&[AL]);
+        r.adeck_frame(&active);
+        assert_eq!(r.fired(), 1);
+        r.net.respond(AL_ID, NetPoll::Done(Ok(vec![1, 2, 3])));
+        // Close the worker after the open check, right before `try_send`.
+        let join = r.bg.take_parse_join_for_test();
+        let handle = r.rt.handle().clone();
+        r.bg.set_pre_submit_hook(Box::new(move || {
+            join.abort();
+            assert!(handle.block_on(join).unwrap_err().is_cancelled());
+        }));
+        let fx = r.adeck_frame(&active);
+        assert!(fx.is_empty(), "Closed rolls back silently: {fx:?}");
+        assert!(!r.adeck.has_parsing());
+        assert_eq!(r.adeck.status(AL), SlotStatus::Parsing, "bytes retained");
+        assert_eq!(r.frame.next_generation(), 1);
+        assert_eq!(r.frame.health(), ParseWorkerHealth::Healthy);
+        assert!(r.seen.lock().unwrap().is_empty());
+        // Nothing is outstanding, so recovery restarts without blaming a-deck.
+        let (d, fx) = r.supervise(r.clock.now(), 100.0);
+        assert!(d.disconnected);
+        assert!(logs(&fx).contains("outstanding="), "{}", logs(&fx));
+        assert!(!logs(&fx).contains("adeck"), "{}", logs(&fx));
+        assert!(logs(&fx).contains("parse_worker_restarted"));
+        let fx = r.adeck_frame(&active);
+        assert!(logs(&fx).contains("adeck_response generation=1"));
+        assert_eq!(r.fired(), 1, "no second download");
+        let got = r.drain_n(1);
+        let applied = r.apply(got);
+        assert_eq!(applied.adeck, [(1, InsertOutcome::Replaced)]);
+        assert_eq!(
+            r.seen.lock().unwrap().as_slice(),
+            ["adeck:al092026:[1, 2, 3]"]
+        );
+    }
+
+    #[test]
+    fn adeck_loss_before_watchdog_backs_off_exactly_and_isolates_old_worker() {
+        let mut r = rig(true);
+        let active = ids(&[AL]);
+        let old = StormGuidance {
+            storm_id: AL.to_owned(),
+            init: 2026100900,
+            has_official: true,
+            tracks: Vec::new(),
+            intensity: Vec::new(),
+            fetched_at_unix: 5,
+        };
+        assert_eq!(r.store.insert(old.clone(), 5), InsertOutcome::Replaced);
+        let rev = r.store.revision();
+        r.adeck_frame(&active);
+        r.net.respond(AL_ID, NetPoll::Done(Ok(vec![1, 2, 3])));
+        r.adeck_frame(&active);
+        assert_eq!(r.adeck.parsing_generation(), Some(1));
+        r.wait_seen(1);
+
+        // Lost 10 s into a 60 s watchdog window.
+        r.clock.advance(Duration::from_secs(10));
+        r.bg.kill_parse_worker_for_test();
+        let (d, fx) = r.supervise(r.clock.now(), 100.0);
+        assert!(d.disconnected && d.results.is_empty());
+        assert!(logs(&fx).contains("outstanding=adeck"), "{}", logs(&fx));
+        assert!(!fx.contains(&FrameEffect::Toast), "loss is quiet");
+        let retry = Duration::from_secs_f64(adeck_fetch::backoff_secs(1));
+        assert!(retry < Duration::from_secs_f64(adeck_fetch::PARSE_TIMEOUT_SECS));
+        assert_eq!(
+            r.adeck.status(AL),
+            SlotStatus::Retrying {
+                in_secs: retry.as_secs_f64().ceil() as u32
+            }
+        );
+        assert_eq!(r.store.get(AL), Some(&old), "last good guidance kept");
+        assert_eq!(r.store.revision(), rev);
+
+        // Exactly at the deadline, not before, and never twice.
+        r.clock.advance(retry - Duration::from_millis(1));
+        for _ in 0..100 {
+            assert!(r.adeck_frame(&active).is_empty());
+        }
+        assert_eq!(r.fired(), 1, "no fetch before the deadline");
+        r.clock.advance(Duration::from_millis(1));
+        for _ in 0..100 {
+            assert!(r.adeck_frame(&active).is_empty());
+        }
+        assert_eq!(r.fired(), 2, "exactly one retry fetch");
+        // Past the old watchdog horizon the lost generation changes nothing.
+        // The reply is already available, so the poll wins over any timeout.
+        r.net.respond(AL_ID, NetPoll::Done(Ok(vec![9])));
+        r.clock.advance(Duration::from_secs(120));
+        r.adeck_frame(&active);
+        assert_eq!(r.fired(), 2);
+
+        // The old worker's blocked job finishes into a dead channel.
+        assert_eq!(r.adeck.parsing_generation(), Some(2));
+        r.gate_a.send(()).unwrap();
+        for _ in 0..30 {
+            let d = r.frame.drain(&mut r.bg);
+            assert!(d.results.is_empty() && !d.disconnected, "old worker leaked");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let ghost = StormGuidance {
+            init: 2026100999,
+            ..old.clone()
+        };
+        assert!(
+            adeck_fetch::apply_parse_result(&mut r.adeck, &mut r.store, 1, ghost, 9).is_none(),
+            "old generation is not owned"
+        );
+        assert_eq!(r.store.get(AL), Some(&old));
+        r.gate_a.send(()).unwrap();
+        let got = r.drain_n(1);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].generation, 2);
+        let applied = r.apply(got);
+        assert_eq!(applied.adeck, [(2, InsertOutcome::Replaced)]);
+        assert_eq!(r.store.get(AL).unwrap().init, 2026100912);
+    }
+
+    #[test]
+    fn healthy_foreign_and_disabled_generations_never_claim() {
+        let mut r = rig(false);
+        let now = r.t0;
+        let active = ids(&[AL]);
+        r.borders(now);
+        r.respond_borders();
+        r.borders(now);
+        r.alerts(now, 100.0);
+        respond_text(&mut r, alerts::NET_ID, "{}");
+        r.alerts(now, 100.0);
+        r.adeck_frame(&active);
+        r.net.respond(AL_ID, NetPoll::Done(Ok(vec![4])));
+        r.adeck_frame(&active);
+        assert_eq!(r.frame.borders_owner, Some(1));
+        assert_eq!(r.frame.alerts_owner, Some(2));
+        assert_eq!(r.adeck.parsing_generation(), Some(3));
+        let mut got = Vec::new();
+        for (g, payload) in [
+            (77, ParsePayload::Alerts("x".into())),
+            (
+                78,
+                ParsePayload::Borders {
+                    states: "a".into(),
+                    coast: "b".into(),
+                    country: "c".into(),
+                },
+            ),
+            (
+                79,
+                ParsePayload::NhcMetadata {
+                    storms: "{}".into(),
+                    gis_cone: None,
+                    gis_track: None,
+                    gis_points: None,
+                    gis_ww: None,
+                },
+            ),
+        ] {
+            let mut req = ParseRequest {
+                generation: g,
+                payload,
+                submitted_at: now,
+            };
+            // The earlier jobs may still occupy the bounded queue.
+            for _ in 0..500 {
+                match r.bg.try_submit_parse(req) {
+                    Ok(()) => break,
+                    Err(ParseSubmitError::Full(back)) => {
+                        req = back;
+                        got.extend(r.frame.drain(&mut r.bg).results);
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(ParseSubmitError::Closed(_)) => panic!("worker closed"),
+                }
+            }
+        }
+        // Overlay switched off while the a-deck parse is outstanding.
+        r.adeck.disable(&mut r.net);
+        got.extend(r.drain_n(6 - got.len()));
+        assert_eq!(got.len(), 6);
+        let applied = r.apply(got);
+        assert_eq!(applied.borders, [1]);
+        assert_eq!(applied.alerts, [2]);
+        assert!(applied.nhc.is_empty() && applied.adeck.is_empty());
+        let mut stale = applied.stale.clone();
+        stale.sort_unstable();
+        assert_eq!(stale, [3, 77, 78, 79]);
+        assert!(r.store.is_empty(), "disabled overlay stores nothing");
+        assert!(r.frame.borders_owner.is_none() && r.frame.alerts_owner.is_none());
+        // Re-enabling fetches fresh under a new generation.
+        r.adeck_frame(&active);
+        assert_eq!(r.fired(), 3 + 1 + 1 + 1);
+    }
+
+    #[test]
+    fn terminal_edge_drops_same_frame_replies_and_never_fetches_again() {
+        let mut r = rig(false);
+        let mut t = r.t0;
+        for _ in 0..3 {
+            r.kill_and_supervise(t);
+            t += Duration::from_secs(31);
+        }
+        let two = ids(&[AL, "ep182026"]);
+        r.borders(t);
+        r.alerts(t, 1.0);
+        let a = r.avail();
+        let now = r.clock.now();
+        r.adeck
+            .tick_after_parse_drain_with_availability(&two, &mut r.net, now, a);
+        r.net.respond(AL_ID, NetPoll::Done(Ok(vec![1])));
+        r.adeck
+            .tick_after_parse_drain_with_availability(&two, &mut r.net, now, a);
+        assert_eq!(r.adeck.status(AL), SlotStatus::Parsing, "Downloaded");
+        assert_eq!(r.adeck.status("ep182026"), SlotStatus::Downloading);
+        r.respond_borders();
+        respond_text(&mut r, alerts::NET_ID, "{}");
+        let fx = r.kill_and_supervise(t);
+        assert_eq!(fx.iter().filter(|e| **e == FrameEffect::Toast).count(), 1);
+        assert_eq!(r.avail(), ParseAvailability::Terminal);
+        for id in [
+            borders::NET_ID_STATES,
+            borders::NET_ID_COAST,
+            borders::NET_ID_COUNTRY,
+            alerts::NET_ID,
+            "nhc-adeck-ep182026",
+        ] {
+            assert!(r.net.cancelled.contains(&id.to_owned()), "{id}");
+        }
+        assert!(!r.bf && !r.af);
+        let fired = r.fired();
+        for i in 0..1000 {
+            let mono = 1e6 + f64::from(i);
+            for id in [
+                borders::NET_ID_STATES,
+                borders::NET_ID_COAST,
+                borders::NET_ID_COUNTRY,
+                alerts::NET_ID,
+                AL_ID,
+            ] {
+                respond_text(&mut r, id, "late");
+            }
+            assert!(r.borders(t).is_empty() && r.alerts(t, mono).is_empty());
+            assert!(r.adeck_frame(&two).is_empty());
+            assert!(r.frame.pending_borders.is_none() && r.frame.pending_alerts.is_none());
+            assert!(!r.adeck.has_parsing());
+        }
+        assert_eq!(r.fired(), fired, "no fetch after the terminal edge");
+        assert_eq!(r.adeck.status(AL), SlotStatus::Unavailable);
+        assert_eq!(r.adeck.status("ep182026"), SlotStatus::Unavailable);
+        assert_eq!(r.frame.next_generation(), 1);
+    }
+
+    #[test]
+    fn lost_alerts_generation_retries_at_exact_deadline_once() {
+        let mut r = rig(true);
+        let now = r.t0;
+        r.alerts(now, 100.0);
+        respond_text(&mut r, alerts::NET_ID, "{}");
+        r.alerts(now, 100.0);
+        assert_eq!(r.frame.alerts_owner, Some(1));
+        r.wait_seen(1);
+        r.bg.kill_parse_worker_for_test();
+        let (_, fx) = r.supervise(now, 100.0);
+        assert!(logs(&fx).contains("outstanding=alerts"));
+        assert!(!fx.contains(&FrameEffect::Toast));
+        assert_eq!(r.frame.alerts_retry_at, 100.0 + LOST_RETRY.as_secs_f64());
+        let fired = r.fired();
+        for _ in 0..100 {
+            assert!(r.alerts(now, 129.999).is_empty());
+        }
+        assert_eq!(r.fired(), fired, "quiet until the deadline");
+        for _ in 0..100 {
+            assert!(r.alerts(now, 130.0).is_empty(), "no toast");
+        }
+        assert_eq!(r.fired(), fired + 1, "one retry, then in flight");
     }
 
     #[test]

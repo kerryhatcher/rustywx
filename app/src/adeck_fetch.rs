@@ -115,7 +115,7 @@ pub use crate::net_port::{NetPoll, NetPort, PlyNet};
 /// retry countdown shown in the UI. `SystemClock` is the real source; tests
 /// substitute a fake to control elapsed time deterministically, without a
 /// real sleep.
-trait Clock {
+pub(crate) trait Clock {
     fn now(&self) -> Instant;
 }
 
@@ -265,7 +265,7 @@ impl AdeckFetcher {
     /// control elapsed time for every timing decision deterministically,
     /// without a real sleep.
     #[cfg(test)]
-    fn with_clock(clock: impl Clock + 'static) -> Self {
+    pub(crate) fn with_clock(clock: impl Clock + 'static) -> Self {
         Self {
             slots: BTreeMap::new(),
             clock: Box::new(clock),
