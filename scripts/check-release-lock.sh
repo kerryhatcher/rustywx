@@ -21,5 +21,5 @@ fi
 if ! jq -e '.packages.app["extra-files"][]? | select(.path == "/Cargo.lock" and .type == "toml")' release-please-config.json >/dev/null; then
   echo "error: release-please-config.json lacks the /Cargo.lock extra-files entry" >&2; fail=1
 fi
-cargo metadata --locked --offline --format-version 1 >/dev/null || fail=1
+cargo metadata --locked --format-version 1 >/dev/null || fail=1
 exit "$fail"
