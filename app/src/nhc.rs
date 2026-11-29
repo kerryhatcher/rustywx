@@ -324,10 +324,24 @@ struct CurrentStorm {
 struct KmzRef {
     #[serde(rename = "kmzFile", default)]
     kmz_file: Option<String>,
-    #[serde(rename = "advNum", default)]
+    #[serde(rename = "advNum", default, deserialize_with = "string_or_unverified")]
     adv_num: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "string_or_unverified")]
     issuance: Option<String>,
+}
+
+/// Provenance fields only count when they are JSON strings. Any other type
+/// (number, object, bool, array, null) decodes as unverified instead of
+/// rejecting the whole feed, as these fields were ignored before.
+fn string_or_unverified<'de, D>(d: D) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(d)?;
+    Ok(match value {
+        Value::String(s) => Some(s),
+        _ => None,
+    })
 }
 
 #[derive(Deserialize)]
@@ -4925,6 +4939,48 @@ mod phase2_tests {
         let m = &arrival_metas(ok, "null")[0];
         assert_eq!(m.earliest_arrival_stamp.adv_num.as_deref(), Some("024A"));
         assert!(m.earliest_arrival_stamp.issuance.is_some());
+    }
+
+    #[test]
+    fn nonstring_arrival_stamps_are_unverified_and_do_not_drop_the_feed() {
+        let bad = [
+            r#"{"advNum":11,"issuance":1693000000,"kmzFile":"https://x/bad.kmz"}"#,
+            r#"{"advNum":{"n":"011"},"issuance":["2023-08-22T03:00:00.000Z"],"kmzFile":"https://x/bad.kmz"}"#,
+            r#"{"advNum":true,"issuance":false,"kmzFile":"https://x/bad.kmz"}"#,
+            r#"{"advNum":null,"issuance":1.5,"kmzFile":"https://x/bad.kmz"}"#,
+        ];
+        let good = r#"{"advNum":"011","issuance":"2023-08-22T03:00:00.000Z","kmzFile":"https://x/good.kmz"}"#;
+        for b in bad {
+            let storm = |id: &str, e: &str, m: &str| {
+                ARRIVAL_BODY
+                    .replace("ARR", e)
+                    .replace("MOST", m)
+                    .replace("al062023", id)
+                    .replace(r#"{"activeStorms":["#, "")
+                    .trim_end_matches("]}")
+                    .to_owned()
+            };
+            let body = format!(
+                r#"{{"activeStorms":[{},{}]}}"#,
+                storm("al062023", b, b),
+                storm("al072023", good, good)
+            );
+            let metas = parse_current_storms(&body).unwrap();
+            assert_eq!(metas.len(), 2, "{b}");
+            // URLs survive; the malformed storm is unverified, the other is verified.
+            assert_eq!(metas[0].earliest_arrival_kmz, "https://x/bad.kmz");
+            assert_eq!(metas[0].most_likely_arrival_kmz, "https://x/bad.kmz");
+            for p in [NhcProduct::EarliestArrival, NhcProduct::MostLikelyArrival] {
+                let url = if p == NhcProduct::EarliestArrival {
+                    &metas[0].earliest_arrival_kmz
+                } else {
+                    &metas[0].most_likely_arrival_kmz
+                };
+                assert!(!kmz_source(p.clone(), &metas[0], url).has_verified_provenance());
+                assert!(kmz_source(p, &metas[1], "u").has_verified_provenance());
+            }
+            assert_eq!(metas[1].earliest_arrival_kmz, "https://x/good.kmz");
+        }
     }
 
     #[test]
