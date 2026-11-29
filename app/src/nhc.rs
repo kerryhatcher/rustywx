@@ -573,7 +573,16 @@ pub fn extract_kml_from_kmz(bytes: &[u8]) -> Result<String> {
 
 /// Parse wind probability contours from KML content.
 pub fn parse_wind_prob_kml(kml: &str, threshold_kt: u32) -> Vec<WindProbContour> {
-    parse_kml_placemarks(kml)
+    parse_wind_prob_kml_checked(kml, threshold_kt).items
+}
+
+pub(crate) fn parse_wind_prob_kml_checked(
+    kml: &str,
+    threshold_kt: u32,
+) -> KmlParse<WindProbContour> {
+    let parsed = parse_kml_placemarks_checked(kml);
+    let items = parsed
+        .items
         .into_iter()
         .filter_map(|pm| {
             let label = pm.name.filter(|s| !s.is_empty())?;
@@ -589,12 +598,22 @@ pub fn parse_wind_prob_kml(kml: &str, threshold_kt: u32) -> Vec<WindProbContour>
                 paths: pm.paths,
             })
         })
-        .collect()
+        .collect();
+    KmlParse {
+        items,
+        stop: parsed.stop,
+    }
 }
 
 /// Parse arrival time contours from KML content.
 pub fn parse_arrival_kml(kml: &str) -> Vec<ArrivalTimeContour> {
-    parse_kml_placemarks(kml)
+    parse_arrival_kml_checked(kml).items
+}
+
+pub(crate) fn parse_arrival_kml_checked(kml: &str) -> KmlParse<ArrivalTimeContour> {
+    let parsed = parse_kml_placemarks_checked(kml);
+    let items = parsed
+        .items
         .into_iter()
         .filter_map(|pm| {
             if pm.paths.is_empty() {
@@ -622,7 +641,23 @@ pub fn parse_arrival_kml(kml: &str) -> Vec<ArrivalTimeContour> {
                 paths: pm.paths,
             })
         })
-        .collect()
+        .collect();
+    KmlParse {
+        items,
+        stop: parsed.stop,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum KmlStop {
+    Xml(String),
+    Doctype,
+    Depth,
+}
+
+pub(crate) struct KmlParse<T> {
+    pub items: Vec<T>,
+    pub stop: Option<KmlStop>,
 }
 
 #[derive(Default)]
@@ -643,7 +678,7 @@ enum KmlFrame {
     Other,
 }
 
-fn parse_kml_placemarks(kml: &str) -> Vec<KmlPlacemark> {
+fn parse_kml_placemarks_checked(kml: &str) -> KmlParse<KmlPlacemark> {
     use xml::reader::{ParserConfig, XmlEvent};
     const MAX_DEPTH: usize = 128;
     let parser = ParserConfig::new()
@@ -654,6 +689,7 @@ fn parse_kml_placemarks(kml: &str) -> Vec<KmlPlacemark> {
         .coalesce_characters(true)
         .create_reader(kml.as_bytes());
     let mut result = Vec::new();
+    let mut stop = None;
     let mut stack = Vec::new();
     let mut depth = 0usize;
     let mut skip = 0usize;
@@ -666,6 +702,7 @@ fn parse_kml_placemarks(kml: &str) -> Vec<KmlPlacemark> {
                 depth += 1;
                 if depth > MAX_DEPTH {
                     eprintln!("nhc: KML parse stopped: depth limit exceeded");
+                    stop = Some(KmlStop::Depth);
                     break;
                 }
                 if skip == 0 && stack.last() == Some(&KmlFrame::Coordinates) {
@@ -775,16 +812,21 @@ fn parse_kml_placemarks(kml: &str) -> Vec<KmlPlacemark> {
             }
             Ok(XmlEvent::Doctype { .. }) => {
                 eprintln!("nhc: KML parse stopped: DOCTYPE is not supported");
+                stop = Some(KmlStop::Doctype);
                 break;
             }
             Err(e) => {
                 eprintln!("nhc: KML parse stopped: {e}");
+                stop = Some(KmlStop::Xml(e.to_string()));
                 break;
             }
             _ => {}
         }
     }
-    result
+    KmlParse {
+        items: result,
+        stop,
+    }
 }
 
 /// Reject the entire geometry on an invalid tuple, avoiding bridges across bad points.
@@ -842,6 +884,22 @@ fn parse_prob_range(s: &str) -> (u32, u32) {
 /// Parse a GeoJSON feature collection from a MapServer layer response.
 pub fn parse_gis_layer(body: &str) -> Result<Value> {
     serde_json::from_str(body).map_err(|e| anyhow!("parsing GIS layer: {e}"))
+}
+
+/// Validate the top-level shape before treating a GIS response as authoritative.
+#[allow(dead_code)] // Used by the phase-two worker in the next stage.
+pub(crate) fn gis_feature_collection(value: Value) -> std::result::Result<Value, String> {
+    let object = value.as_object().ok_or("GIS response is not an object")?;
+    if object.contains_key("error") {
+        return Err("GIS response contains an error".into());
+    }
+    if object.get("type").and_then(Value::as_str) != Some("FeatureCollection") {
+        return Err("GIS response is not a FeatureCollection".into());
+    }
+    if !object.get("features").is_some_and(Value::is_array) {
+        return Err("GIS FeatureCollection features is not an array".into());
+    }
+    Ok(value)
 }
 
 /// Parse a GeoJSON Polygon coordinates array into one or more rings.
@@ -2256,6 +2314,12 @@ mod tests {
         <Placemark><name>&lt;5%</name><LineString><coordinates>-80,25 -81,26 -82,27</coordinates></LineString></Placemark>
         <Placemark><name><![CDATA[>90%]]></name><LineString><coordinates>-80,25 -81,26</coordinates></LineString></Placemark></Document></kml>"#;
         let c = parse_wind_prob_kml(kml, 34);
+        let checked = parse_wind_prob_kml_checked(kml, 34);
+        assert!(checked.stop.is_none());
+        assert_eq!(
+            serde_json::to_value(&checked.items).unwrap(),
+            serde_json::to_value(&c).unwrap()
+        );
         assert_eq!(c.len(), 3);
         assert_eq!(
             (c[0].label.as_str(), c[0].prob_low, c[0].prob_high),
@@ -2281,6 +2345,12 @@ mod tests {
         <Placemark><name>E</name><LineString><coordinates>inf,25 -81,26</coordinates></LineString></Placemark>
         <Placemark><name>F</name><MultiGeometry><LinearRing><coordinates>-80,25 -81,26 -82,27</coordinates></LinearRing><LineString><coordinates>-80,<b>25</b> -81,26</coordinates></LineString><LinearRing><coordinates>-80,25 -81,26 -80,25</coordinates></LinearRing></MultiGeometry></Placemark></kml>"#;
         let c = parse_arrival_kml(kml);
+        let checked = parse_arrival_kml_checked(kml);
+        assert!(checked.stop.is_none());
+        assert_eq!(
+            serde_json::to_value(&checked.items).unwrap(),
+            serde_json::to_value(&c).unwrap()
+        );
         assert_eq!(
             c.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(),
             ["A", "F"]
@@ -2294,6 +2364,75 @@ mod tests {
         let truncated = format!("<kml>{pm}{pm}<Placemark><LineString><coordinates>-80,");
         assert_eq!(parse_arrival_kml(&truncated).len(), 2);
         assert!(parse_arrival_kml(&format!("<!DOCTYPE kml><kml>{pm}</kml>")).is_empty());
+    }
+
+    #[test]
+    fn checked_kml_preserves_prefix_and_reports_integrity_stops() {
+        // The same inline placemark shape used by the #40 truncation fixture.
+        let pm = "<Placemark><name>5-10%</name><LineString><coordinates>-80,25 -81,26</coordinates></LineString></Placemark>";
+        let cases = [
+            (format!("<kml>{pm}<Placemark>"), "xml"),
+            (format!("<kml>{pm}</wrong>"), "xml"),
+            (format!("<!DOCTYPE kml><kml>{pm}</kml>"), "doctype"),
+            (
+                format!("<kml>{pm}{}{}</kml>", "<x>".repeat(128), "</x>".repeat(128)),
+                "depth",
+            ),
+        ];
+        for (kml, kind) in cases {
+            let arrival = parse_arrival_kml_checked(&kml);
+            let wind = parse_wind_prob_kml_checked(&kml, 34);
+            assert!(match (&arrival.stop, &wind.stop, kind) {
+                (Some(KmlStop::Xml(_)), Some(KmlStop::Xml(_)), "xml") => true,
+                (Some(KmlStop::Doctype), Some(KmlStop::Doctype), "doctype") => true,
+                (Some(KmlStop::Depth), Some(KmlStop::Depth), "depth") => true,
+                _ => false,
+            });
+            assert_eq!(
+                serde_json::to_value(&arrival.items).unwrap(),
+                serde_json::to_value(parse_arrival_kml(&kml)).unwrap()
+            );
+            assert_eq!(
+                serde_json::to_value(&wind.items).unwrap(),
+                serde_json::to_value(parse_wind_prob_kml(&kml, 34)).unwrap()
+            );
+            assert_eq!(arrival.items.len(), usize::from(kind != "doctype"));
+        }
+        for kml in ["<kml/>", "<kml><Document/></kml>"] {
+            let arrival = parse_arrival_kml_checked(kml);
+            let wind = parse_wind_prob_kml_checked(kml, 34);
+            assert!(arrival.stop.is_none() && arrival.items.is_empty());
+            assert!(wind.stop.is_none() && wind.items.is_empty());
+        }
+        let valid = format!("<kml>{pm}</kml>");
+        assert_eq!(
+            serde_json::to_value(parse_arrival_kml_checked(&valid).items).unwrap(),
+            serde_json::to_value(parse_arrival_kml(&valid)).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(parse_wind_prob_kml_checked(&valid, 50).items).unwrap(),
+            serde_json::to_value(parse_wind_prob_kml(&valid, 50)).unwrap()
+        );
+    }
+
+    #[test]
+    fn gis_feature_collection_requires_valid_top_level_shape() {
+        for body in [
+            "null",
+            "[]",
+            "{}",
+            r#"{"error":{"code":400}}"#,
+            r#"{"type":"FeatureCollection","features":null}"#,
+            r#"{"type":"Feature","features":[]}"#,
+            r#"{"type":"FeatureCollection","features":[],"error":null}"#,
+        ] {
+            assert!(
+                gis_feature_collection(parse_gis_layer(body).unwrap()).is_err(),
+                "{body}"
+            );
+        }
+        let valid = parse_gis_layer(r#"{"type":"FeatureCollection","features":[]}"#).unwrap();
+        assert_eq!(gis_feature_collection(valid.clone()).unwrap(), valid);
     }
 
     #[test]
