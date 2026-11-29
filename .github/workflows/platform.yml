@@ -40,18 +40,22 @@ jobs:
             target: x86_64-unknown-linux-gnu
             # Network-less test execution is enforced and verified here only.
             netns: true
+            test_features: --all-features
           - slug: linux-aarch64
             runner: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
             netns: false
+            test_features: --all-features
           - slug: macos-aarch64
             runner: macos-15
             target: aarch64-apple-darwin
             netns: false
+            test_features: --no-default-features
           - slug: windows-x86_64
             runner: windows-latest
             target: x86_64-pc-windows-msvc
             netns: false
+            test_features: --no-default-features
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
 
@@ -91,18 +95,29 @@ jobs:
           echo "rustc host: $host; matrix target: ${{ matrix.target }}"
           test "$host" = "${{ matrix.target }}"
 
+      # ply-engine 1.1.1 runs the native a11y adapter inside Ply::eval() even for
+      # Ply::new_headless(). On macOS/Windows that adapter reads miniquad's
+      # NATIVE_DISPLAY, which only a real window sets, so headless eval tests
+      # panic. Hosted macOS/Windows therefore run the headless suites without
+      # the app's `a11y` feature. Linux keeps --all-features (its AT-SPI adapter
+      # needs no display). The a11y-enabled native code is still compiled by the
+      # "Link ... default features" step and launched by the startup probe.
       - name: Link lib, bin and all test binaries
-        run: cargo test --locked --all-features --target ${{ matrix.target }} --lib --bins --tests --no-run
+        run: cargo test --locked ${{ matrix.test_features }} --target ${{ matrix.target }} --lib --bins --tests --no-run
+
+      - name: Link test binaries with default features (a11y on)
+        if: matrix.test_features == '--no-default-features'
+        run: cargo test --locked --target ${{ matrix.target }} --lib --bins --tests --no-run
 
       - name: Run tests in a verified network-less namespace
         if: matrix.netns
         run: |
           scripts/netns-exec.sh \
-            cargo test --locked --offline --all-features --target ${{ matrix.target }} --lib --bins --tests
+            cargo test --locked --offline ${{ matrix.test_features }} --target ${{ matrix.target }} --lib --bins --tests
 
       - name: Run tests
         if: ${{ !matrix.netns }}
-        run: cargo test --locked --all-features --target ${{ matrix.target }} --lib --bins --tests
+        run: cargo test --locked ${{ matrix.test_features }} --target ${{ matrix.target }} --lib --bins --tests
 
       - name: Probe script self-test
         if: runner.os != 'Windows'
