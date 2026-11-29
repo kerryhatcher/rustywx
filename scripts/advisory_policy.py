@@ -27,6 +27,17 @@ Subcommands (all offline except what `cargo audit` itself does):
           one, any exception that no longer matches a finding, and any sign
           that the yanked/advisory index could not be read.
 
+Cargo Audit 0.22.2 hides index failures in JSON mode: `auditor.rs` skips the
+"couldn't update/open crates.io index" warning when `output.is_quiet()` (true
+for `--json`), sets the index to `None`, and then silently skips the yanked
+check, with exit 0 and nothing in the report to show it. So `audit` first runs
+a terminal-mode scan with the same config, lock file and flags and requires
+its diagnostics to be clean (advisory DB loaded, crates.io index updated when
+fetching, no index or yanked-lookup error, exit 0 or 1). Only then does it
+run the JSON scan that is judged, with `--no-fetch` so it reuses the database
+and index the terminal run just refreshed. The JSON exit status and its yanked
+warnings must agree with the terminal run.
+
 Run with `python3 -I scripts/advisory_policy.py <cmd>`. `--root DIR` selects
 the checkout: policy files are read from it and cargo runs inside it.
 `--now` (ISO UTC) is for tests; `--report FILE` (a saved `cargo audit --json`
@@ -42,6 +53,7 @@ import argparse
 import datetime as dt
 import importlib.util
 import json
+import os
 import pathlib
 import re
 import signal
@@ -356,8 +368,7 @@ def audit_arg_errors(extra: list[str]) -> list[str]:
             for a in extra if a not in ALLOWED_AUDIT_ARGS]
 
 
-def run_cargo_audit(root: pathlib.Path, extra: list[str]) -> tuple[object, int, str]:
-    """Run cargo audit in `root`; return (parsed JSON, exit status, stderr). Fail closed on anything else."""
+def check_audit_config(root: pathlib.Path) -> None:
     config = root / ".cargo" / "audit.toml"
     try:
         settings = tomllib.loads(config.read_text(encoding="utf-8"))
@@ -365,9 +376,14 @@ def run_cargo_audit(root: pathlib.Path, extra: list[str]) -> tuple[object, int, 
         raise SystemExit(f"cannot read the project Cargo Audit config {config}: {exc}") from None
     if settings != {"yanked": {"enabled": True}} or settings["yanked"]["enabled"] is not True:
         raise SystemExit("the project Cargo Audit config must explicitly enable yanked checks without overrides")
+
+
+def run_cargo_audit(root: pathlib.Path, extra: list[str]) -> tuple[object, int, str]:
+    """Run cargo audit in `root`; return (parsed JSON, exit status, stderr). Fail closed on anything else."""
+    check_audit_config(root)
     try:
         proc = subprocess.run(
-            ["cargo", "audit", "--json", "--file", str(root / "Cargo.lock"), *extra],
+            ["cargo", "audit", "--json", "--file", str(root / "Cargo.lock"), *json_args(extra)],
             cwd=root, capture_output=True, text=True, check=False,
         )
     except FileNotFoundError:
@@ -380,6 +396,69 @@ def run_cargo_audit(root: pathlib.Path, extra: list[str]) -> tuple[object, int, 
     except json.JSONDecodeError:
         sys.stderr.write(proc.stderr)
         raise SystemExit(f"cargo audit exited {proc.returncode} with a report that is not JSON")
+
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+LOADED_RE = re.compile(r"\bloaded\s+[1-9]\d*\s+security advisories\b")
+TERMINAL_YANKED_RE = re.compile(r"^Warning:\s+yanked\s*$", re.M)
+
+
+def terminal_args(extra: list[str]) -> list[str]:
+    """Same flags as the JSON scan, minus `--json`: the diagnostics quiet mode drops."""
+    return list(extra)
+
+
+def json_args(extra: list[str]) -> list[str]:
+    """JSON scan flags: reuse the database and index the terminal scan refreshed (no second fetch)."""
+    return [*extra, *([] if "--no-fetch" in extra else ["--no-fetch"])]
+
+
+def terminal_errors(returncode: int, stdout: str, stderr: str, extra: list[str]) -> list[str]:
+    """Judge a finished terminal-mode `cargo audit`: the only run that reports index failures."""
+    if returncode < 0:
+        try:
+            name = signal.Signals(-returncode).name
+        except ValueError:
+            name = str(-returncode)
+        return [f"terminal-mode cargo audit was killed by {name}; yanked crates were NOT verified"]
+    errs: list[str] = []
+    if returncode not in (0, 1):
+        errs.append(f"terminal-mode cargo audit exited {returncode} (fetch/IO failure), not a scan verdict")
+    text = ANSI_RE.sub("", stdout + "\n" + stderr)
+    low = text.lower()
+    errs += index_errors("cargo audit (terminal mode)", text)
+    if not LOADED_RE.search(low):
+        errs.append("terminal-mode cargo audit never reported loading the advisory database")
+    if "--no-fetch" not in extra and "updating crates.io index" not in low:
+        errs.append("terminal-mode cargo audit never reported updating the crates.io index; "
+                    "yanked crates were NOT verified")
+    return errs
+
+
+def run_terminal_audit(root: pathlib.Path, extra: list[str]) -> tuple[int, str, str]:
+    """Run cargo audit in terminal mode with the JSON run's config and lock; return (status, stdout, stderr)."""
+    check_audit_config(root)
+    try:
+        proc = subprocess.run(
+            ["cargo", "audit", "--file", str(root / "Cargo.lock"), *terminal_args(extra)],
+            cwd=root, capture_output=True, text=True, check=False,
+            env={**os.environ, "NO_COLOR": "1", "CLICOLOR": "0", "TERM": "dumb"},
+        )
+    except FileNotFoundError:
+        raise SystemExit("cargo or cargo-audit is not installed (need cargo-audit 0.22.2); see docs/supply-chain.md")
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def cross_check_errors(doc: dict, json_rc: int | None, term_rc: int, term_stdout: str) -> list[str]:
+    """The judged JSON scan must agree with the terminal scan that proved index coverage."""
+    errs: list[str] = []
+    if json_rc is not None and json_rc != term_rc:
+        errs.append(f"JSON cargo audit exited {json_rc} but terminal mode exited {term_rc}")
+    json_yanked = len(doc.get("warnings", {}).get("yanked", []))
+    term_yanked = len(TERMINAL_YANKED_RE.findall(ANSI_RE.sub("", term_stdout)))
+    if json_yanked != term_yanked:
+        errs.append(f"JSON report lists {json_yanked} yanked crate(s) but terminal mode printed {term_yanked}")
+    return errs
 
 
 DENY_UNVERIFIED = (
@@ -489,6 +568,7 @@ def main(argv: list[str] | None = None) -> int:
     report("warning", warnings)
     if args.cmd == "audit" and not errors:
         stderr = ""
+        doc, rc, term_rc, term_out = None, None, 0, ""
         if args.report:
             try:
                 doc, rc = json.loads(args.report.read_text(encoding="utf-8")), None
@@ -496,11 +576,16 @@ def main(argv: list[str] | None = None) -> int:
                 doc, rc = None, None
                 errors.append(f"cannot read --report {args.report}: {exc}")
         else:
-            doc, rc, stderr = run_cargo_audit(root, args.extra)
+            term_rc, term_out, term_err = run_terminal_audit(root, args.extra)
+            sys.stderr.write(term_err)
+            errors += terminal_errors(term_rc, term_out, term_err, args.extra)
+            if not errors:
+                doc, rc, stderr = run_cargo_audit(root, args.extra)
         errors += index_errors("cargo audit", stderr)
         errors += validate_report(doc) if doc is not None else []
         if not errors and rc is not None:
             errors += status_errors(doc, rc)
+            errors += cross_check_errors(doc, rc, term_rc, term_out)
         out = root / "target" / "advisory-policy"
         out.mkdir(parents=True, exist_ok=True)
         (out / "policy.json").write_text(

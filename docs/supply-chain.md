@@ -40,6 +40,17 @@ version first and fail on a mismatch. `just supply-chain-tools` checks all of th
   fails; it is never read as "no findings". Only `--no-fetch` and `--stale`
   may follow `--`; any flag that could narrow the scan is rejected, and so is
   `--report` on anything but `audit`.
+- Cargo Audit 0.22.2 hides index failures in JSON mode: `auditor.rs` skips the
+  "couldn't update/open crates.io index" warning when `output.is_quiet()` (true
+  for `--json`), drops the index and silently skips the yanked check, with
+  exit 0 and no coverage signal in the report. `audit` therefore first runs a
+  terminal-mode `cargo audit` with the same config, lock file and flags, and
+  fails unless it loaded the advisory database, updated the crates.io index
+  (when fetching), printed no index or yanked-lookup error and exited 0 or 1.
+  Only then does it run the JSON scan that is judged, with `--no-fetch` so it
+  reuses the database and index just refreshed (one fetch, not two). The JSON
+  exit status and yanked-crate count must match the terminal run. A saved
+  `--report` replay has no terminal run and proves nothing about the index.
 - Any sign on stderr that the advisory or yanked index could not be read fails
   the audit, as for `deny`.
 - `--root DIR` selects the checkout for everything: policy files, and the

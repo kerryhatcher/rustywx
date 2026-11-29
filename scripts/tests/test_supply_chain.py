@@ -339,6 +339,127 @@ class AuditInvocationTests(unittest.TestCase):
             self.assertEqual(ap.main(["audit", "--report", "/nonexistent/report.json"]), 1)
 
 
+TERM_OK = ("    Fetching advisory database from `https://github.com/RustSec/advisory-db.git`\n"
+           "      Loaded 1571 security advisories (from /x/advisory-db)\n"
+           "    Updating crates.io index\n"
+           "    Scanning Cargo.lock for vulnerabilities (394 crate dependencies)\n")
+TERM_NOFETCH = "      Loaded 1571 security advisories (from /x/advisory-db)\n    Scanning Cargo.lock for vulnerabilities\n"
+YANKED = {"kind": "yanked", "advisory": None, "package": {"name": "y", "version": "1"}}
+
+
+class TerminalFirstAuditTests(unittest.TestCase):
+    """Cargo Audit 0.22.2 --json is quiet: index failures vanish. Terminal mode must prove coverage first."""
+
+    def test_clean_terminal_runs_pass(self):
+        self.assertEqual(ap.terminal_errors(0, "", TERM_OK, []), [])
+        self.assertEqual(ap.terminal_errors(1, "", TERM_OK, []), [])
+        self.assertEqual(ap.terminal_errors(0, "", TERM_NOFETCH, ["--no-fetch", "--stale"]), [])
+        self.assertEqual(ap.terminal_errors(0, "", "\x1b[32;1m    Updating\x1b[0m crates.io index\n"
+                                            "\x1b[32;1m      Loaded\x1b[0m 3 security advisories\n", []), [])
+
+    def test_missing_index_diagnostics_fail(self):
+        for bad in ("warning: couldn't update crates.io index: network down\n",
+                    "warning: couldn't open crates.io index: no cache\n",
+                    "error: couldn't check if the package is yanked: boom\n"):
+            with self.subTest(bad):
+                self.assertTrue(ap.terminal_errors(0, "", TERM_OK + bad, []))
+                self.assertTrue(ap.terminal_errors(0, "", TERM_NOFETCH + bad, ["--no-fetch"]))
+
+    def test_missing_positive_evidence_fails(self):
+        self.assertTrue(ap.terminal_errors(0, "", TERM_NOFETCH, []))  # fetching, but no "Updating crates.io index"
+        self.assertTrue(ap.terminal_errors(0, "", "    Updating crates.io index\n", []))  # no DB load line
+        self.assertTrue(ap.terminal_errors(0, "", "Loaded 0 security advisories\nUpdating crates.io index\n", []))
+        self.assertTrue(ap.terminal_errors(0, "", "", ["--no-fetch"]))
+
+    def test_bad_status_fails(self):
+        self.assertTrue(ap.terminal_errors(2, "", TERM_OK, []))
+        self.assertIn("SIGKILL", ap.terminal_errors(-9, "", TERM_OK, [])[0])
+
+    def test_json_scan_reuses_database_without_second_fetch(self):
+        self.assertEqual(ap.json_args([]), ["--no-fetch"])
+        self.assertEqual(ap.json_args(["--no-fetch", "--stale"]), ["--no-fetch", "--stale"])
+        self.assertEqual(ap.json_args(["--stale"]), ["--stale", "--no-fetch"])
+        self.assertEqual(ap.terminal_args(["--stale"]), ["--stale"])
+
+    def test_cross_check(self):
+        with_yanked = good_report(warnings={"yanked": [YANKED]})
+        term = "Crate:     y\nVersion:   1\nWarning:   yanked\n"
+        self.assertEqual(ap.cross_check_errors(good_report(), 0, 0, ""), [])
+        self.assertEqual(ap.cross_check_errors(with_yanked, 0, 0, term), [])
+        self.assertTrue(ap.cross_check_errors(good_report(), 0, 1, ""))  # exit status disagrees
+        self.assertTrue(ap.cross_check_errors(good_report(), 0, 0, term))  # terminal saw a yanked crate JSON lacks
+        self.assertTrue(ap.cross_check_errors(with_yanked, 0, 0, ""))  # JSON has one terminal never printed
+
+    def audit_main(self, term, js, extra=()):
+        calls = []
+
+        def fake(argv, **kw):
+            calls.append(argv)
+            return js if "--json" in argv else term
+
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            (root / "deny.toml").write_text((ap.ROOT / "deny.toml").read_text())
+            (root / ".cargo").mkdir()
+            (root / ".cargo" / "audit.toml").write_text("[yanked]\nenabled = true\n")
+            (root / "Cargo.lock").write_text("")
+            with mock.patch.object(ap.subprocess, "run", side_effect=fake), \
+                    mock.patch.object(ap, "tool_errors", return_value=[]), \
+                    mock.patch.object(ap, "pin_errors", return_value=[]), \
+                    mock.patch.object(ap, "check_drift", return_value=[]), \
+                    mock.patch.object(ap, "evaluate", return_value=[]), \
+                    mock.patch.object(sys, "stderr") as err, mock.patch.object(sys, "stdout"):
+                rc = ap.main(["audit", "--root", str(root), "--now", "2026-11-29T00:00:00Z", *extra])
+            return rc, calls, "".join(c.args[0] for c in err.write.call_args_list)
+
+    def test_good_path_runs_terminal_then_json_with_no_fetch(self):
+        rc, calls, _ = self.audit_main(completed("", 0, TERM_OK), completed(json.dumps(good_report()), 0))
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("--json", calls[0])
+        self.assertIn("--json", calls[1])
+        self.assertNotIn("--no-fetch", calls[0])
+        self.assertIn("--no-fetch", calls[1])
+        self.assertEqual(calls[0][calls[0].index("--file") + 1], calls[1][calls[1].index("--file") + 1])
+
+    def test_offline_flags_are_passed_to_both_runs(self):
+        rc, calls, _ = self.audit_main(completed("", 0, TERM_NOFETCH), completed(json.dumps(good_report()), 0),
+                                       ["--", "--no-fetch", "--stale"])
+        self.assertEqual(rc, 0)
+        for argv in calls:
+            self.assertIn("--stale", argv)
+            self.assertEqual(argv.count("--no-fetch"), 1)
+
+    def test_zero_status_json_with_empty_stderr_but_terminal_index_failure_fails(self):
+        term = completed("", 0, TERM_OK + "warning: couldn't open crates.io index: cache corrupt\n")
+        rc, calls, err = self.audit_main(term, completed(json.dumps(good_report()), 0, ""))
+        self.assertEqual(rc, 1)
+        self.assertIn("NOT verified", err)
+        self.assertEqual(len(calls), 1)  # fails before trusting (or even running) the quiet JSON scan
+
+    def test_terminal_failure_modes_fail_main(self):
+        good_json = completed(json.dumps(good_report()), 0)
+        for term in (completed("", 2, TERM_OK), completed("", -15, TERM_OK), completed("", 0, ""),
+                     completed("", 0, TERM_OK + "error: couldn't check if the package is yanked: x\n")):
+            with self.subTest(rc=term.returncode, err=term.stderr[-40:]):
+                self.assertEqual(self.audit_main(term, good_json)[0], 1)
+
+    def test_json_must_agree_with_terminal(self):
+        term = completed("", 0, TERM_OK)
+        self.assertEqual(self.audit_main(term, completed(json.dumps(good_report()), 1))[0], 1)
+        js = completed(json.dumps(good_report(warnings={"yanked": [YANKED]})), 0)
+        self.assertEqual(self.audit_main(term, js)[0], 1)
+
+    def test_yanked_config_checked_before_terminal_run(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(ap.subprocess, "run") as run:
+            root = pathlib.Path(d)
+            (root / ".cargo").mkdir()
+            (root / ".cargo" / "audit.toml").write_text("[yanked]\nenabled = false\n")
+            with self.assertRaises(SystemExit):
+                ap.run_terminal_audit(root, [])
+            run.assert_not_called()
+
+
 class ToolVersionTests(unittest.TestCase):
     def test_pins(self):
         self.assertEqual(ap.version_errors("audit", "cargo-audit-audit 0.22.2\n"), [])
