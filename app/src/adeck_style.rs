@@ -149,6 +149,14 @@ pub struct DashSpan {
     pub end: f32,
 }
 
+/// Hard ceiling on a single `dash_steps` call's length, in px. Callers that
+/// clip to the viewport first (`scope::draw_model_tracks`, review N1) never
+/// pass anything near this, so it exists purely as defense in depth: an f32
+/// `pos` stops advancing around 2^25 px when the step is small, so a
+/// non-finite or absurdly large `length_px` could otherwise spin the loop
+/// below forever (review N17).
+const MAX_DASH_STEPS_LENGTH_PX: f32 = 1.0e6;
+
 /// Steps a `pattern` across one screen-space segment of `length_px` pixels,
 /// starting `phase_px` pixels into the pattern's repeating on/off cycle, and
 /// returns the "on" sub-spans to draw plus the phase to carry into the next
@@ -166,40 +174,51 @@ pub struct DashSpan {
 /// irrelevant to any future draw, so it's reported as `0.0` rather than
 /// carrying forward a value that could otherwise grow without bound across
 /// a long polyline of all-degenerate segments.
-/// Hard ceiling on a single `dash_steps` call's length, in px. Callers that
-/// clip to the viewport first (`scope::draw_model_tracks`, review N1) never
-/// pass anything near this, so it exists purely as defense in depth: an f32
-/// `pos` stops advancing around 2^25 px when the step is small, so a
-/// non-finite or absurdly large `length_px` could otherwise spin the loop
-/// below forever (review N17).
-const MAX_DASH_STEPS_LENGTH_PX: f32 = 1.0e6;
-
 pub fn dash_steps(pattern: DashPattern, phase_px: f32, length_px: f32) -> (Vec<DashSpan>, f32) {
+    let mut spans = Vec::new();
+    let phase = dash_steps_into(pattern, phase_px, length_px, &mut spans);
+    (spans, phase)
+}
+
+fn dash_steps_into(
+    pattern: DashPattern,
+    phase_px: f32,
+    length_px: f32,
+    spans: &mut Vec<DashSpan>,
+) -> f32 {
+    spans.clear();
     if !length_px.is_finite() || length_px <= 0.0 {
-        return (Vec::new(), phase_px);
+        return phase_px;
     }
-    let length_px = length_px.min(MAX_DASH_STEPS_LENGTH_PX);
+    let stepping_length_px = length_px.min(MAX_DASH_STEPS_LENGTH_PX);
     let cycle = pattern.cycle_px();
     if cycle <= 0.0 || pattern.on_px <= 0.0 {
-        return (Vec::new(), 0.0);
+        return 0.0;
     }
     let mut phase = phase_px.rem_euclid(cycle);
     let mut pos = 0.0_f32;
-    let mut spans = Vec::new();
-    while pos < length_px {
+    while pos < stepping_length_px {
         let in_on = phase < pattern.on_px;
         let remaining_in_state = if in_on {
             pattern.on_px - phase
         } else {
             cycle - phase
         };
-        let step = remaining_in_state.min(length_px - pos);
+        let step = remaining_in_state.min(stepping_length_px - pos);
         if step <= 0.0 {
             // Unreachable given the guards above (cycle > 0 and on_px > 0
             // mean remaining_in_state is always > 0), but never spin.
             break;
         }
         if in_on {
+            if spans.len() == MAX_DASH_SPANS_PER_SEGMENT {
+                spans.clear();
+                spans.push(DashSpan {
+                    start: 0.0,
+                    end: length_px,
+                });
+                return advance_dash_phase(pattern, phase_px, length_px);
+            }
             spans.push(DashSpan {
                 start: pos,
                 end: pos + step,
@@ -211,7 +230,15 @@ pub fn dash_steps(pattern: DashPattern, phase_px: f32, length_px: f32) -> (Vec<D
             phase -= cycle;
         }
     }
-    (spans, phase)
+    if length_px > stepping_length_px {
+        spans.clear();
+        spans.push(DashSpan {
+            start: 0.0,
+            end: length_px,
+        });
+        return advance_dash_phase(pattern, phase_px, length_px);
+    }
+    phase
 }
 
 /// Advances a dash phase by `distance_px` without enumerating any spans —
@@ -240,20 +267,6 @@ pub fn advance_dash_phase(pattern: DashPattern, phase_px: f32, distance_px: f32)
 /// count even over a screen-bounded length.
 pub const MAX_DASH_SPANS_PER_SEGMENT: usize = 2000;
 
-/// Collapses `spans` to one solid span covering `[0, length_px]` if there
-/// are more than `MAX_DASH_SPANS_PER_SEGMENT` of them, trading dash detail
-/// for a bounded number of `draw_line` calls (review N1).
-pub fn cap_dash_spans(spans: Vec<DashSpan>, length_px: f32) -> Vec<DashSpan> {
-    if spans.len() > MAX_DASH_SPANS_PER_SEGMENT {
-        vec![DashSpan {
-            start: 0.0,
-            end: length_px.max(0.0),
-        }]
-    } else {
-        spans
-    }
-}
-
 /// Screen-space bounds used when clipping a track before dashing.
 #[derive(Clone, Copy)]
 pub struct ClipRect {
@@ -271,9 +284,10 @@ pub fn for_each_clipped_dash(
     mut emit: impl FnMut(usize, f32, f32, f32, f32),
 ) -> f32 {
     let mut phase = 0.0;
+    let mut spans = Vec::new();
     for (i, w) in pts.windows(2).enumerate() {
         let len = ((w[1].0 - w[0].0).powi(2) + (w[1].1 - w[0].1).powi(2)).sqrt();
-        // Preserve skipped-segment phase; non-finite clipping is tracked by #33.
+        // Invalid and zero-length segments do not advance the phase.
         if len <= 0.0 || !len.is_finite() {
             continue;
         }
@@ -287,8 +301,8 @@ pub fn for_each_clipped_dash(
                 let start = t0 * len;
                 let end = t1 * len;
                 let lead_phase = advance_dash_phase(pattern, phase, start);
-                let (spans, visible_phase) = dash_steps(pattern, lead_phase, end - start);
-                for span in cap_dash_spans(spans, end - start) {
+                let visible_phase = dash_steps_into(pattern, lead_phase, end - start, &mut spans);
+                for span in &spans {
                     let s = start + span.start;
                     let e = start + span.end;
                     emit(
@@ -326,6 +340,12 @@ pub fn clip_segment_to_rect(
     rx1: f32,
     ry1: f32,
 ) -> Option<(f32, f32)> {
+    if ![x0, y0, x1, y1, rx0, ry0, rx1, ry1]
+        .iter()
+        .all(|v| v.is_finite())
+    {
+        return None;
+    }
     let dx = x1 - x0;
     let dy = y1 - y0;
     let mut t0 = 0.0_f32;
@@ -395,19 +415,17 @@ pub struct TrackStyle {
 ///   track, not a forecast model — a dash pattern implies "one model's
 ///   extrapolation among several," which doesn't describe observed fixes.
 ///   It's already visually distinct (plain grey, unlabeled, thin).
-/// - **Consensus**: long dash (12 on / 6 off), 2.0px — the biggest, clearest
+/// - **Consensus**: long dash (12 on / 6 off), 2.2px — the biggest, clearest
 ///   marks of the five model dash styles, fitting for the multi-model
 ///   averages that are usually the most-trusted non-official guidance.
-/// - **Hurricane**: medium dash (8 on / 4 off), 1.75px — the specialized
+/// - **Hurricane**: medium dash (8 on / 4 off), 1.9px — the specialized
 ///   hurricane models, one size down from Consensus in both dash length and
 ///   width.
-/// - **Ensemble**: short dash (5 on / 5 off), 1.5px, an even 1:1 mark:space
+/// - **Ensemble**: short dash (5 on / 5 off), 1.6px, an even 1:1 mark:space
 ///   ratio — visually reads as "busier" than the two longer dashes above it.
-/// - **Ai**: fine dash (3 on / 3 off), 1.25px — same 1:1 ratio as Ensemble
-///   but thinner as well as smaller-scale, so the two don't collapse into
-///   the same texture at typical screen sizes (review N14: at one shared
-///   1.5px width, Ensemble and Ai were hard to tell apart).
-/// - **Global**: dotted (1.5 on / 4 off), 1.0px — the thinnest and lowest
+/// - **Ai**: fine dash (4 on / 3 off), 1.3px — distinct from Ensemble
+///   in both rhythm and width.
+/// - **Global**: dotted (2 on / 4 off), 1.0px — the thinnest and lowest
 ///   duty cycle of the set, reading as "dots" rather than "dashes".
 pub fn track_style(group: ModelGroup) -> TrackStyle {
     match group {
@@ -426,7 +444,7 @@ pub fn track_style(group: ModelGroup) -> TrackStyle {
             dash: None,
         },
         ModelGroup::Consensus => TrackStyle {
-            width_px: 2.0,
+            width_px: 2.2,
             underlay_px: None,
             label: true,
             draw_rank: 0,
@@ -436,7 +454,7 @@ pub fn track_style(group: ModelGroup) -> TrackStyle {
             }),
         },
         ModelGroup::Hurricane => TrackStyle {
-            width_px: 1.75,
+            width_px: 1.9,
             underlay_px: None,
             label: true,
             draw_rank: 0,
@@ -446,7 +464,7 @@ pub fn track_style(group: ModelGroup) -> TrackStyle {
             }),
         },
         ModelGroup::Ensemble => TrackStyle {
-            width_px: 1.5,
+            width_px: 1.6,
             underlay_px: None,
             label: true,
             draw_rank: 0,
@@ -456,12 +474,12 @@ pub fn track_style(group: ModelGroup) -> TrackStyle {
             }),
         },
         ModelGroup::Ai => TrackStyle {
-            width_px: 1.25,
+            width_px: 1.3,
             underlay_px: None,
             label: true,
             draw_rank: 0,
             dash: Some(DashPattern {
-                on_px: 3.0,
+                on_px: 4.0,
                 off_px: 3.0,
             }),
         },
@@ -471,7 +489,7 @@ pub fn track_style(group: ModelGroup) -> TrackStyle {
             label: true,
             draw_rank: 0,
             dash: Some(DashPattern {
-                on_px: 1.5,
+                on_px: 2.0,
                 off_px: 4.0,
             }),
         },
@@ -631,9 +649,10 @@ pub enum OfficialLegendState {
     /// OFCL exists for some shown storm but is suppressed in favour of that
     /// storm's live NHC advisory GIS track.
     SuppressedForGis,
-    /// No shown storm has an OFCL track, and none was suppressed either —
-    /// this cycle genuinely has no OFCL (most invests).
+    /// No shown storm has a drawable OFCL track, and none was suppressed.
     NotIssued,
+    /// No drawable OFCL track, but a matching advisory track is available.
+    AdvisoryTrackOnly,
 }
 
 /// Picks the legend's OFCL state from two independently-computed facts:
@@ -644,11 +663,17 @@ pub enum OfficialLegendState {
 /// suppressed — the legend is one aggregate panel, and "some official
 /// guidance is on screen" takes priority over describing the suppressed
 /// case when both are true.
-pub fn official_legend_state(any_drawn: bool, any_suppressed: bool) -> OfficialLegendState {
+pub fn official_legend_state(
+    any_drawn: bool,
+    any_suppressed: bool,
+    any_advisory: bool,
+) -> OfficialLegendState {
     if any_drawn {
         OfficialLegendState::Drawn
     } else if any_suppressed {
         OfficialLegendState::SuppressedForGis
+    } else if any_advisory {
+        OfficialLegendState::AdvisoryTrackOnly
     } else {
         OfficialLegendState::NotIssued
     }
@@ -662,7 +687,8 @@ pub fn official_legend_label(state: OfficialLegendState) -> &'static str {
     match state {
         OfficialLegendState::Drawn => "OFCL  NHC official",
         OfficialLegendState::SuppressedForGis => "OFCL shown as advisory track",
-        OfficialLegendState::NotIssued => "No OFCL this cycle",
+        OfficialLegendState::NotIssued => "No drawable OFCL track",
+        OfficialLegendState::AdvisoryTrackOnly => "Advisory track available",
     }
 }
 
@@ -675,7 +701,6 @@ pub fn stale_suffix(line: &str, stale: bool) -> String {
     }
 }
 
-/// Canonical two-letter ATCF basin code. `CurrentStorms.json`'s
 /// Confirm the stored track feature's UTC timestamp is at least the OFCL cycle.
 /// Missing timestamps leave the OFCL track eligible to draw.
 fn gis_advisory_confirmed_fresh(
@@ -703,31 +728,41 @@ pub fn gis_track_shown_for(
     show_gis_track: bool,
     ofcl_cycle_unix: Option<i64>,
 ) -> bool {
-    if !show_gis_track {
-        return false;
-    }
-    let Some(meta) = metas.iter().find(|m| m.id.eq_ignore_ascii_case(storm_id)) else {
-        return false;
-    };
-    let Some((basin, number)) = crate::nhc::storm_id_identity(&meta.id) else {
-        return false;
-    };
-    gis_storms.iter().any(|g| {
-        let Some(identity) = &g.track_identity else {
+    matching_gis_tracks(storm_id, metas, gis_storms, show_gis_track).any(|g| {
+        gis_advisory_confirmed_fresh(
+            g.track_identity.as_ref().and_then(|i| i.idp_filedate_ms),
+            ofcl_cycle_unix,
+        )
+    })
+}
+
+fn matching_gis_tracks<'a>(
+    storm_id: &str,
+    metas: &[crate::nhc::StormMeta],
+    gis_storms: &'a [crate::nhc::StormGis],
+    show_gis_track: bool,
+) -> impl Iterator<Item = &'a crate::nhc::StormGis> {
+    let meta = metas.iter().find(|m| m.id.eq_ignore_ascii_case(storm_id));
+    let identity = meta.and_then(|m| crate::nhc::storm_id_identity(&m.id));
+    let bin = meta.map(|m| m.bin_number.clone()).unwrap_or_default();
+    let name = meta.map(|m| m.name.clone()).unwrap_or_default();
+    gis_storms.iter().filter(move |g| {
+        let Some((basin, number)) = identity else {
             return false;
         };
-        let same_bin_or_name =
-            if !meta.bin_number.trim().is_empty() && !g.bin_number.trim().is_empty() {
-                crate::nhc::bins_match(&meta.bin_number, &g.bin_number)
-            } else {
-                let name = meta.name.trim();
-                !name.is_empty() && g.name.trim().eq_ignore_ascii_case(name)
-            };
-        !g.track.is_empty()
-            && identity.basin == basin
-            && identity.storm_num == number
-            && same_bin_or_name
-            && gis_advisory_confirmed_fresh(identity.idp_filedate_ms, ofcl_cycle_unix)
+        let Some(track_identity) = &g.track_identity else {
+            return false;
+        };
+        let same = if !bin.trim().is_empty() && !g.bin_number.trim().is_empty() {
+            crate::nhc::bins_match(&bin, &g.bin_number)
+        } else {
+            !name.trim().is_empty() && g.name.trim().eq_ignore_ascii_case(name.trim())
+        };
+        show_gis_track
+            && !g.track.is_empty()
+            && track_identity.basin == basin
+            && track_identity.storm_num == number
+            && same
     })
 }
 
@@ -823,7 +858,15 @@ pub fn storm_official_legend_state(
     show_gis_track: bool,
 ) -> OfficialLegendState {
     if !has_official_candidate(g) {
-        return OfficialLegendState::NotIssued;
+        return if !g.has_official
+            && matching_gis_tracks(&g.storm_id, metas, gis_storms, show_gis_track)
+                .next()
+                .is_some()
+        {
+            OfficialLegendState::AdvisoryTrackOnly
+        } else {
+            OfficialLegendState::NotIssued
+        };
     }
     if gis_track_shown_for(
         &g.storm_id,
@@ -1689,33 +1732,6 @@ mod tests {
     }
 
     #[test]
-    fn cap_dash_spans_passes_through_under_the_limit() {
-        let spans = vec![DashSpan {
-            start: 0.0,
-            end: 1.0,
-        }];
-        assert_eq!(cap_dash_spans(spans.clone(), 100.0), spans);
-    }
-
-    #[test]
-    fn cap_dash_spans_collapses_to_one_solid_span_over_the_limit() {
-        let spans: Vec<DashSpan> = (0..MAX_DASH_SPANS_PER_SEGMENT + 1)
-            .map(|i| DashSpan {
-                start: i as f32,
-                end: i as f32 + 0.5,
-            })
-            .collect();
-        let capped = cap_dash_spans(spans, 250.0);
-        assert_eq!(
-            capped,
-            vec![DashSpan {
-                start: 0.0,
-                end: 250.0
-            }]
-        );
-    }
-
-    #[test]
     fn clip_segment_to_rect_keeps_a_fully_inside_segment_whole() {
         assert_eq!(
             clip_segment_to_rect(10.0, 10.0, 20.0, 10.0, 0.0, 0.0, 100.0, 100.0),
@@ -1909,18 +1925,18 @@ mod tests {
         );
         assert_eq!(
             official_legend_label(OfficialLegendState::NotIssued),
-            "No OFCL this cycle"
+            "No drawable OFCL track"
         );
     }
 
     #[test]
     fn official_legend_state_prefers_drawn_over_suppressed() {
         assert_eq!(
-            official_legend_state(true, true),
+            official_legend_state(true, true, false),
             OfficialLegendState::Drawn
         );
         assert_eq!(
-            official_legend_state(true, false),
+            official_legend_state(true, false, false),
             OfficialLegendState::Drawn
         );
     }
@@ -1931,11 +1947,11 @@ mod tests {
         // differently — "suppressed" means OFCL exists but the GIS
         // advisory track is shown instead (not a false "No OFCL" claim).
         assert_eq!(
-            official_legend_state(false, true),
+            official_legend_state(false, true, false),
             OfficialLegendState::SuppressedForGis
         );
         assert_eq!(
-            official_legend_state(false, false),
+            official_legend_state(false, false, false),
             OfficialLegendState::NotIssued
         );
     }
@@ -2137,8 +2153,8 @@ mod tests {
         // `basin_matches` compared these with no aliasing and so never
         // matched a single real Atlantic storm; this is the regression
         // test that would have caught that.
-        let metas = [test_meta("al142026", "Milton", "AT3")];
-        let gis = [test_gis("Milton", "AL", 14, true)];
+        let metas = [test_meta("al142026", "Kyle", "AT3")];
+        let gis = [test_gis("Kyle", "AL", 14, true)];
         assert!(gis_track_shown_for("al142026", &metas, &gis, true, Some(0)));
     }
 
@@ -2166,8 +2182,8 @@ mod tests {
         // (review fix-round Important 1: a name-only rule is basin-blind).
         // "EP" isn't aliased to anything, so this stays a real mismatch
         // even after the AL/AT fix.
-        let metas = [test_meta("al142026", "Milton", "AT3")];
-        let gis = [test_gis("Milton", "EP", 14, true)];
+        let metas = [test_meta("al142026", "Kyle", "AT3")];
+        let gis = [test_gis("Kyle", "EP", 14, true)];
         assert!(!gis_track_shown_for(
             "al142026",
             &metas,
@@ -2179,8 +2195,8 @@ mod tests {
 
     #[test]
     fn gis_track_shown_for_false_when_storm_unknown() {
-        let metas = [test_meta("al142026", "Milton", "AT3")];
-        let gis = [test_gis("Milton", "AL", 14, true)];
+        let metas = [test_meta("al142026", "Kyle", "AT3")];
+        let gis = [test_gis("Kyle", "AL", 14, true)];
         assert!(!gis_track_shown_for(
             "ep092026",
             &metas,
@@ -2192,7 +2208,7 @@ mod tests {
 
     #[test]
     fn gis_track_shown_for_false_when_no_gis_match() {
-        let metas = [test_meta("al142026", "Milton", "AT3")];
+        let metas = [test_meta("al142026", "Kyle", "AT3")];
         let gis = [test_gis("Helene", "AL", 14, true)];
         assert!(!gis_track_shown_for(
             "al142026",
@@ -2205,7 +2221,7 @@ mod tests {
 
     #[test]
     fn gis_track_shown_for_false_with_no_gis_storms() {
-        let metas = [test_meta("al142026", "Milton", "AT3")];
+        let metas = [test_meta("al142026", "Kyle", "AT3")];
         assert!(!gis_track_shown_for("al142026", &metas, &[], true, Some(0)));
     }
 
@@ -2214,8 +2230,8 @@ mod tests {
         // Review fix-round Important 2: cone data without a track means
         // `draw_nhc_overlays` draws nothing for the track; suppressing
         // OFCL here would leave nothing official on screen at all.
-        let metas = [test_meta("al142026", "Milton", "AT3")];
-        let gis = [test_gis("Milton", "AL", 14, false)];
+        let metas = [test_meta("al142026", "Kyle", "AT3")];
+        let gis = [test_gis("Kyle", "AL", 14, false)];
         assert!(!gis_track_shown_for(
             "al142026",
             &metas,
@@ -2229,8 +2245,8 @@ mod tests {
     fn gis_track_shown_for_false_when_track_layer_toggled_off() {
         // Review fix-round Important 2: `draw_nhc_overlays` only draws the
         // track when `overlays.show_track` is on.
-        let metas = [test_meta("al142026", "Milton", "AT3")];
-        let gis = [test_gis("Milton", "AL", 14, true)];
+        let metas = [test_meta("al142026", "Kyle", "AT3")];
+        let gis = [test_gis("Kyle", "AL", 14, true)];
         assert!(!gis_track_shown_for(
             "al142026",
             &metas,
@@ -2248,10 +2264,10 @@ mod tests {
         // Milton (Atlantic) and Hector (East Pacific) are both real storm
         // names for their respective basins.
         let metas = [
-            test_meta("al142026", "Milton", "AT3"),
+            test_meta("al142026", "Kyle", "AT3"),
             test_meta("ep082026", "Hector", "EP2"),
         ];
-        let gis = [test_gis("Milton", "AL", 14, true)];
+        let gis = [test_gis("Kyle", "AL", 14, true)];
         assert!(gis_track_shown_for("al142026", &metas, &gis, true, Some(0)));
         assert!(!gis_track_shown_for(
             "ep082026",
@@ -2295,11 +2311,11 @@ mod tests {
         // Review R2-1: a GIS feed stuck on an old advisory while the
         // a-deck OFCL has moved on must not suppress the newer official
         // forecast. idp_filedate_ms is epoch ms; ofcl_cycle is epoch s.
-        let metas = [test_meta("al142026", "Milton", "AT3")];
+        let metas = [test_meta("al142026", "Kyle", "AT3")];
         let ofcl_cycle = crate::adeck::cycle_time_unix(2026100912).unwrap(); // Oct 9, 12Z
         let advisory_3h_before_cycle = (ofcl_cycle - 3 * 3600) * 1000;
         let gis = [test_gis_ex(
-            "Milton",
+            "Kyle",
             "AL",
             "AT3",
             14,
@@ -2316,11 +2332,11 @@ mod tests {
 
     #[test]
     fn gis_track_shown_for_true_when_the_advisory_is_at_or_after_the_ofcl_cycle() {
-        let metas = [test_meta("al142026", "Milton", "AT3")];
+        let metas = [test_meta("al142026", "Kyle", "AT3")];
         let ofcl_cycle = crate::adeck::cycle_time_unix(2026100912).unwrap();
-        let exactly_at_cycle = test_gis_ex("Milton", "AL", "AT3", 14, Some(ofcl_cycle * 1000));
+        let exactly_at_cycle = test_gis_ex("Kyle", "AL", "AT3", 14, Some(ofcl_cycle * 1000));
         let after_cycle = test_gis_ex(
-            "Milton",
+            "Kyle",
             "AL",
             "AT3",
             14,
@@ -2349,9 +2365,9 @@ mod tests {
         // earlier date-string gate, which failed open and suppressed on
         // every real advisory because its %Y-%m-%d parse never matched
         // live data's local-time format.
-        let metas = [test_meta("al142026", "Milton", "AT3")];
+        let metas = [test_meta("al142026", "Kyle", "AT3")];
         let ofcl_cycle = crate::adeck::cycle_time_unix(2026100912).unwrap();
-        let no_idp_filedate = test_gis_ex("Milton", "AL", "AT3", 14, None);
+        let no_idp_filedate = test_gis_ex("Kyle", "AL", "AT3", 14, None);
         assert!(!gis_track_shown_for(
             "al142026",
             &metas,
@@ -2359,7 +2375,7 @@ mod tests {
             true,
             Some(ofcl_cycle)
         ));
-        let with_idp_filedate = test_gis_ex("Milton", "AL", "AT3", 14, Some(ofcl_cycle * 1000));
+        let with_idp_filedate = test_gis_ex("Kyle", "AL", "AT3", 14, Some(ofcl_cycle * 1000));
         assert!(!gis_track_shown_for(
             "al142026",
             &metas,
@@ -2463,6 +2479,163 @@ mod tests {
             storm_official_legend_state(&g, &[], &[], true),
             OfficialLegendState::NotIssued
         );
+    }
+
+    #[test]
+    fn advisory_only_requires_absent_rows_and_matching_enabled_track() {
+        let store = fixture_store();
+        let mut g = store.get("al092026").unwrap().clone();
+        g.tracks.retain(|t| t.group != ModelGroup::Official);
+        g.has_official = false;
+        let metas = [test_meta("al092026", "Jerry", "AT3")];
+        let gis = [test_gis_ex("Jerry", "AL", "AT3", 9, None)];
+        assert_eq!(
+            storm_official_legend_state(&g, &metas, &gis, true),
+            OfficialLegendState::AdvisoryTrackOnly
+        );
+        assert_eq!(
+            storm_official_legend_state(&g, &metas, &gis, false),
+            OfficialLegendState::NotIssued
+        );
+        assert_eq!(
+            storm_official_legend_state(&g, &metas, &[test_gis("Jerry", "EP", 9, true)], true),
+            OfficialLegendState::NotIssued
+        );
+        assert_eq!(
+            storm_official_legend_state(
+                &g,
+                &metas,
+                &[test_gis_ex("Jerry", "AL", "AT2", 9, None)],
+                true
+            ),
+            OfficialLegendState::NotIssued
+        );
+        assert_eq!(
+            storm_official_legend_state(&g, &metas, &[test_gis("Jerry", "AL", 9, false)], true),
+            OfficialLegendState::NotIssued
+        );
+        g.has_official = true;
+        assert_eq!(
+            storm_official_legend_state(&g, &metas, &gis, true),
+            OfficialLegendState::NotIssued
+        );
+        assert_eq!(
+            official_legend_state(true, true, true),
+            OfficialLegendState::Drawn
+        );
+        assert_eq!(
+            official_legend_state(false, true, true),
+            OfficialLegendState::SuppressedForGis
+        );
+        assert_eq!(
+            official_legend_state(false, false, true),
+            OfficialLegendState::AdvisoryTrackOnly
+        );
+    }
+
+    #[test]
+    fn reusable_dash_buffer_clears_and_caps_without_losing_phase() {
+        let mut spans = Vec::new();
+        let phase = dash_steps_into(pattern(), 0.0, 8.0, &mut spans);
+        assert_eq!(
+            spans,
+            vec![DashSpan {
+                start: 0.0,
+                end: 8.0
+            }]
+        );
+        let phase = dash_steps_into(pattern(), phase, 8.0, &mut spans);
+        assert_eq!(
+            spans,
+            vec![
+                DashSpan {
+                    start: 0.0,
+                    end: 2.0
+                },
+                DashSpan {
+                    start: 7.0,
+                    end: 8.0
+                }
+            ]
+        );
+        assert_eq!(phase, 1.0);
+        assert_eq!(dash_steps_into(pattern(), phase, 0.0, &mut spans), phase);
+        assert!(spans.is_empty());
+        let tiny = DashPattern {
+            on_px: 0.1,
+            off_px: 0.1,
+        };
+        let phase = dash_steps_into(tiny, 0.0, 1000.0, &mut spans);
+        assert_eq!(
+            spans,
+            vec![DashSpan {
+                start: 0.0,
+                end: 1000.0
+            }]
+        );
+        assert_eq!(phase, advance_dash_phase(tiny, 0.0, 1000.0));
+    }
+
+    #[test]
+    fn clipped_dash_budget_covers_long_visible_segment_and_preserves_phase() {
+        let mut emitted = Vec::new();
+        let phase = for_each_clipped_dash(
+            &[(0.0, 0.0), (1_000_004.0, 0.0), (1_000_024.0, 0.0)],
+            pattern(),
+            ClipRect {
+                x0: 0.0,
+                y0: -1.0,
+                x1: 1_000_024.0,
+                y1: 1.0,
+            },
+            |i, x0, _, x1, _| emitted.push((i, x0, x1)),
+        );
+        assert_eq!(
+            emitted,
+            vec![
+                (0, 0.0, 1_000_004.0),
+                (1, 1_000_005.0, 1_000_015.0),
+                (1, 1_000_020.0, 1_000_024.0)
+            ]
+        );
+        assert_eq!(phase, 4.0);
+    }
+
+    #[test]
+    fn clip_rejects_nonfinite_and_handles_parallel_and_points() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(
+                clip_segment_to_rect(bad, 0.0, 1.0, 1.0, 0.0, 0.0, 2.0, 2.0),
+                None
+            );
+            assert_eq!(
+                clip_segment_to_rect(0.0, 0.0, 1.0, 1.0, bad, 0.0, 2.0, 2.0),
+                None
+            );
+        }
+        assert_eq!(
+            clip_segment_to_rect(1.0, -1.0, 1.0, 3.0, 0.0, 0.0, 2.0, 2.0),
+            Some((0.25, 0.75))
+        );
+        assert_eq!(
+            clip_segment_to_rect(3.0, 0.0, 3.0, 2.0, 0.0, 0.0, 2.0, 2.0),
+            None
+        );
+        assert_eq!(
+            clip_segment_to_rect(1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 2.0, 2.0),
+            Some((0.0, 1.0))
+        );
+        assert_eq!(
+            clip_segment_to_rect(3.0, 3.0, 3.0, 3.0, 0.0, 0.0, 2.0, 2.0),
+            None
+        );
+    }
+
+    #[test]
+    fn ai_and_ensemble_rhythms_differ() {
+        let ai = track_style(ModelGroup::Ai).dash.unwrap();
+        let ensemble = track_style(ModelGroup::Ensemble).dash.unwrap();
+        assert_ne!(ai.on_px * ensemble.off_px, ensemble.on_px * ai.off_px);
     }
 
     #[test]
