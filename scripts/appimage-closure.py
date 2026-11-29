@@ -35,7 +35,10 @@ def main():
     root, arch, exclusions = Path(sys.argv[1]).resolve(), sys.argv[2], Path(sys.argv[3])
     lib = root / 'usr/lib'
     binary = root / 'usr/bin/rustywx'
-    excluded = set(exclusions.read_text().splitlines())
+    loaders = {'x86_64': 'ld-linux-x86-64.so.2', 'aarch64': 'ld-linux-aarch64.so.1'}
+    # Loader names in linuxdeploy's generic exclusions must not bypass the
+    # architecture-specific check.
+    excluded = {name for name in exclusions.read_text().splitlines() if not name.startswith('ld-linux')}
     candidates = {}
     if lib.exists():
         def error(exc):
@@ -58,7 +61,7 @@ def main():
     for path in files:
         dynamic = subprocess.run(['readelf', '-d', str(path)], check=True, capture_output=True, text=True).stdout
         for dep in re.findall(r'\(NEEDED\).*?\[([^]]+)\]', dynamic):
-            if dep in excluded or re.match(r'^(libGL|libEGL|libGLX|libvulkan|libdrm)\.so\.', dep):
+            if dep == loaders[arch] or dep in excluded or re.match(r'^(libGL|libEGL|libGLX|libvulkan|libdrm)\.so\.', dep):
                 continue
             if dep not in candidates:
                 raise ValueError(f'missing dependency: {dep} required by {path}')

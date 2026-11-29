@@ -77,5 +77,37 @@ run_case snapshot ok 'ok: sha256'
 run_case bad-checksum ok 'FAILED: sha256'
 run_case missing-sidecar ok 'FAILED: snapshot'
 
+# Exercise closure inventory for both architectures without a cross compiler.
+# The fake readelf reports one requested DT_NEEDED entry for a minimal ELF header.
+mkdir -p "$work/closure/usr/bin" "$work/tools"
+cat >"$work/tools/readelf" <<'SH'
+#!/bin/sh
+printf ' 0x0000000000000001 (NEEDED) Shared library: [%s]\n' "$FIXTURE_DEP"
+SH
+chmod +x "$work/tools/readelf"
+closure_case() {
+  local target=$1 dep=$2 expected=$3 status=0 out
+  python3 - "$work/closure/usr/bin/rustywx" "$target" <<'PYELF'
+import struct, sys
+header = bytearray(20)
+header[:6] = b'\x7fELF\x02\x01'
+struct.pack_into('<H', header, 18, {'x86_64': 62, 'aarch64': 183}[sys.argv[2]])
+open(sys.argv[1], 'wb').write(header)
+PYELF
+  out=$(PATH="$work/tools:$PATH" FIXTURE_DEP="$dep" python3 "$here/appimage-closure.py" "$work/closure" "$target" "$here/linuxdeploy-excludelist.txt" 2>&1) || status=$?
+  total=$((total+1))
+  if { [[ $expected == pass && $status == 0 ]] || [[ $expected == fail && $status != 0 && $out == *"missing dependency: $dep"* ]]; }; then
+    echo "ok: closure $target $dep $expected"
+  else
+    echo "FAILED: closure $target $dep $expected (status $status): $out" >&2; bad=$((bad+1))
+  fi
+}
+closure_case x86_64 ld-linux-x86-64.so.2 pass
+closure_case aarch64 ld-linux-aarch64.so.1 pass
+closure_case x86_64 ld-linux-aarch64.so.1 fail
+closure_case aarch64 ld-linux-x86-64.so.2 fail
+closure_case aarch64 ld-linux.so.2 fail
+closure_case aarch64 libunknown.so.1 fail
+
 echo "$((total-bad))/$total verifier fixtures passed"
 [[ $bad == 0 ]]
