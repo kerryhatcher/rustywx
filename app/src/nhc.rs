@@ -2012,13 +2012,38 @@ mod tests {
     }
 
     #[test]
-    fn kml_stops_at_truncation_doctype_and_depth_limit() {
+    fn kml_stops_at_truncation_and_doctype() {
         let pm = "<Placemark><LineString><coordinates>-80,25 -81,26</coordinates></LineString></Placemark>";
         let truncated = format!("<kml>{pm}{pm}<Placemark><LineString><coordinates>-80,");
         assert_eq!(parse_arrival_kml(&truncated).len(), 2);
         assert!(parse_arrival_kml(&format!("<!DOCTYPE kml><kml>{pm}</kml>")).is_empty());
-        let deep = format!("<kml>{pm}{}", "<x>".repeat(130));
-        assert_eq!(parse_arrival_kml(&deep).len(), 1);
+    }
+
+    #[test]
+    fn kml_depth_limit_stops_inside_ignored_foreign_subtree() {
+        let placemark = |label| {
+            format!(
+                "<Placemark><name>{label}</name><LineString><coordinates>-80,25 -81,26</coordinates></LineString></Placemark>"
+            )
+        };
+        let early = placemark("early");
+        let later = placemark("later");
+        let document = |depth: usize| {
+            format!(
+                "<kml xmlns:foreign=\"urn:foreign\">{early}{}{}{}</kml>",
+                "<foreign:x>".repeat(depth),
+                "</foreign:x>".repeat(depth),
+                later
+            )
+        };
+        let labels = |kml: &str| {
+            parse_arrival_kml(kml)
+                .into_iter()
+                .map(|contour| contour.label)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(labels(&document(1)), ["early", "later"]);
+        assert_eq!(labels(&document(130)), ["early"]);
     }
 
     #[test]
