@@ -1843,6 +1843,7 @@ enum NhcFetchPhase {
 /// Top-level NHC fetch state, polled each frame by the app.
 pub struct NhcFetchState {
     phase: NhcFetchPhase,
+    cycle: u64,
 }
 
 /// Owned phase-1 bodies ready for background metadata/GIS parsing.
@@ -1871,7 +1872,13 @@ impl NhcFetchState {
     pub fn new() -> Self {
         Self {
             phase: NhcFetchPhase::Idle,
+            cycle: 0,
         }
+    }
+
+    /// Identifier of the most recently started fetch cycle.
+    pub fn cycle(&self) -> u64 {
+        self.cycle
     }
 
     /// Is a fetch currently in progress?
@@ -1891,6 +1898,7 @@ impl NhcFetchState {
         if self.is_fetching() {
             return;
         }
+        self.cycle = self.cycle.wrapping_add(1);
         net.get(
             NET_ID_CURRENT_STORMS,
             CURRENT_STORMS_URL,
@@ -3506,6 +3514,20 @@ mod transport_tests {
             state.poll_with(net),
             Some(Ok(NhcPoll::Metadata(_)))
         ));
+    }
+
+    #[test]
+    fn cycle_advances_only_when_a_fetch_starts() {
+        let mut net = FakeNet::default();
+        let mut state = NhcFetchState::new();
+        assert_eq!(state.cycle(), 0);
+        state.start_with(&mut net);
+        assert_eq!(state.cycle(), 1);
+        state.start_with(&mut net);
+        assert_eq!(state.cycle(), 1);
+        assert!(state.abandon_cycle_quietly_with(&mut net));
+        state.start_with(&mut net);
+        assert_eq!(state.cycle(), 2);
     }
 
     #[test]
