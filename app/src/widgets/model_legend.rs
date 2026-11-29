@@ -101,6 +101,10 @@ pub fn map_slot(
         });
 }
 
+fn within_edge(edge: f32, limit: f32) -> bool {
+    edge <= limit + 0.001
+}
+
 pub fn finish(
     ui: &Ui<'_, ChartWidget>,
     cmds: &mut Vec<RenderCommand<ChartWidget>>,
@@ -108,7 +112,8 @@ pub fn finish(
     prev: Option<SlotMetrics>,
     decided: Option<LegendMode>,
 ) -> Option<SlotMetrics> {
-    let current = ui.bounding_box("map-area").map(|b| SlotMetrics {
+    let map = ui.bounding_box("map-area");
+    let current = map.map(|b| SlotMetrics {
         key,
         y: b.y,
         h: b.height,
@@ -117,10 +122,13 @@ pub fn finish(
         && current
             .zip(prev)
             .is_some_and(|(a, b)| (a.y - b.y).abs() <= 0.5 && (a.h - b.h).abs() <= 0.5)
-        && current
+        && map
             .zip(ui.bounding_box("model-legend"))
-            .is_some_and(|(slot, panel)| {
-                panel.y >= slot.y + GAP_PX && panel.y + panel.height <= slot.y + slot.h - GAP_PX
+            .is_some_and(|(map, panel)| {
+                within_edge(map.y + GAP_PX, panel.y)
+                    && within_edge(panel.y + panel.height, map.y + map.height - GAP_PX)
+                    && within_edge(map.x, panel.x)
+                    && within_edge(panel.x + panel.width, map.x + map.width)
             });
     if !valid {
         let id = Id::new("model-legend-slot").id;
@@ -512,6 +520,9 @@ mod tests {
             });
         let mut cmds = ui.eval();
         let original = cmds.clone();
+        if mode.is_some() {
+            assert!(has_legend(&original));
+        }
         let panel = ui.bounding_box("model-legend");
         let skeleton = ui.bounding_box("radar-loading");
         let next = finish(&ui, &mut cmds, k, prev, mode);
@@ -525,14 +536,14 @@ mod tests {
                 "legend bottom gap"
             );
         }
-        if oversized {
-            let start = original
-                .iter()
-                .position(|c| {
-                    c.id == Id::new("model-legend-slot").id
-                        && matches!(c.config, RenderCommandConfig::ScissorStart())
-                })
-                .unwrap();
+        if let Some(start) = original
+            .iter()
+            .position(|c| {
+                c.id == Id::new("model-legend-slot").id
+                    && matches!(c.config, RenderCommandConfig::ScissorStart())
+            })
+            .filter(|_| !has_legend(&cmds))
+        {
             let mut depth = 0;
             let end = (start..original.len())
                 .find(|&i| {
@@ -561,6 +572,31 @@ mod tests {
                 && matches!(c.config, RenderCommandConfig::ScissorStart())
         })
     }
+    #[test]
+    fn fractional_edge_allows_rounding_but_not_overflow() {
+        assert!(within_edge(828.3334 + 123.666664, 960.0 - GAP_PX));
+        assert!(!within_edge(952.01, 960.0 - GAP_PX));
+    }
+
+    #[test]
+    fn legend_fits_at_minimum_map_width() {
+        let mut ply = Ply::<ChartWidget>::new_headless(Dimensions::new(204.0, 960.0));
+        ply.set_measure_text_function(|text, config| {
+            Dimensions::new(
+                text.chars().count() as f32 * config.font_size as f32 * 0.5,
+                config.font_size as f32 * 1.5,
+            )
+        });
+        for (width, fits) in [(204.0, true), (203.0, false)] {
+            let k = key(width, 960.0);
+            ply.set_layout_dimensions(Dimensions::new(k.w, k.h));
+            let (prev, _, _, _) = frame(&mut ply, k, None, 40.0, false, false);
+            let (_, panel, cmds, _) = frame(&mut ply, k, prev, 40.0, false, false);
+            assert!(panel.is_some());
+            assert_eq!(has_legend(&cmds), fits);
+        }
+    }
+
     #[test]
     fn measured_layout_tracks_wrap_resize_and_suppression() {
         for loading in [false, true] {
