@@ -126,8 +126,11 @@ def stamp(raw, *, root, lock, graph, target, version, subject, source_sha, out):
     )
 
     def contains_checkout(value):
-        decoded = unquote(value)
-        return str(root) in decoded or root.as_posix() in decoded
+        return any(
+            path in representation
+            for path in {str(root), root.as_posix()}
+            for representation in (value, unquote(value))
+        )
 
     def portable(value, field=None):
         if isinstance(value, dict):

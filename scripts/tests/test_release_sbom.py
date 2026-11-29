@@ -105,6 +105,17 @@ class StampTests(unittest.TestCase):
         self.assertEqual(bom["dependencies"][0]["ref"], bom["metadata"]["component"]["bom-ref"])
         self.assertNotIn(repo.as_uri(), self.out.read_text(encoding="utf-8"))
 
+    def test_literal_percent_in_checkout_path_cannot_mask_leak(self):
+        repo = self.repo.with_name("release%20work")
+        repo.mkdir()
+        (repo / "Cargo.lock").write_bytes(b"lock\n")
+        raw = raw_doc()
+        ref = f"path+{repo.as_uri()}/app#rustywx@1.2.3"
+        raw["metadata"]["component"]["bom-ref"] = ref
+        raw["dependencies"][0]["ref"] = ref
+        raw["metadata"]["component"]["description"] = f"built in {repo}"
+        self.fails("build path appears", raw=raw, root=repo)
+
     def test_checkout_uri_prefix_is_not_rewritten(self):
         raw = self._rooted()
         raw["metadata"]["component"]["purl"] = f"pkg:cargo/rustywx?download_url=file://{self.repo}-other"
