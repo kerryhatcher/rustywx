@@ -1015,6 +1015,20 @@ mod tests {
     }
 
     #[test]
+    fn gunzip_rejects_trailing_zero_padding() {
+        // Characterize the pinned MultiGzDecoder: padding is treated as an
+        // invalid next member. NHC has not been observed to pad these files.
+        for padding in [1, 7, 512] {
+            let mut gz = gzip(b"a-deck\n");
+            gz.extend(vec![0; padding]);
+            assert!(
+                gunzip_limited(&gz, MAX_UNCOMPRESSED_BYTES).is_err(),
+                "padding: {padding}"
+            );
+        }
+    }
+
+    #[test]
     fn gunzip_round_trips_non_ascii_bytes_without_copying_valid_utf8() {
         // Exercises the String::from_utf8 fast path directly (review L5);
         // the happy path for every real a-deck, which is pure ASCII.
