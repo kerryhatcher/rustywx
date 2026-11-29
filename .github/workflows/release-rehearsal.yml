@@ -1,0 +1,669 @@
+# Read-only native release rehearsal. It builds one already-existing commit
+# ("source") on all four release targets with the scripts of another commit
+# ("helper"), uploads attempt-named Actions artifacts, and runs the same gate
+# script a later production path must use. It creates no tag, release or crate,
+# uploads nothing to any release and uses no secrets. Its only token is the
+# read-only GITHUB_TOKEN. Not wired to release-please.yml.
+#
+# How to run it without a tag or any publication:
+#   * push: any branch named rehearsal/**. The pushed commit is the helper
+#     (workflow and scripts). The source is, in order: the full 40-hex SHA in
+#     .github/release/rehearsal-source-sha if that file exists, else the pushed
+#     commit itself. Add `--inject-bad-digest` or `--inject-drop-asset` to the
+#     branch name to run one deliberate gate failure (see assert-fault).
+#   * workflow_dispatch: only usable once this file exists on the default branch.
+#     Optional source_sha overrides the source; inject picks a deliberate fault.
+name: release-rehearsal
+
+on:
+  push:
+    branches: ['rehearsal/**']
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Full 40-hex commit to build (default - rehearsal-source-sha file, else the workflow commit)
+        required: false
+        type: string
+      inject:
+        description: Deliberate fault the gate must catch (none for a normal rehearsal)
+        required: false
+        default: none
+        type: choice
+        options: [none, bad-digest, drop-asset]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-rehearsal-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  # Pin both commits as full SHAs. Every later job checks out these SHAs and
+  # verifies HEAD, never a branch or tag name.
+  resolve:
+    name: resolve commits
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      source_sha: ${{ steps.resolve.outputs.source_sha }}
+      helper_sha: ${{ steps.resolve.outputs.helper_sha }}
+      inject: ${{ steps.resolve.outputs.inject }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - id: resolve
+        name: Resolve source and helper commits, version and fault injection
+        env:
+          HELPER_SHA: ${{ github.sha }}
+          INPUT_SOURCE: ${{ inputs.source_sha }}
+          INPUT_INJECT: ${{ inputs.inject }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          [[ $HELPER_SHA =~ ^[0-9a-f]{40}$ ]] || { echo "helper is not a full SHA" >&2; exit 1; }
+          test "$(git rev-parse HEAD)" = "$HELPER_SHA"
+          for f in scripts/release-gate.sh scripts/fetch-artifact.sh scripts/release-package-linux.sh \
+                   scripts/verify-appimage.sh packaging/appimage/build-appimage.sh \
+                   .github/release/manifest.rehearsal-signed.txt; do
+            test -f "$f" || { echo "helper commit lacks $f" >&2; exit 1; }
+          done
+          src=${INPUT_SOURCE:-}
+          if [ -z "$src" ] && [ -f .github/release/rehearsal-source-sha ]; then
+            src=$(tr -d '[:space:]' < .github/release/rehearsal-source-sha)
+          fi
+          src=${src:-$HELPER_SHA}
+          [[ $src =~ ^[0-9a-f]{40}$ ]] || { echo "source must be a full 40-hex SHA" >&2; exit 1; }
+          git cat-file -e "$src^{commit}" || { echo "source commit is not in the fetched history" >&2; exit 1; }
+          VERSION="$(git show "$src:app/Cargo.toml" | awk -F '"' '/^version = / { print $2; exit }')"
+          MANIFEST_VERSION="$(git show "$src:.release-please-manifest.json" | awk -F '"' '/"app"/ { print $4; exit }')"
+          [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "source version is not X.Y.Z" >&2; exit 1; }
+          test "$MANIFEST_VERSION" = "$VERSION"
+          inject=none
+          if [ -n "${INPUT_INJECT:-}" ]; then
+            inject=$INPUT_INJECT
+          elif [[ $REF_NAME =~ --inject-([a-z-]+)$ ]]; then
+            inject=${BASH_REMATCH[1]}
+          fi
+          case "$inject" in none|bad-digest|drop-asset) ;; *) echo "unknown injection: $inject" >&2; exit 1 ;; esac
+          {
+            # The tag name is derived for labels only. No tag is read or created.
+            echo "tag=v$VERSION"
+            echo "version=$VERSION"
+            echo "source_sha=$src"
+            echo "helper_sha=$HELPER_SHA"
+            echo "inject=$inject"
+          } >> "$GITHUB_OUTPUT"
+          echo "source $src (version $VERSION), helper $HELPER_SHA, injection $inject" >> "$GITHUB_STEP_SUMMARY"
+
+  # Fault fixtures for the gate, the artifact fetcher and the verifier's early checks.
+  fixtures:
+    name: gate and verifier fixtures
+    needs: resolve
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+        with:
+          ref: ${{ needs.resolve.outputs.helper_sha }}
+          persist-credentials: false
+      - name: Confirm checkout is the helper commit
+        shell: bash
+        env:
+          HELPER_SHA: ${{ needs.resolve.outputs.helper_sha }}
+        run: test "$(git rev-parse HEAD)" = "$HELPER_SHA"
+      - run: scripts/test-release-gate.sh
+      - run: scripts/test-fetch-artifact.sh
+      - run: scripts/test-verify-appimage.sh
+
+  build-linux-x86_64:
+    name: build (x86_64-unknown-linux-gnu)
+    needs: resolve
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      artifact-digest: ${{ steps.upload.outputs.artifact-digest }}
+      toolchain: ${{ steps.record.outputs.toolchain }}
+      native-smoke: ${{ steps.record.outputs.native-smoke }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+        with:
+          ref: ${{ needs.resolve.outputs.source_sha }}
+          path: source
+          persist-credentials: false
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+        with:
+          ref: ${{ needs.resolve.outputs.helper_sha }}
+          path: helper
+          persist-credentials: false
+      - name: Confirm checkouts are the locked commits
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.resolve.outputs.source_sha }}
+          HELPER_SHA: ${{ needs.resolve.outputs.helper_sha }}
+        run: |
+          test "$(git -C source rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git -C helper rev-parse HEAD)" = "$HELPER_SHA"
+      - name: Install Linux GUI/audio build deps and verifier tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libx11-dev \
+            libxi-dev \
+            libxcursor-dev \
+            libxrandr-dev \
+            libxinerama-dev \
+            libgl1-mesa-dev \
+            libasound2-dev \
+            libudev-dev \
+            appstream \
+            desktop-file-utils \
+            squashfs-tools \
+            xvfb \
+            zsync \
+            file \
+            gnupg \
+            xauth \
+            python3 \
+            libxkbcommon0
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9  # v1
+        with:
+          toolchain: stable
+          targets: x86_64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae  # v2
+        with:
+          workspaces: source
+          key: rehearsal-x86_64-unknown-linux-gnu
+      # The source commit's committed Cargo.lock is the lock. Nothing here updates it.
+      - name: Check the committed lock is current
+        shell: bash
+        working-directory: source
+        run: cargo metadata --locked --format-version 1 >/dev/null
+      - name: Build
+        shell: bash
+        working-directory: source
+        run: cargo build --release --locked -p rustywx --target x86_64-unknown-linux-gnu
+      - name: Check the build left Cargo.lock unchanged
+        shell: bash
+        working-directory: source
+        run: git diff --exit-code -- Cargo.lock
+      - name: Package, sign with a throwaway key and verify natively
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+          SOURCE_ROOT: ${{ github.workspace }}/source
+        run: helper/scripts/release-package-linux.sh x86_64 x86_64-unknown-linux-gnu "$VERSION" "$GITHUB_WORKSPACE/out"
+      # Reached only if the step above succeeded, and that script fails unless
+      # verify-appimage.sh passed every check including the native xvfb launch.
+      - name: Record toolchain and native smoke outcome
+        id: record
+        shell: bash
+        working-directory: source
+        run: |
+          set -euo pipefail
+          {
+            echo "toolchain=$(rustc -Vv | tr '\n' ';')"
+            echo "native-smoke=pass"
+          } >> "$GITHUB_OUTPUT"
+      - name: Upload immutable artifact
+        id: upload
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6.0.0
+        with:
+          name: rehearsal-build-linux-x86_64-attempt-${{ github.run_attempt }}
+          path: out
+          if-no-files-found: error
+          retention-days: 7
+
+  build-linux-aarch64:
+    name: build (aarch64-unknown-linux-gnu)
+    needs: resolve
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 60
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      artifact-digest: ${{ steps.upload.outputs.artifact-digest }}
+      toolchain: ${{ steps.record.outputs.toolchain }}
+      native-smoke: ${{ steps.record.outputs.native-smoke }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+        with:
+          ref: ${{ needs.resolve.outputs.source_sha }}
+          path: source
+          persist-credentials: false
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+        with:
+          ref: ${{ needs.resolve.outputs.helper_sha }}
+          path: helper
+          persist-credentials: false
+      - name: Confirm checkouts are the locked commits
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.resolve.outputs.source_sha }}
+          HELPER_SHA: ${{ needs.resolve.outputs.helper_sha }}
+        run: |
+          test "$(git -C source rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git -C helper rev-parse HEAD)" = "$HELPER_SHA"
+      - name: Install Linux GUI/audio build deps and verifier tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libx11-dev \
+            libxi-dev \
+            libxcursor-dev \
+            libxrandr-dev \
+            libxinerama-dev \
+            libgl1-mesa-dev \
+            libasound2-dev \
+            libudev-dev \
+            appstream \
+            desktop-file-utils \
+            squashfs-tools \
+            xvfb \
+            zsync \
+            file \
+            gnupg \
+            xauth \
+            python3 \
+            libxkbcommon0
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9  # v1
+        with:
+          toolchain: stable
+          targets: aarch64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae  # v2
+        with:
+          workspaces: source
+          key: rehearsal-aarch64-unknown-linux-gnu
+      # The source commit's committed Cargo.lock is the lock. Nothing here updates it.
+      - name: Check the committed lock is current
+        shell: bash
+        working-directory: source
+        run: cargo metadata --locked --format-version 1 >/dev/null
+      - name: Build
+        shell: bash
+        working-directory: source
+        run: cargo build --release --locked -p rustywx --target aarch64-unknown-linux-gnu
+      - name: Check the build left Cargo.lock unchanged
+        shell: bash
+        working-directory: source
+        run: git diff --exit-code -- Cargo.lock
+      - name: Package, sign with a throwaway key and verify natively
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+          SOURCE_ROOT: ${{ github.workspace }}/source
+        run: helper/scripts/release-package-linux.sh aarch64 aarch64-unknown-linux-gnu "$VERSION" "$GITHUB_WORKSPACE/out"
+      # Reached only if the step above succeeded, and that script fails unless
+      # verify-appimage.sh passed every check including the native xvfb launch.
+      - name: Record toolchain and native smoke outcome
+        id: record
+        shell: bash
+        working-directory: source
+        run: |
+          set -euo pipefail
+          {
+            echo "toolchain=$(rustc -Vv | tr '\n' ';')"
+            echo "native-smoke=pass"
+          } >> "$GITHUB_OUTPUT"
+      - name: Upload immutable artifact
+        id: upload
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6.0.0
+        with:
+          name: rehearsal-build-linux-aarch64-attempt-${{ github.run_attempt }}
+          path: out
+          if-no-files-found: error
+          retention-days: 7
+
+  build-macos-aarch64:
+    name: build (aarch64-apple-darwin)
+    needs: resolve
+    runs-on: macos-15
+    timeout-minutes: 60
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      artifact-digest: ${{ steps.upload.outputs.artifact-digest }}
+      toolchain: ${{ steps.record.outputs.toolchain }}
+      archive-smoke: ${{ steps.archive.outputs.archive-smoke }}
+      launch-smoke: ${{ steps.launch.outputs.launch-smoke }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+        with:
+          ref: ${{ needs.resolve.outputs.source_sha }}
+          path: source
+          persist-credentials: false
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+        with:
+          ref: ${{ needs.resolve.outputs.helper_sha }}
+          path: helper
+          persist-credentials: false
+      - name: Confirm checkouts are the locked commits
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.resolve.outputs.source_sha }}
+          HELPER_SHA: ${{ needs.resolve.outputs.helper_sha }}
+        run: |
+          test "$(git -C source rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git -C helper rev-parse HEAD)" = "$HELPER_SHA"
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9  # v1
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae  # v2
+        with:
+          workspaces: source
+          key: rehearsal-aarch64-apple-darwin
+      # The source commit's committed Cargo.lock is the lock. Nothing here updates it.
+      - name: Check the committed lock is current
+        shell: bash
+        working-directory: source
+        run: cargo metadata --locked --format-version 1 >/dev/null
+      - name: Build
+        shell: bash
+        working-directory: source
+        run: cargo build --release --locked -p rustywx --target aarch64-apple-darwin
+      - name: Check the build left Cargo.lock unchanged
+        shell: bash
+        working-directory: source
+        run: git diff --exit-code -- Cargo.lock
+      - name: Package
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          STAGE="rustywx-${VERSION}-aarch64-apple-darwin"
+          mkdir -p "$STAGE" out
+          cp source/target/aarch64-apple-darwin/release/rustywx source/README.md source/LICENSE "$STAGE/"
+          cp -R source/app/assets "$STAGE/assets"
+          tar -czf "out/${STAGE}.tar.gz" "$STAGE"
+      - name: archive-smoke (unpack and check the executable format)
+        id: archive
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir smoke
+          tar -xzf "out/rustywx-${VERSION}-aarch64-apple-darwin.tar.gz" -C smoke
+          file "smoke/rustywx-${VERSION}-aarch64-apple-darwin/rustywx" | grep -F 'Mach-O 64-bit executable arm64'
+          echo "archive-smoke=pass" >> "$GITHUB_OUTPUT"
+      # Hosted macOS may have no graphics context, so a failed launch is
+      # evidence for the waiver decision, not a rehearsal gate result. The step
+      # therefore exits 0 on purpose (no continue-on-error): it records
+      # pass or fail as the launch-smoke job output, and gate.json carries it.
+      - name: launch-smoke (recorded, not gated here)
+        id: launch
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -uo pipefail
+          exe="smoke/rustywx-${VERSION}-aarch64-apple-darwin/rustywx"
+          "$exe" & pid=$!
+          sleep 10
+          if kill -0 "$pid" 2>/dev/null; then result=pass; kill "$pid" 2>/dev/null || true; else result=fail; fi
+          status=0
+          wait "$pid" || status=$?
+          echo "native launch exit status: $status"
+          echo "launch-smoke=$result" >> "$GITHUB_OUTPUT"
+          echo "native launch smoke: $result"
+      - name: Record toolchain
+        id: record
+        shell: bash
+        working-directory: source
+        run: echo "toolchain=$(rustc -Vv | tr '\n' ';')" >> "$GITHUB_OUTPUT"
+      - name: Upload immutable artifact
+        id: upload
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6.0.0
+        with:
+          name: rehearsal-build-macos-aarch64-attempt-${{ github.run_attempt }}
+          path: out
+          if-no-files-found: error
+          retention-days: 7
+
+  build-windows-x86_64:
+    name: build (x86_64-pc-windows-msvc)
+    needs: resolve
+    runs-on: windows-latest
+    timeout-minutes: 60
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      artifact-digest: ${{ steps.upload.outputs.artifact-digest }}
+      toolchain: ${{ steps.record.outputs.toolchain }}
+      archive-smoke: ${{ steps.archive.outputs.archive-smoke }}
+      launch-smoke: ${{ steps.launch.outputs.launch-smoke }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+        with:
+          ref: ${{ needs.resolve.outputs.source_sha }}
+          path: source
+          persist-credentials: false
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+        with:
+          ref: ${{ needs.resolve.outputs.helper_sha }}
+          path: helper
+          persist-credentials: false
+      - name: Confirm checkouts are the locked commits
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.resolve.outputs.source_sha }}
+          HELPER_SHA: ${{ needs.resolve.outputs.helper_sha }}
+        run: |
+          test "$(git -C source rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git -C helper rev-parse HEAD)" = "$HELPER_SHA"
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9  # v1
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae  # v2
+        with:
+          workspaces: source
+          key: rehearsal-x86_64-pc-windows-msvc
+      # The source commit's committed Cargo.lock is the lock. Nothing here updates it.
+      - name: Check the committed lock is current
+        shell: bash
+        working-directory: source
+        run: cargo metadata --locked --format-version 1 >/dev/null
+      - name: Build
+        shell: bash
+        working-directory: source
+        run: cargo build --release --locked -p rustywx --target x86_64-pc-windows-msvc
+      - name: Check the build left Cargo.lock unchanged
+        shell: bash
+        working-directory: source
+        run: git diff --exit-code -- Cargo.lock
+      - name: Package
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $STAGE = "rustywx-$env:VERSION-x86_64-pc-windows-msvc"
+          New-Item -ItemType Directory -Path $STAGE, out | Out-Null
+          Copy-Item "source/target/x86_64-pc-windows-msvc/release/rustywx.exe" -Destination $STAGE
+          Copy-Item source/README.md,source/LICENSE -Destination $STAGE
+          Copy-Item -Recurse source/app/assets "$STAGE/assets"
+          Compress-Archive -Path $STAGE -DestinationPath "out/$STAGE.zip"
+      - name: archive-smoke (unpack and check the executable format)
+        id: archive
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Expand-Archive "out/rustywx-$env:VERSION-x86_64-pc-windows-msvc.zip" -DestinationPath smoke
+          $exe = "smoke/rustywx-$env:VERSION-x86_64-pc-windows-msvc/rustywx.exe"
+          $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $exe).Path)
+          if ($bytes.Length -lt 64 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) { throw 'invalid DOS header' }
+          $offset = [BitConverter]::ToUInt32($bytes, 60)
+          if ($offset -gt $bytes.Length - 6 -or [BitConverter]::ToUInt32($bytes, $offset) -ne 0x4550 -or [BitConverter]::ToUInt16($bytes, $offset + 4) -ne 0x8664) { throw 'invalid x64 PE header' }
+          "archive-smoke=pass" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+      # Hosted Windows may lack an OpenGL context, so a failed launch is
+      # evidence for the waiver decision, not a rehearsal gate result. The step
+      # therefore exits 0 on purpose (no continue-on-error): it records
+      # pass or fail as the launch-smoke job output, and gate.json carries it.
+      - name: launch-smoke (recorded, not gated here)
+        id: launch
+        shell: bash
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -uo pipefail
+          exe="smoke/rustywx-${VERSION}-x86_64-pc-windows-msvc/rustywx.exe"
+          "$exe" & pid=$!
+          sleep 10
+          if kill -0 "$pid" 2>/dev/null; then result=pass; else result=fail; fi
+          kill "$pid" 2>/dev/null || true
+          status=0
+          wait "$pid" || status=$?
+          echo "native launch exit status: $status"
+          echo "launch-smoke=$result" >> "$GITHUB_OUTPUT"
+          echo "native launch smoke: $result"
+      - name: Record toolchain
+        id: record
+        shell: bash
+        working-directory: source
+        run: echo "toolchain=$(rustc -Vv | tr '\n' ';')" >> "$GITHUB_OUTPUT"
+      - name: Upload immutable artifact
+        id: upload
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6.0.0
+        with:
+          name: rehearsal-build-windows-x86_64-attempt-${{ github.run_attempt }}
+          path: out
+          if-no-files-found: error
+          retention-days: 7
+
+  gate:
+    name: release gate
+    if: ${{ always() }}
+    needs:
+      - resolve
+      - fixtures
+      - build-linux-x86_64
+      - build-linux-aarch64
+      - build-macos-aarch64
+      - build-windows-x86_64
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read   # read-only: artifact metadata and ZIP download for this run
+    outputs:
+      pass: ${{ steps.record.outputs.pass }}
+      reason: ${{ steps.record.outputs.reason }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+        with:
+          ref: ${{ needs.resolve.outputs.helper_sha || github.sha }}
+          persist-credentials: false
+      - name: Record needs
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          mkdir -p artifacts provenance
+          printf '%s' "$NEEDS_JSON" > needs.json
+      # Deliberate fault: flip one hex digit of one upload digest, so the raw
+      # ZIP hash cannot match. Only runs when the rehearsal asks for it.
+      - name: Inject bad digest
+        if: ${{ needs.resolve.outputs.inject == 'bad-digest' }}
+        run: |
+          jq -c '.["build-macos-aarch64"].outputs["artifact-digest"] |= (if startswith("0") then "1" + .[1:] else "0" + .[1:] end)' needs.json > needs.tmp
+          mv needs.tmp needs.json
+      # Reruns must rerun all jobs; artifacts from earlier attempts are rejected.
+      # Download by artifact ID, never by name. The raw ZIP is hashed against
+      # the digest this run's upload step reported before anything is unpacked.
+      - name: Fetch and authenticate artifacts
+        id: fetch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HELPER_SHA: ${{ needs.resolve.outputs.helper_sha }}
+        run: |
+          set -uo pipefail
+          for job in build-linux-x86_64 build-linux-aarch64 build-macos-aarch64 build-windows-x86_64; do
+            [ "$(jq -r --arg j "$job" '.[$j].result // ""' needs.json)" = success ] || continue
+            id=$(jq -r --arg j "$job" '.[$j].outputs["artifact-id"] // ""' needs.json)
+            digest=$(jq -r --arg j "$job" '.[$j].outputs["artifact-digest"] // ""' needs.json)
+            if ! out=$(scripts/fetch-artifact.sh --repo "$REPO" --run-id "$GITHUB_RUN_ID" --id "$id" \
+                 --name "rehearsal-${job}-attempt-${GITHUB_RUN_ATTEMPT}" --digest "$digest" --head-sha "$HELPER_SHA" \
+                 --dest "artifacts/$job" --provenance "provenance/$job.json" 2>&1); then
+              printf '%s: %s\n' "$job" "$out" | tee fetch-error.txt >&2
+              exit 1
+            fi
+            echo "$out"
+          done
+      # Deliberate fault: remove one asset after it was authenticated.
+      - name: Inject dropped asset
+        if: ${{ needs.resolve.outputs.inject == 'drop-asset' }}
+        run: rm -v artifacts/build-windows-x86_64/*.zip
+      - name: Gate
+        id: gate
+        if: ${{ !cancelled() && steps.fetch.outcome == 'success' }}
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          SOURCE_SHA: ${{ needs.resolve.outputs.source_sha }}
+          HELPER_SHA: ${{ needs.resolve.outputs.helper_sha }}
+        run: |
+          scripts/release-gate.sh --mode rehearsal-signed --version "$VERSION" --tag "$TAG" \
+            --source-sha "$SOURCE_SHA" --helper-sha "$HELPER_SHA" --needs needs.json \
+            --artifacts artifacts --provenance provenance \
+            --manifest .github/release/manifest.rehearsal-signed.txt --out gate.json \
+            --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"
+      # Always leave a gate record, even if an earlier step failed, so a red
+      # gate is explained rather than merely absent.
+      - name: Record gate result
+        id: record
+        if: ${{ always() }}
+        run: |
+          if [ ! -f gate.json ]; then
+            reason='gate did not run to completion (an earlier step failed)'
+            if [ -f fetch-error.txt ]; then reason="artifact fetch failed: $(head -c 400 fetch-error.txt | tr '\n' ' ')"; fi
+            jq -n --arg r "$reason" '{pass: false, reason: $r}' > gate.json
+          fi
+          pass=$(jq -r '.pass' gate.json)
+          reason=$(jq -r '.reason' gate.json | head -c 400 | tr '\n' ' ')
+          { echo "pass=$pass"; echo "reason=$reason"; } >> "$GITHUB_OUTPUT"
+          { echo '### Release rehearsal gate'; echo '```json'; cat gate.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$(jq '.launch_smoke_failures | length' gate.json 2>/dev/null || echo 0)" != 0 ]; then
+            echo "::warning::native launch smoke failed on: $(jq -r '.launch_smoke_failures | join(", ")' gate.json). Needs a real pass or an approved waiver before enabling writers."
+          fi
+      - name: Upload gate record
+        if: ${{ always() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6.0.0
+        with:
+          name: rehearsal-gate-attempt-${{ github.run_attempt }}
+          path: gate.json
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Require a passing gate record
+        if: ${{ always() }}
+        run: |
+          jq -e '.pass == true' gate.json >/dev/null || { echo "::error::release gate FAILED: $(jq -r '.reason' gate.json)"; exit 1; }
+
+  # Only for a deliberate injection: proves the gate went red for the expected
+  # reason. The gate job itself is expected to be red in that run.
+  assert-fault:
+    name: assert injected fault was caught
+    needs: [resolve, gate]
+    if: ${{ always() && needs.resolve.result == 'success' && needs.resolve.outputs.inject != 'none' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check the gate rejected the fault
+        env:
+          INJECT: ${{ needs.resolve.outputs.inject }}
+          GATE_RESULT: ${{ needs.gate.result }}
+          GATE_PASS: ${{ needs.gate.outputs.pass }}
+          GATE_REASON: ${{ needs.gate.outputs.reason }}
+        run: |
+          case "$INJECT" in
+            bad-digest) want='raw ZIP sha256' ;;
+            drop-asset) want='missing rustywx-' ;;
+            *) echo "unknown injection $INJECT" >&2; exit 1 ;;
+          esac
+          [ "$GATE_RESULT" = failure ] || { echo "gate job result was $GATE_RESULT, expected failure" >&2; exit 1; }
+          [ "$GATE_PASS" = false ] || { echo "gate recorded pass=$GATE_PASS" >&2; exit 1; }
+          case "$GATE_REASON" in *"$want"*) echo "caught as expected: $GATE_REASON" ;; *) echo "wrong reason: $GATE_REASON (wanted '$want')" >&2; exit 1 ;; esac
