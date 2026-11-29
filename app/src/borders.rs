@@ -7,6 +7,7 @@
 //! a response arrives.
 
 use crate::geo;
+use crate::net_port::{NetPoll, NetPort, PlyNet};
 use anyhow::{Result, anyhow};
 use ply_engine::prelude::Storage;
 use serde_json::Value;
@@ -34,10 +35,13 @@ const STORAGE_KEY: &str = "state_borders_v8";
 /// Fire all three border-fetch requests via Ply `net`. Idempotent — won't
 /// re-fire if a request with the same ID already exists.
 pub fn fire_fetch_all() {
-    use ply_engine::prelude::net;
-    net::get(NET_ID_STATES, STATES_URL, |c| c);
-    net::get(NET_ID_COAST, COAST_URL, |c| c);
-    net::get(NET_ID_COUNTRY, COUNTRY_LINES_URL, |c| c);
+    fire_fetch_all_with(&mut PlyNet);
+}
+
+pub fn fire_fetch_all_with(net: &mut impl NetPort) {
+    net.get(NET_ID_STATES, STATES_URL, &[]);
+    net.get(NET_ID_COAST, COAST_URL, &[]);
+    net.get(NET_ID_COUNTRY, COUNTRY_LINES_URL, &[]);
 }
 
 /// Check whether all three border requests have completed and, if so,
@@ -77,21 +81,46 @@ pub fn poll_and_merge() -> Option<Result<Vec<Ring>>> {
 /// Poll all border responses and return their owned bodies without parsing.
 /// Copying the response is short; JSON parsing belongs on the parse worker.
 pub fn poll_raw() -> Option<Result<(String, String, String)>> {
-    use ply_engine::prelude::net;
+    poll_raw_with(&mut PlyNet)
+}
 
-    let states = net::request(NET_ID_STATES)?.response()?;
-    let coast = net::request(NET_ID_COAST)?.response()?;
-    let country = net::request(NET_ID_COUNTRY)?.response()?;
+pub fn poll_raw_with(net: &mut impl NetPort) -> Option<Result<(String, String, String)>> {
+    let done = |poll| match poll {
+        NetPoll::Done(result) => Some(result),
+        NetPoll::Pending | NetPoll::Missing => None,
+    };
+    let states = done(net.poll(NET_ID_STATES))?;
+    let coast = done(net.poll(NET_ID_COAST))?;
+    let country = done(net.poll(NET_ID_COUNTRY))?;
     Some(match (states, coast, country) {
         (Ok(states), Ok(coast), Ok(country)) => Ok((
-            states.text().to_owned(),
-            coast.text().to_owned(),
-            country.text().to_owned(),
+            String::from_utf8_lossy(&states).into_owned(),
+            String::from_utf8_lossy(&coast).into_owned(),
+            String::from_utf8_lossy(&country).into_owned(),
         )),
         (Err(e), _, _) => Err(anyhow!("fetching states: {e}")),
         (_, Err(e), _) => Err(anyhow!("fetching coastlines: {e}")),
         (_, _, Err(e)) => Err(anyhow!("fetching country lines: {e}")),
     })
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+    use crate::net_port::FakeNet;
+
+    #[test]
+    fn refetch_cancels_all_cached_responses() {
+        let mut net = FakeNet::default();
+        fire_fetch_all_with(&mut net);
+        for id in [NET_ID_STATES, NET_ID_COAST, NET_ID_COUNTRY] {
+            net.respond(id, NetPoll::Done(Ok(b"old".to_vec())));
+        }
+        fire_fetch_all_with(&mut net);
+        assert_eq!(net.cancelled, [NET_ID_STATES, NET_ID_COAST, NET_ID_COUNTRY]);
+        assert!(net.ignored.is_empty());
+        assert!(poll_raw_with(&mut net).is_none());
+    }
 }
 
 /// Parse and merge the three owned network payloads. Intended for the

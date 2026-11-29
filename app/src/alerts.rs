@@ -7,6 +7,7 @@
 
 use crate::borders::Ring;
 use crate::geo::{self, RadarSite};
+use crate::net_port::{NetPoll, NetPort, PlyNet};
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -40,11 +41,18 @@ pub struct Alert {
 
 /// Fire the NWS alerts fetch via Ply `net`. Idempotent.
 pub fn fire_fetch() {
-    use ply_engine::prelude::net;
-    net::get(NET_ID, NWS_ALERTS_URL, |c| {
-        c.header("User-Agent", USER_AGENT)
-            .header("Accept", "application/geo+json")
-    });
+    fire_fetch_with(&mut PlyNet);
+}
+
+pub fn fire_fetch_with(net: &mut impl NetPort) {
+    net.get(
+        NET_ID,
+        NWS_ALERTS_URL,
+        &[
+            ("User-Agent", USER_AGENT),
+            ("Accept", "application/geo+json"),
+        ],
+    );
 }
 
 /// Poll for the alerts response. Returns `Some(Ok(alerts))` when done,
@@ -63,12 +71,15 @@ pub fn poll_response() -> Option<Result<Vec<Alert>>> {
 
 /// Poll the response and copy its body without parsing it on the UI thread.
 pub fn poll_raw() -> Option<Result<String>> {
-    use ply_engine::prelude::net;
-    let response = net::request(NET_ID)?.response()?;
-    Some(match response {
-        Ok(response) => Ok(response.text().to_owned()),
-        Err(e) => Err(anyhow!("fetching NWS alerts: {e}")),
-    })
+    poll_raw_with(&mut PlyNet)
+}
+
+pub fn poll_raw_with(net: &mut impl NetPort) -> Option<Result<String>> {
+    match net.poll(NET_ID) {
+        NetPoll::Pending | NetPoll::Missing => None,
+        NetPoll::Done(Ok(body)) => Some(Ok(String::from_utf8_lossy(&body).into_owned())),
+        NetPoll::Done(Err(e)) => Some(Err(anyhow!("fetching NWS alerts: {e}"))),
+    }
 }
 
 /// Parse a GeoJSON FeatureCollection of NWS alerts, filtering to warnings and

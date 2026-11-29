@@ -482,6 +482,14 @@ impl AdeckFetcher {
         }
     }
 
+    /// Generation of the slot currently in the parse queue, if any.
+    pub fn parsing_generation(&self) -> Option<u64> {
+        self.slots.values().find_map(|s| match s.phase {
+            Phase::Parsing { generation, .. } => Some(generation),
+            _ => None,
+        })
+    }
+
     pub fn owns_generation(&self, generation: u64) -> bool {
         self.slots
             .values()

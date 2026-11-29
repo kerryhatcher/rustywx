@@ -9,7 +9,7 @@ use ply_engine::render_commands::{RenderCommand, RenderCommandConfig};
 use rustywx::alerts;
 use rustywx::background_work::{
     BackgroundWorkers, ImageDecodeRequest, ImageSubmitError, OrderedImageResults, OwnedQcConfig,
-    ParsePayload, ParseRequest, ParsedData, RasterRequest, raster_result_is_current,
+    ParsedData, RasterRequest, raster_result_is_current,
 };
 use rustywx::borders;
 use rustywx::cache::Cache;
@@ -910,10 +910,8 @@ async fn main() {
 
     // CPU pipeline bookkeeping stays outside AppState because it contains no
     // drawable/UI state. Generations are never reused during this process.
-    let mut next_generation = 1_u64;
-    let mut borders_parse_generation = None;
-    let mut alerts_parse_generation = None;
-    let mut nhc_parse_generation = None;
+    let mut parse_frame = rustywx::parse_frame::ParseFrame::new();
+    let mut raster_next_generation = 1_u64;
     let mut raster_generation = 0_u64;
     let mut raster_in_flight = false;
     let mut nhc_image_generation = 0_u64;
@@ -1166,7 +1164,8 @@ async fn main() {
 
         // ── Apply completed background parses ────────────────────
         let parse_drain_cutoff = std::time::Instant::now();
-        while let Some(parsed) = background.poll_parse() {
+        let drained = parse_frame.drain(&mut background);
+        for parsed in drained.results {
             let age_ms = parsed.submitted_at.elapsed().as_millis();
             eprintln!(
                 "startup phase=parse_result generation={} elapsed_ms={} result_age_ms={age_ms}",
@@ -1174,10 +1173,7 @@ async fn main() {
                 parsed.elapsed.as_millis()
             );
             match parsed.result {
-                Ok(ParsedData::Borders(rings))
-                    if borders_parse_generation == Some(parsed.generation) =>
-                {
-                    borders_parse_generation = None;
+                Ok(ParsedData::Borders(rings)) if parse_frame.claim_borders(parsed.generation) => {
                     borders::save_cached(&state.cache.storage(), &rings);
                     eprintln!(
                         "startup phase=borders_cache_save generation={} rings={} elapsed_ms={}",
@@ -1189,9 +1185,8 @@ async fn main() {
                     state.borders_loaded = true;
                 }
                 Ok(ParsedData::Alerts(alerts_list))
-                    if alerts_parse_generation == Some(parsed.generation) =>
+                    if parse_frame.claim_alerts(parsed.generation) =>
                 {
-                    alerts_parse_generation = None;
                     eprintln!(
                         "startup phase=alerts_parse_applied generation={} alerts={} elapsed_ms={}",
                         parsed.generation,
@@ -1202,9 +1197,8 @@ async fn main() {
                     state.alerts_loaded = true;
                 }
                 Ok(ParsedData::NhcMetadata(metadata))
-                    if nhc_parse_generation == Some(parsed.generation) =>
+                    if parse_frame.claim_nhc(parsed.generation) =>
                 {
-                    nhc_parse_generation = None;
                     eprintln!(
                         "startup phase=nhc_metadata_parse generation={} storms={} elapsed_ms={}",
                         parsed.generation,
@@ -1294,17 +1288,11 @@ async fn main() {
                     }
                 }
                 Err(error) => {
-                    let current = borders_parse_generation == Some(parsed.generation)
-                        || alerts_parse_generation == Some(parsed.generation)
-                        || nhc_parse_generation == Some(parsed.generation);
-                    if borders_parse_generation == Some(parsed.generation) {
-                        borders_parse_generation = None;
-                    }
-                    if alerts_parse_generation == Some(parsed.generation) {
-                        alerts_parse_generation = None;
-                    }
-                    if nhc_parse_generation == Some(parsed.generation) {
-                        nhc_parse_generation = None;
+                    let borders_current = parse_frame.claim_borders(parsed.generation);
+                    let alerts_current = parse_frame.claim_alerts(parsed.generation);
+                    let nhc_current = parse_frame.claim_nhc(parsed.generation);
+                    let current = borders_current || alerts_current || nhc_current;
+                    if nhc_current {
                         state.nhc_fetch.reject_metadata(error.clone());
                     }
                     if current {
@@ -1323,154 +1311,71 @@ async fn main() {
             }
         }
 
-        // ── Fire border fetch if not yet started and no cache ─────
-        if !state.borders_loaded && !state.borders_fetch_fired && borders_parse_generation.is_none()
+        // ── Parse worker supervision: restart / terminal (step 3) ────
         {
-            borders::fire_fetch_all();
-            state.borders_fetch_fired = true;
+            let now_inst = std::time::Instant::now();
+            let fx = parse_frame.supervise(
+                drained.disconnected,
+                &mut background,
+                &mut state.adeck_fetch,
+                &mut ply_net,
+                &mut state.nhc_fetch,
+                &mut state.borders_fetch_fired,
+                &mut state.alerts_fetch_fired,
+                &mut state.nhc_fetch_fired,
+                now_inst,
+                now,
+            );
+            apply_frame_effects(&mut state, now, fx);
+        }
+        // Read once for every consumer this frame (steps 4-5).
+        let parse_avail = parse_frame.availability(&background);
+
+        // ── Borders: poll, park, admit, fire ──────────────────────────
+        {
+            let fx = parse_frame.borders_step(
+                &background,
+                &mut ply_net,
+                state.borders_loaded,
+                &mut state.borders_fetch_fired,
+                parse_avail,
+                std::time::Instant::now(),
+            );
+            apply_frame_effects(&mut state, now, fx);
         }
 
-        // ── Hand border response bodies to the parse worker ───────
-        if state.borders_fetch_fired
-            && !state.borders_loaded
-            && let Some(result) = borders::poll_raw()
+        // ── Alerts: poll, park, admit, fire ───────────────────────────
         {
+            let fx = parse_frame.alerts_step(
+                &background,
+                &mut ply_net,
+                state.alerts_loaded,
+                &mut state.alerts_fetch_fired,
+                &mut state.last_alert_poll,
+                parse_avail,
+                std::time::Instant::now(),
+                now,
+            );
+            apply_frame_effects(&mut state, now, fx);
+        }
+
+        // ── NHC: poll state machine, park metadata, admit, fire ───────
+        let (nhc_fx, nhc_result) = parse_frame.nhc_step(
+            &background,
+            &mut state.nhc_fetch,
+            &mut ply_net,
+            state.nhc_bundle.is_some(),
+            &mut state.nhc_fetch_fired,
+            &mut state.nhc_last_poll,
+            state.settings.nhc_refresh_secs as f64,
+            parse_avail,
+            std::time::Instant::now(),
+            now,
+        );
+        apply_frame_effects(&mut state, now, nhc_fx);
+        if let Some(result) = nhc_result {
             match result {
-                Ok((states, coast, country)) => {
-                    let payload_bytes = states.len() + coast.len() + country.len();
-                    let generation = next_generation;
-                    let request = ParseRequest {
-                        generation,
-                        payload: ParsePayload::Borders {
-                            states,
-                            coast,
-                            country,
-                        },
-                        submitted_at: std::time::Instant::now(),
-                    };
-                    if background.submit_parse(request).is_ok() {
-                        next_generation += 1;
-                        borders_parse_generation = Some(generation);
-                        state.borders_fetch_fired = false;
-                        eprintln!(
-                            "startup phase=borders_response generation={generation} payload_bytes={payload_bytes} elapsed_ms={}",
-                            startup_started.elapsed().as_millis()
-                        );
-                    } else {
-                        state.borders_fetch_fired = false;
-                        eprintln!(
-                            "Warning: startup phase=borders_parse_queue_full generation={generation} payload_bytes={payload_bytes} retry=true"
-                        );
-                    }
-                }
-                Err(e) => {
-                    state.borders_fetch_fired = false;
-                    eprintln!("Warning: border fetch failed: {e}");
-                    show_toast(&mut state, now, toast_widget::ErrorKind::Network);
-                }
-            }
-        }
-
-        // ── Fire alerts fetch if not yet started ──────────────────
-        if !state.alerts_fetch_fired
-            && alerts_parse_generation.is_none()
-            && (!state.alerts_loaded
-                || now - state.last_alert_poll > alerts::POLL_INTERVAL.as_secs() as f64)
-        {
-            alerts::fire_fetch();
-            state.alerts_fetch_fired = true;
-            state.last_alert_poll = now;
-        }
-
-        // ── Hand alerts response body to the parse worker ─────────
-        if state.alerts_fetch_fired
-            && let Some(result) = alerts::poll_raw()
-        {
-            match result {
-                Ok(body) => {
-                    let payload_bytes = body.len();
-                    let generation = next_generation;
-                    if background
-                        .submit_parse(ParseRequest {
-                            generation,
-                            payload: ParsePayload::Alerts(body),
-                            submitted_at: std::time::Instant::now(),
-                        })
-                        .is_ok()
-                    {
-                        next_generation += 1;
-                        alerts_parse_generation = Some(generation);
-                        state.alerts_fetch_fired = false;
-                        eprintln!(
-                            "startup phase=alerts_response generation={generation} payload_bytes={payload_bytes} elapsed_ms={}",
-                            startup_started.elapsed().as_millis()
-                        );
-                    } else {
-                        state.alerts_fetch_fired = false;
-                        eprintln!(
-                            "Warning: startup phase=alerts_parse_queue_full generation={generation} payload_bytes={payload_bytes} retry=true"
-                        );
-                    }
-                }
-                Err(e) => {
-                    state.alerts_fetch_fired = false;
-                    eprintln!("Warning: alert fetch failed: {e}");
-                    show_toast(&mut state, now, toast_widget::ErrorKind::Network);
-                }
-            }
-        }
-
-        // ── Fire NHC fetch if not yet started or refresh interval elapsed ─
-        if !state.nhc_fetch_fired
-            && (state.nhc_bundle.is_none()
-                || now - state.nhc_last_poll > state.settings.nhc_refresh_secs as f64)
-        {
-            state.nhc_fetch.start();
-            state.nhc_fetch_fired = true;
-            state.nhc_last_poll = now;
-        }
-
-        // ── Poll NHC fetch state machine ──────────────────────────
-        if state.nhc_fetch_fired
-            && let Some(result) = state.nhc_fetch.poll()
-        {
-            if result.as_ref().is_err() || result.as_ref().is_ok_and(|poll| poll.is_terminal()) {
-                state.nhc_fetch_fired = false;
-            }
-            match result {
-                Ok(nhc::NhcPoll::Metadata(bodies)) => {
-                    let payload_bytes = bodies.storms.len()
-                        + bodies.gis_cone.as_ref().map_or(0, String::len)
-                        + bodies.gis_track.as_ref().map_or(0, String::len)
-                        + bodies.gis_points.as_ref().map_or(0, String::len)
-                        + bodies.gis_ww.as_ref().map_or(0, String::len);
-                    let generation = next_generation;
-                    if background
-                        .submit_parse(ParseRequest {
-                            generation,
-                            payload: ParsePayload::NhcMetadata {
-                                storms: bodies.storms,
-                                gis_cone: bodies.gis_cone,
-                                gis_track: bodies.gis_track,
-                                gis_points: bodies.gis_points,
-                                gis_ww: bodies.gis_ww,
-                            },
-                            submitted_at: std::time::Instant::now(),
-                        })
-                        .is_ok()
-                    {
-                        next_generation += 1;
-                        nhc_parse_generation = Some(generation);
-                        eprintln!(
-                            "startup phase=nhc_metadata_response generation={generation} payload_bytes={payload_bytes} elapsed_ms={}",
-                            startup_started.elapsed().as_millis()
-                        );
-                    } else {
-                        state
-                            .nhc_fetch
-                            .reject_metadata("metadata parse queue is full".to_owned());
-                    }
-                }
+                Ok(nhc::NhcPoll::Metadata(_)) => {}
                 Ok(nhc::NhcPoll::Complete(mut bundle)) => {
                     // Queue owned bytes; decode happens off-thread and uploads
                     // are deterministically limited to one per frame below.
@@ -1578,47 +1483,16 @@ async fn main() {
                 .unwrap_or_default();
             state.model_guidance.retain_active(&active);
             // Only expire parses whose deadline passed before the drain.
-            if state
-                .adeck_fetch
-                .tick_after_parse_drain(&active, &mut ply_net, parse_drain_cutoff)
-                .show_toast
-            {
-                show_toast(&mut state, now, toast_widget::ErrorKind::Network);
-            }
-            // The shared parse queue has only QUEUE_CAPACITY slots, and the
-            // NHC metadata, alerts, and borders jobs that pre-date this
-            // feature also submit to it (S2), so this still checks capacity
-            // here. The "at most one a-deck parse job in flight" cap itself
-            // now lives inside take_parse_job (review N4) rather than only
-            // here, so a-decks from 4+ active storms can't grab every free
-            // slot and starve those other jobs even if this outer check were
-            // ever removed.
-            if background.parse_queue_has_capacity() {
-                let generation = next_generation;
-                if let Some((storm_id, gz)) = state.adeck_fetch.take_parse_job(generation) {
-                    next_generation += 1;
-                    let payload_bytes = gz.len();
-                    let request = ParseRequest {
-                        generation,
-                        payload: ParsePayload::ADeck {
-                            storm_id: storm_id.clone(),
-                            gz,
-                        },
-                        submitted_at: std::time::Instant::now(),
-                    };
-                    if background.submit_parse(request).is_ok() {
-                        eprintln!(
-                            "startup phase=adeck_response generation={generation} storm={storm_id} payload_bytes={payload_bytes}"
-                        );
-                    } else if state
-                        .adeck_fetch
-                        .parse_finished(generation, rustywx::adeck_fetch::ParseResult::Failed)
-                        .is_some_and(|o| o.show_toast)
-                    {
-                        show_toast(&mut state, now, toast_widget::ErrorKind::Network);
-                    }
-                }
-            }
+            let fx = parse_frame.adeck_step(
+                &background,
+                &mut state.adeck_fetch,
+                &mut ply_net,
+                &active,
+                parse_drain_cutoff,
+                parse_avail,
+                std::time::Instant::now(),
+            );
+            apply_frame_effects(&mut state, now, fx);
         } else if state.adeck_fetch.is_active() {
             state.adeck_fetch.disable(&mut ply_net);
         }
@@ -1772,7 +1646,7 @@ async fn main() {
             } else {
                 None
             };
-            let generation = next_generation;
+            let generation = raster_next_generation;
             let request = RasterRequest {
                 generation,
                 site: site.id.to_owned(),
@@ -1801,7 +1675,7 @@ async fn main() {
                 submitted_at: std::time::Instant::now(),
             };
             if background.submit_raster(request).is_ok() {
-                next_generation += 1;
+                raster_next_generation += 1;
                 raster_generation = generation;
                 raster_in_flight = true;
                 state.needs_reraster = false;
@@ -4642,6 +4516,21 @@ fn select_tilt(state: &mut AppState, index: usize) {
 /// Surface a short, friendly error banner (Stage 7 error recovery). The raw
 /// error detail stays in the `eprintln!` log at the call site — only the
 /// canned [`toast_widget::friendly_message`] text reaches the user.
+fn apply_frame_effects(
+    state: &mut AppState,
+    now: f64,
+    effects: Vec<rustywx::parse_frame::FrameEffect>,
+) {
+    for effect in effects {
+        match effect {
+            rustywx::parse_frame::FrameEffect::Log(line) => eprintln!("{line}"),
+            rustywx::parse_frame::FrameEffect::Toast => {
+                show_toast(state, now, toast_widget::ErrorKind::Network)
+            }
+        }
+    }
+}
+
 fn show_toast(state: &mut AppState, now: f64, kind: toast_widget::ErrorKind) {
     state.toast = Some(toast_widget::Toast::new(
         toast_widget::friendly_message(kind),

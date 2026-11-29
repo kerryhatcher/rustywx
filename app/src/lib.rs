@@ -23,6 +23,7 @@ pub mod model;
 pub mod net_port;
 pub mod nhc;
 pub mod nonmet;
+pub mod parse_frame;
 pub mod rle;
 pub mod scope;
 pub mod settings;

@@ -85,6 +85,10 @@ impl Default for ParseSupervisor {
 }
 
 impl ParseSupervisor {
+    pub fn health(&self) -> ParseWorkerHealth {
+        self.health
+    }
+
     pub fn on_disconnected(&mut self, _now: Instant) -> Option<ClosureEdge> {
         if self.episode_open || self.health == ParseWorkerHealth::Failed {
             return None;
