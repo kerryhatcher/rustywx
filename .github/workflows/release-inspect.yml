@@ -1,0 +1,127 @@
+# READ-ONLY inspection for issue #41. This workflow can write nothing: every job
+# has `contents: read`, no secrets, no environments and no write scope, and the
+# scripts it calls make only GET requests. It is NOT wired to release-please.yml
+# and replaces nothing. The legacy upload/publish path in release-please.yml
+# (including its tag_name workflow_dispatch) stays exactly as it was; this
+# workflow never dispatches, reruns or modifies it. Staging, promotion and
+# registry publication are not implemented here; they wait on the owner
+# decisions listed in docs/release-production.md.
+#
+# Trigger: workflow_dispatch only, from main only, with explicit immutable inputs
+# (full 40-hex SHAs and the draft release ID). No push, pull_request or
+# workflow_run trigger, so no untrusted ref can start it.
+name: release-inspect
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag vX.Y.Z of an existing DRAFT release
+        required: true
+        type: string
+      release_id:
+        description: Numeric ID of that draft release
+        required: true
+        type: string
+      source_sha:
+        description: Full 40-hex commit the tag points at (what is built and released)
+        required: true
+        type: string
+      helper_sha:
+        description: Full 40-hex commit that supplies this workflow and scripts (must equal the dispatching commit)
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  guard:
+    name: guard (main only, explicit inputs)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Require main and well-formed immutable inputs
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_RELEASE_ID: ${{ inputs.release_id }}
+          INPUT_SOURCE_SHA: ${{ inputs.source_sha }}
+          INPUT_HELPER_SHA: ${{ inputs.helper_sha }}
+        run: |
+          set -uo pipefail
+          [[ $GITHUB_REF == refs/heads/main ]] || { echo "::error::release-production runs only from refs/heads/main (got $GITHUB_REF)"; exit 1; }
+          [[ $GITHUB_EVENT_NAME == workflow_dispatch ]] || { echo '::error::not a workflow_dispatch run'; exit 1; }
+          [[ $INPUT_TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo '::error::tag must be vX.Y.Z'; exit 1; }
+          [[ $INPUT_RELEASE_ID =~ ^[1-9][0-9]*$ ]] || { echo '::error::release_id must be numeric'; exit 1; }
+          [[ $INPUT_SOURCE_SHA =~ ^[0-9a-f]{40}$ ]] || { echo '::error::source_sha must be 40 lowercase hex characters'; exit 1; }
+          [[ $INPUT_HELPER_SHA =~ ^[0-9a-f]{40}$ ]] || { echo '::error::helper_sha must be 40 lowercase hex characters'; exit 1; }
+          [[ $INPUT_HELPER_SHA == "$GITHUB_SHA" ]] || { echo '::error::helper_sha must equal the dispatching commit'; exit 1; }
+
+  # Live settings fail closed: environments, reviewers, main-only branch policy
+  # and the fingerprint variable are read through the API. Expected to fail until
+  # the owner creates them (docs/release-production.md). A missing or unreadable setting is a
+  # failure, never a pass. (Whether GITHUB_TOKEN may read these endpoints is
+  # unconfirmed; if it cannot, this job fails, which is the safe outcome.)
+  preflight:
+    name: settings preflight (read-only)
+    needs: guard
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+        with:
+          ref: ${{ inputs.helper_sha }}
+          persist-credentials: false
+      - name: Verify helper checkout
+        env:
+          HELPER_SHA: ${{ inputs.helper_sha }}
+        run: test "$(git rev-parse HEAD)" = "$HELPER_SHA"
+      - name: Preflight live settings
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: scripts/release-preflight.sh --repo "$REPO" --out preflight.json
+      - name: Summary
+        if: ${{ always() }}
+        run: |
+          if [ -f preflight.json ]; then { echo '### Settings preflight'; echo '```json'; cat preflight.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"; fi
+
+  # Bind one explicit, immutable candidate: exactly one draft release with this
+  # ID, a lightweight tag at source_sha, and matching versions at that commit.
+  resolve:
+    name: resolve candidate (read-only)
+    needs: guard
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+        with:
+          ref: ${{ inputs.helper_sha }}
+          path: helper
+          persist-credentials: false
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+        with:
+          ref: ${{ inputs.source_sha }}
+          path: src
+          persist-credentials: false
+      - name: Resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          RELEASE_ID: ${{ inputs.release_id }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          HELPER_SHA: ${{ inputs.helper_sha }}
+        run: |
+          helper/scripts/release-resolve.sh --repo "$REPO" --tag "$TAG" --release-id "$RELEASE_ID" \
+            --source-sha "$SOURCE_SHA" --helper-sha "$HELPER_SHA" --source-dir src --helper-dir helper --out candidate.json
+      - name: Summary
+        run: |
+          { echo '### Candidate'; echo '```json'; cat candidate.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6.0.0
+        with:
+          name: release-candidate-${{ inputs.tag }}-attempt-${{ github.run_attempt }}
+          path: candidate.json
+          retention-days: 7

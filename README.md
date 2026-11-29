@@ -52,17 +52,11 @@ forecast.
 
 ## 🚀 Quick Start
 
-```bash
-cargo install rustywx
-rustywx
-```
+Download the [v0.11.0 Windows x86-64 ZIP](https://github.com/kerryhatcher/rustywx/releases/tag/v0.11.0),
+or [build v0.11.0 from source](#from-source).
 
 That's it — no credentials, no config. rustywx opens on **KJGX (Robins AFB,
-Macon GA)** and starts pulling live scans. You need a Rust toolchain
-([rustup](https://rustup.rs)) and network access.
-
-Prefer not to build? Grab a prebuilt binary from the
-[Releases](https://github.com/kerryhatcher/rustywx/releases) page.
+Macon GA)** and starts pulling live scans. You need network access.
 
 ## 📑 Table of Contents
 
@@ -89,65 +83,37 @@ radarscope — no subscriptions, no telemetry, no middleman.
 
 ## 📦 Installation
 
-### From crates.io (recommended)
+### Prebuilt binary
 
-Requires a stable Rust toolchain (edition 2024, **Rust 1.85+**).
+The [v0.11.0 GitHub Release](https://github.com/kerryhatcher/rustywx/releases/tag/v0.11.0)
+provides a Windows x86-64 ZIP. Download it, unpack it, and run the executable.
+For Linux, macOS, or other architectures, build from source below.
 
-```bash
-cargo install rustywx
-rustywx
-```
+### From source
 
-<details>
-<summary>Prebuilt release binaries</summary>
-
-Prebuilt binaries for Linux (x86-64 / ARM64), macOS (Apple Silicon), and
-Windows (x86-64) are attached to each
-[GitHub Release](https://github.com/kerryhatcher/rustywx/releases). Download,
-unpack, and run.
-
-</details>
-
-### Linux AppImage (no archive extraction)
-
-Linux releases include signed, self-contained AppImages for **x86-64** and
-**ARM64 (aarch64)**. Download the AppImage for your architecture plus its
-matching `.sha256` file from [GitHub Releases](https://github.com/kerryhatcher/rustywx/releases), then verify and run it directly:
-
-```bash
-sha256sum --check rustywx-<version>-x86_64.AppImage.sha256
-chmod +x rustywx-<version>-x86_64.AppImage
-./rustywx-<version>-x86_64.AppImage
-```
-
-The AppImage bundles RustyWX and its ordinary runtime libraries; your system's
-graphics drivers remain in use. It also includes zsync update metadata, so an
-AppImage updater can download only changed portions when a newer GitHub Release
-is available. The `.tar.gz` Linux archives remain available for users who
-prefer a conventional extracted distribution.
-
-<details>
-<summary>From source (for development)</summary>
+Requires a stable Rust toolchain (edition 2024, **Rust 1.88.0+**).
 
 ```bash
 git clone https://github.com/kerryhatcher/rustywx
 cd rustywx
-just run          # or: cd app && cargo run --release
+git checkout v0.11.0
+cd app
+cargo run --release --locked
 ```
 
-`just run` launches from the `app/` directory so runtime assets resolve
-correctly during development. See [`CONTRIBUTING.md`](CONTRIBUTING.md).
+Run from the `app/` directory so runtime assets resolve correctly. See
+[`CONTRIBUTING.md`](CONTRIBUTING.md).
 
-</details>
+crates.io currently provides version 0.10.2; v0.11.0 is not published there.
 
 <details>
 <summary>Platform notes</summary>
 
 | Platform | Notes |
 |----------|-------|
-| **macOS** | Apple Silicon builds are published; Intel builds from source. |
+| **macOS** | Build from source. |
 | **Linux** | Native Wayland is preferred, with automatic X11 fallback. Needs a GPU/Vulkan-capable environment and standard build tooling (`build-essential`, `pkg-config`). Set `RUSTYWX_LINUX_BACKEND=wayland` or `x11` to require one backend for diagnostics. |
-| **Windows** | x86-64 build published. |
+| **Windows** | A v0.11.0 x86-64 ZIP is published. |
 
 The app renders on the GPU via ply-engine, so a working graphics stack is
 required — headless servers won't display a window.
@@ -156,15 +122,14 @@ required — headless servers won't display a window.
 
 ## 🛠️ Usage
 
-```bash
-rustywx                                     # launch the scope
-```
+For tagged source, run `cargo run --release --locked` from the `app/`
+directory. For the downloaded Windows ZIP, run the extracted executable.
 
 Developing on rustywx? Run the tests from the repo:
 
 ```bash
-cargo test                                  # unit tests, no network
-cargo test --test network -- --ignored      # live end-to-end fetch/decode
+cargo test --locked                                  # unit tests, no network
+cargo test --locked --test network -- --ignored      # live end-to-end fetch/decode
 ```
 
 On launch, rustywx opens on your default site and begins polling. Switch
