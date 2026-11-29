@@ -4,6 +4,7 @@ from pathlib import Path
 import os
 import plistlib
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -17,7 +18,7 @@ class StageAppTest(unittest.TestCase):
             binary = root / 'input binary'
             binary.write_bytes(b'fixture binary\x00\xff')
             def run(output, version='0.11.0', source=binary):
-                return subprocess.run(['python3', str(STAGER), '--binary', str(source),
+                return subprocess.run([sys.executable, str(STAGER), '--binary', str(source),
                                        '--version', version, '--output', str(output)],
                                       capture_output=True)
             first, second = root / 'first.app', root / 'second.app'
