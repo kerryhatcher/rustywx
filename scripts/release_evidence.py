@@ -13,14 +13,18 @@ No digest is circular. evidence.json never holds its own digest or the digest
 of SHA256SUMS, and SHA256SUMS never lists itself. Output is deterministic:
 sorted keys, LC_ALL=C file order, LF endings, no timestamps.
 
-SBOM contract (the future SBOM integration must stamp these): schema-valid
-CycloneDX JSON (known specVersion 1.4/1.5/1.6, known component types, tools
-with name and version) whose metadata.component is rustywx@VERSION, whose
-metadata.tools contains the producing job's facts.jobs.<job>.sbom_tool
-(name + version), and whose metadata.properties include rustywx:target (the
-target triple of the producing build job) and rustywx:subject (the exact file
-the SBOM describes). A swapped or mislabelled SBOM fails even when its own
-bytes are well formed.
+SBOM contract (the future SBOM integration must stamp these): CycloneDX JSON
+that passes the STRUCTURAL checks here (string specVersion 1.4/1.5/1.6, typed
+metadata members, known component types, tools with name and version,
+dependencies whose refs all name a bom-ref in the document). This is not full
+CycloneDX schema conformance: no official validator runs here. The SBOM's
+metadata.component is rustywx@VERSION with a bom-ref and a dependencies entry.
+Its metadata.tools contains the producing job's facts.jobs.<job>.sbom_tool
+(name + version), and its metadata.properties include rustywx:target (the
+target triple of the producing build job), rustywx:subject (the exact file
+the SBOM describes) and rustywx:subject-sha256 (that file's
+sha256). A swapped or mislabelled SBOM fails even when its own bytes are well
+formed.
 
 Archives must hold only regular files and directories under <stem>/, with
 safe names, and exactly one non-empty regular executable <stem>/rustywx
@@ -223,7 +227,7 @@ def validate_payloads(rows, version, entries, jobs):
             want = f"{sha256_file(paths[app])}  {app}\n".encode("ascii")
             need(p.read_bytes() == want, f"{r['name']}: does not name and match {app} byte for byte")
         elif r["kind"] == "sbom":
-            check_sbom(p, r, version, jobs[r["job"]]["sbom_tool"])
+            check_sbom(p, r, version, jobs[r["job"]]["sbom_tool"], sha256_file(paths[r["sbom_of"]]))
     return paths
 
 
@@ -235,6 +239,28 @@ def safe_member(name, stem, what):
     need(all(p not in ("", ".", "..") for p in parts), f"{what}: unsafe member name {name!r}")
     need(parts[0] == stem, f"{what}: archive member outside {stem}/: {name!r}")
     return "/".join(parts)
+
+
+def check_gzip(path, what):
+    """Decompress the whole file as exactly one gzip member.
+
+    zlib checks the CRC-32 and ISIZE trailer, so a truncated stream, a damaged
+    trailer or a bad deflate block fails. Bytes after the member (including a
+    second member or padding) are rejected. tarfile alone never reads to the end.
+    """
+    d = zlib.decompressobj(wbits=zlib.MAX_WBITS | 16)
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(1 << 20)
+            if not chunk:
+                break
+            need(not d.eof, f"{what}: data after the end of the gzip stream")
+            buf = chunk
+            while buf and not d.eof:
+                d.decompress(buf, 1 << 20)  # bounded output per step
+                buf = d.unconsumed_tail
+    need(d.eof, f"{what}: truncated gzip stream (no valid trailer)")
+    need(not d.unused_data, f"{what}: data after the end of the gzip stream")
 
 
 def check_archive(path, row, version):
@@ -261,6 +287,7 @@ def check_archive(path, row, version):
                         need(not i.is_dir() and i.file_size > 0, f"{what}: {want} is not a non-empty regular file")
                         exe_ok = True
         else:
+            check_gzip(path, what)
             with tarfile.open(path, "r:gz") as t:
                 for m in t:
                     key = safe_member(m.name, stem, what)
@@ -290,6 +317,12 @@ CDX_META_KEYS = {"timestamp", "lifecycles", "tools", "authors", "component", "ma
 SERIAL_RE = re.compile(r"^urn:uuid:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 
+META_TYPES = {"timestamp": str, "lifecycles": list, "tools": (list, dict), "authors": list, "component": dict,
+              "manufacture": dict, "manufacturer": dict, "supplier": dict, "licenses": list, "properties": list}
+DEP_KEYS = {"ref", "dependsOn", "provides"}
+TS_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$")
+
+
 def str_field(obj, key, what, required=True):
     v = obj.get(key)
     if v is None and not required:
@@ -300,7 +333,8 @@ def str_field(obj, key, what, required=True):
 
 def check_cdx_component(c, types, refs, what):
     need(isinstance(c, dict), f"{what}: not an object")
-    need(c.get("type") in types, f"{what}: component type {c.get('type')!r} is not valid for this specVersion")
+    t = c.get("type")
+    need(isinstance(t, str) and t in types, f"{what}: component type {t!r} is not valid for this specVersion")
     str_field(c, "name", what)
     str_field(c, "version", what, required=False)
     ref = c.get("bom-ref")
@@ -308,14 +342,40 @@ def check_cdx_component(c, types, refs, what):
         need(isinstance(ref, str) and ref, f"{what}: bom-ref must be a non-empty string")
         need(ref not in refs, f"{what}: duplicate bom-ref {ref}")
         refs.add(ref)
+    sub = c.get("components")
+    if sub is not None:
+        need(isinstance(sub, list), f"{what}: components must be an array")
+        for i, s in enumerate(sub):
+            check_cdx_component(s, types, refs, f"{what}.components[{i}]")
 
 
-def check_sbom(path, row, version, sbom_tool):
+def check_cdx_dependencies(deps, refs, root_ref, name):
+    need(isinstance(deps, list) and deps, f"{name}: dependencies must be a non-empty array")
+    seen = set()
+    for i, d in enumerate(deps):
+        w = f"{name}: dependencies[{i}]"
+        need(isinstance(d, dict) and set(d) <= DEP_KEYS, f"{w}: not an object with ref/dependsOn/provides")
+        ref = d.get("ref")
+        need(isinstance(ref, str) and ref in refs, f"{w}: ref {ref!r} is not a bom-ref in this SBOM")
+        need(ref not in seen, f"{w}: duplicate ref {ref}")
+        seen.add(ref)
+        for key in ("dependsOn", "provides"):
+            targets = d.get(key, [])
+            need(isinstance(targets, list), f"{w}: {key} must be an array")
+            need(all(isinstance(t, str) and t in refs for t in targets), f"{w}: {key} names an unknown bom-ref")
+            need(len(set(targets)) == len(targets), f"{w}: duplicate {key} entry")
+    need(root_ref in seen, f"{name}: dependencies has no entry for the root component")
+
+
+def check_sbom(path, row, version, sbom_tool, subject_sha):
+    """Structural checks of the contract below. NOT full CycloneDX schema validation:
+    no official CycloneDX validator or JSON Schema is run here, so a pass does not
+    claim the document conforms to the published schema."""
     name = row["name"]
     doc = strict_json(path, name)
     need(isinstance(doc, dict) and doc.get("bomFormat") == "CycloneDX", f"{name}: bomFormat is not CycloneDX")
     spec = doc.get("specVersion")
-    need(spec in CDX_SPECS, f"{name}: specVersion {spec!r} is not one of {sorted(CDX_SPECS)}")
+    need(isinstance(spec, str) and spec in CDX_SPECS, f"{name}: specVersion {spec!r} is not one of {sorted(CDX_SPECS)}")
     types = CDX_SPECS[spec]
     need(set(doc) <= CDX_ROOT_KEYS, f"{name}: unknown top-level key {sorted(set(doc) - CDX_ROOT_KEYS)}")
     if "serialNumber" in doc:
@@ -325,21 +385,28 @@ def check_sbom(path, row, version, sbom_tool):
     meta = doc.get("metadata")
     need(isinstance(meta, dict), f"{name}: missing metadata")
     need(set(meta) <= CDX_META_KEYS, f"{name}: unknown metadata key {sorted(set(meta) - CDX_META_KEYS)}")
+    for key, want in META_TYPES.items():
+        if key in meta:
+            need(isinstance(meta[key], want), f"{name}: metadata.{key} has the wrong JSON type")
+    for key in ("lifecycles", "authors"):
+        need(all(isinstance(x, dict) for x in meta.get(key, [])), f"{name}: metadata.{key} entries must be objects")
     if "timestamp" in meta:
-        need(isinstance(meta["timestamp"], str) and re.match(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+(Z|[+-][0-9]{2}:[0-9]{2})$", meta["timestamp"]),
-             f"{name}: invalid metadata.timestamp")
+        need(TS_RE.match(meta["timestamp"]), f"{name}: invalid metadata.timestamp")
     refs = set()
     comp = meta.get("component")
     need(isinstance(comp, dict) and comp.get("name") == "rustywx", f"{name}: root component is not rustywx")
     check_cdx_component(comp, types, refs, f"{name}: metadata.component")
     need(comp.get("version") == version, f"{name}: root version {comp.get('version')!r} is not {version}")
+    need(isinstance(comp.get("bom-ref"), str), f"{name}: root component has no bom-ref")
     tools = meta.get("tools")
     if isinstance(tools, dict):
         need(spec != "1.4", f"{name}: metadata.tools object form needs specVersion >= 1.5")
         need(set(tools) <= {"components", "services"}, f"{name}: unknown metadata.tools key")
+        for key in ("components", "services"):
+            need(isinstance(tools.get(key, []), list), f"{name}: metadata.tools.{key} must be an array")
         tool_list = tools.get("components")
-        for t in tool_list if isinstance(tool_list, list) else []:
-            need(isinstance(t, dict) and t.get("type") in types, f"{name}: invalid tool component type")
+        for t in tool_list or []:
+            need(isinstance(t, dict) and isinstance(t.get("type"), str) and t["type"] in types, f"{name}: invalid tool component type")
     else:
         tool_list = tools
     need(isinstance(tool_list, list) and tool_list, f"{name}: missing SBOM tools")
@@ -361,10 +428,13 @@ def check_sbom(path, row, version, sbom_tool):
             got[p["name"]] = p.get("value")
     need(got.get("rustywx:target") == row["target"], f"{name}: SBOM target {got.get('rustywx:target')!r} is not {row['target']}")
     need(got.get("rustywx:subject") == row["sbom_of"], f"{name}: SBOM describes {got.get('rustywx:subject')!r}, not {row['sbom_of']}")
+    need(got.get("rustywx:subject-sha256") == subject_sha,
+         f"{name}: SBOM subject digest {got.get('rustywx:subject-sha256')!r} is not the sha256 of {row['sbom_of']}")
     comps = doc.get("components")
     need(isinstance(comps, list) and comps, f"{name}: no components")
     for i, c in enumerate(comps):
         check_cdx_component(c, types, refs, f"{name}: components[{i}]")
+    check_cdx_dependencies(doc.get("dependencies"), refs, comp["bom-ref"], name)
 
 
 # ── facts ──────────────────────────────────────────────────────────────────

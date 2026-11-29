@@ -46,17 +46,23 @@ def facts_doc():
             "features": [], "jobs": jobs}
 
 
-def sbom_doc(row, version=VERSION, target=None, subject=None):
+def sbom_doc(row, version=VERSION, target=None, subject=None, subject_sha="0" * 64):
     return {"bomFormat": "CycloneDX", "specVersion": "1.5",
             "metadata": {"tools": {"components": [{"type": "application", "name": "cargo-cyclonedx", "version": "0.5.7"}]},
-                         "component": {"type": "application", "name": "rustywx", "version": version},
+                         "component": {"type": "application", "name": "rustywx", "version": version, "bom-ref": "root"},
                          "properties": [{"name": "rustywx:target", "value": target or row["target"]},
-                                        {"name": "rustywx:subject", "value": subject or row["sbom_of"]}]},
-            "components": [{"type": "library", "name": "serde", "version": "1.0.0"}]}
+                                        {"name": "rustywx:subject", "value": subject or row["sbom_of"]},
+                                        {"name": "rustywx:subject-sha256", "value": subject_sha}]},
+            "components": [{"type": "library", "name": "serde", "version": "1.0.0", "bom-ref": "serde"}],
+            "dependencies": [{"ref": "root", "dependsOn": ["serde"]}, {"ref": "serde"}]}
 
 
 def sbom_bytes(row, **kw):
     return json.dumps(sbom_doc(row, **kw)).encode()
+
+
+def subject_sha(d, row):
+    return hashlib.sha256((d / row["sbom_of"]).read_bytes()).hexdigest()
 
 
 def write_archive(path, name, members=None):
@@ -94,7 +100,7 @@ def make_payloads(d):
         if r["kind"] == "archive":
             write_archive(p, r["name"])
         elif r["kind"] == "sbom":
-            p.write_bytes(sbom_bytes(r))
+            p.write_bytes(sbom_bytes(r, subject_sha=subject_sha(d, r)))
         elif r["kind"] != "appimage-sha256":
             p.write_bytes(f"payload {r['name']}\n".encode())
     for r in rows:
@@ -311,8 +317,14 @@ class BuildNegatives(Base):
         write_archive(self.payload / f"rustywx-{VERSION}-aarch64-apple-darwin.tar.gz", f"rustywx-{VERSION}-x86_64-unknown-linux-gnu.tar.gz")
         self.assertFails(self.build(), "outside")
 
+    def rebind(self, subject):
+        """Re-stamp the SBOM of `subject` with the subject's current sha256."""
+        r = next(r for r in self.rows if r["kind"] == "sbom" and r["sbom_of"] == subject)
+        (self.payload / r["name"]).write_bytes(sbom_bytes(r, subject_sha=subject_sha(self.payload, r)))
+
     def archive_case(self, name, members):
         write_archive(self.payload / name, name, members)
+        self.rebind(name)
         self.write_gate()
         shutil.rmtree(self.out)
         self.out.mkdir()
@@ -353,6 +365,36 @@ class BuildNegatives(Base):
         (self.payload / name).write_bytes(b"PK\x03\x04 not a zip")
         self.write_gate()
         self.assertFails(self.build(), "unreadable archive")
+
+    def test_gzip_trailer_and_truncation(self):
+        name = f"rustywx-{VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+        good = (self.payload / name).read_bytes()
+        flip_crc = good[:-8] + bytes([good[-8] ^ 0xFF]) + good[-7:]
+        flip_isize = good[:-1] + bytes([good[-1] ^ 0xFF])
+        cases = {
+            "crc corrupt": (flip_crc, "unreadable archive"),
+            "isize corrupt": (flip_isize, "unreadable archive"),
+            "trailer cut": (good[:-4], "truncated gzip"),
+            "trailer gone": (good[:-8], "truncated gzip"),
+            "body cut": (good[: len(good) // 2], "truncated gzip"),
+            "trailing garbage": (good + b"junk", "after the end of the gzip"),
+            "trailing zeros": (good + b"\0" * 16, "after the end of the gzip"),
+            "second member": (good + good, "after the end of the gzip"),
+        }
+        for label, (data, needle) in cases.items():
+            with self.subTest(label):
+                (self.payload / name).write_bytes(data)
+                self.write_gate()
+                self.assertFails(self.build(), needle)
+
+    def test_gzip_valid_member_accepted_when_large(self):
+        # Multiple read chunks and bounded decompress steps still accept a good file.
+        name = f"rustywx-{VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+        stem = name[: -len(".tar.gz")]
+        write_archive(self.payload / name, name, [(f"{stem}/rustywx", tarfile.REGTYPE, 0o755, b"\0" * (6 << 20))])
+        self.rebind(name)
+        self.write_gate()
+        self.built()
 
     def test_appimage_sha256_sidecar_byte_exact(self):
         app = f"rustywx-{VERSION}-x86_64.AppImage"
@@ -420,7 +462,7 @@ class GateBindingTests(Base):
 class SbomShapeTests(Base):
     def case(self, mutate, needle, name=None):
         r = next(r for r in self.rows if r["name"] == (name or f"rustywx-{VERSION}-x86_64.AppImage.cdx.json"))
-        doc = sbom_doc(r)
+        doc = sbom_doc(r, subject_sha=subject_sha(self.payload, r))
         mutate(doc)
         (self.payload / r["name"]).write_text(json.dumps(doc), encoding="utf-8")
         self.write_gate()
@@ -449,6 +491,39 @@ class SbomShapeTests(Base):
             "no tools": (lambda d: d["metadata"].pop("tools"), "missing SBOM tools"),
             "bad property": (lambda d: d["metadata"]["properties"].append({"name": 1}), "invalid metadata property"),
             "bad timestamp": (lambda d: d["metadata"].update(timestamp="yesterday"), "timestamp"),
+            # controlled types: wrong JSON types must be a clean FAIL, never a Python exception
+            "spec list": (lambda d: d.update(specVersion=["1.5"]), "specVersion"),
+            "spec number": (lambda d: d.update(specVersion=1.5), "specVersion"),
+            "spec null": (lambda d: d.update(specVersion=None), "specVersion"),
+            "metadata list": (lambda d: d.update(metadata=[]), "missing metadata"),
+            "metadata.tools string": (lambda d: d["metadata"].update(tools="cargo-cyclonedx"), "wrong JSON type"),
+            "metadata.tools.components string": (lambda d: d["metadata"]["tools"].update(components="x"), "must be an array"),
+            "metadata.tools.services string": (lambda d: d["metadata"]["tools"].update(services="x"), "must be an array"),
+            "tool type list": (lambda d: d["metadata"]["tools"]["components"][0].update(type=[]), "tool component type"),
+            "metadata.component string": (lambda d: d["metadata"].update(component="rustywx"), "wrong JSON type"),
+            "metadata.properties dict": (lambda d: d["metadata"].update(properties={}), "wrong JSON type"),
+            "metadata.timestamp number": (lambda d: d["metadata"].update(timestamp=1), "wrong JSON type"),
+            "metadata.authors strings": (lambda d: d["metadata"].update(authors=["me"]), "must be objects"),
+            "metadata.lifecycles dict": (lambda d: d["metadata"].update(lifecycles={}), "wrong JSON type"),
+            "component type list": (lambda d: d["components"][0].update(type=[]), "component type"),
+            "component bom-ref number": (lambda d: d["components"][0].update({"bom-ref": 1}), "bom-ref must be"),
+            "nested components string": (lambda d: d["components"][0].update(components="x"), "must be an array"),
+            "root no bom-ref": (lambda d: d["metadata"]["component"].pop("bom-ref"), "no bom-ref"),
+            "no dependencies": (lambda d: d.pop("dependencies"), "dependencies must be"),
+            "empty dependencies": (lambda d: d.update(dependencies=[]), "dependencies must be"),
+            "dependencies dict": (lambda d: d.update(dependencies={}), "dependencies must be"),
+            "dependency string": (lambda d: d["dependencies"].append("x"), "not an object"),
+            "dependency extra key": (lambda d: d["dependencies"][1].update(bogus=1), "not an object"),
+            "dependency ref unknown": (lambda d: d["dependencies"].append({"ref": "ghost"}), "not a bom-ref"),
+            "dependency ref list": (lambda d: d["dependencies"].append({"ref": ["root"]}), "not a bom-ref"),
+            "dependency duplicate": (lambda d: d["dependencies"].append({"ref": "serde"}), "duplicate ref"),
+            "dependsOn string": (lambda d: d["dependencies"][0].update(dependsOn="serde"), "must be an array"),
+            "dependsOn unknown": (lambda d: d["dependencies"][0].update(dependsOn=["ghost"]), "unknown bom-ref"),
+            "dependsOn nested list": (lambda d: d["dependencies"][0].update(dependsOn=[["serde"]]), "unknown bom-ref"),
+            "dependsOn dup": (lambda d: d["dependencies"][0].update(dependsOn=["serde", "serde"]), "duplicate dependsOn"),
+            "no root dependency": (lambda d: d.update(dependencies=[{"ref": "serde"}]), "no entry for the root"),
+            "subject sha wrong": (lambda d: d["metadata"]["properties"][2].update(value="1" * 64), "subject digest"),
+            "subject sha missing": (lambda d: d["metadata"]["properties"].pop(2), "subject digest"),
         }
         for label, (fn, needle) in cases.items():
             with self.subTest(label):
@@ -456,7 +531,7 @@ class SbomShapeTests(Base):
 
     def test_legacy_tools_array_ok(self):
         r = next(r for r in self.rows if r["name"] == f"rustywx-{VERSION}-x86_64.AppImage.cdx.json")
-        doc = sbom_doc(r)
+        doc = sbom_doc(r, subject_sha=subject_sha(self.payload, r))
         doc["specVersion"] = "1.4"
         doc["metadata"]["tools"] = [{"vendor": "CycloneDX", "name": "cargo-cyclonedx", "version": "0.5.7"}]
         (self.payload / r["name"]).write_text(json.dumps(doc), encoding="utf-8")
@@ -475,7 +550,7 @@ class SbomShapeTests(Base):
         self.built()
         name = f"rustywx-{VERSION}-aarch64-apple-darwin.cdx.json"
         r = next(r for r in self.rows if r["name"] == name)
-        doc = sbom_doc(r)
+        doc = sbom_doc(r, subject_sha=subject_sha(self.payload, r))
         doc["metadata"]["tools"]["components"][0]["version"] = "0.0.1"
         (self.out / name).write_text(json.dumps(doc), encoding="utf-8")
         self.rewrite_sums()
