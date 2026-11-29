@@ -59,6 +59,7 @@ pub(crate) struct FakeNet {
 impl FakeNet {
     pub fn evict(&mut self, id: &str) {
         self.live.remove(id);
+        self.responses.remove(id);
     }
     pub fn respond(&mut self, id: &str, poll: NetPoll) {
         self.responses.insert(id.to_owned(), poll);

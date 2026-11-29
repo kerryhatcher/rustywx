@@ -1149,41 +1149,44 @@ impl NhcFetchState {
 
     fn poll_phase1(&mut self, net: &mut impl NetPort) -> Option<Result<NhcPoll>> {
         let storms = net.poll(NET_ID_CURRENT_STORMS);
-        let cone = net.poll(&format!("{NET_ID_GIS_PREFIX}7"));
-        let track = net.poll(&format!("{NET_ID_GIS_PREFIX}6"));
-        let points = net.poll(&format!("{NET_ID_GIS_PREFIX}5"));
-        let ww = net.poll(&format!("{NET_ID_GIS_PREFIX}8"));
         let storms = match storms {
             NetPoll::Pending | NetPoll::Missing => {
                 self.phase = NhcFetchPhase::Phase1;
                 return None;
             }
-            NetPoll::Done(Ok(body)) => String::from_utf8_lossy(&body).into_owned(),
+            NetPoll::Done(Ok(body)) => String::from_utf8(body).unwrap_or_default(),
             NetPoll::Done(Err(e)) => {
                 self.phase = NhcFetchPhase::Error(format!("CurrentStorms.json: {e}"));
                 return None;
             }
         };
         let body = |poll| match poll {
-            NetPoll::Done(Ok(bytes)) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+            NetPoll::Done(Ok(bytes)) => Some(String::from_utf8(bytes).unwrap_or_default()),
             _ => None,
         };
         self.phase = NhcFetchPhase::AwaitingMetadata;
         Some(Ok(NhcPoll::Metadata(NhcMetadataBodies {
             storms,
-            gis_cone: body(cone),
-            gis_track: body(track),
-            gis_points: body(points),
-            gis_ww: body(ww),
+            gis_cone: body(net.poll(&format!("{NET_ID_GIS_PREFIX}7"))),
+            gis_track: body(net.poll(&format!("{NET_ID_GIS_PREFIX}6"))),
+            gis_points: body(net.poll(&format!("{NET_ID_GIS_PREFIX}5"))),
+            gis_ww: body(net.poll(&format!("{NET_ID_GIS_PREFIX}8"))),
         })))
     }
 
     /// Quietly abandon only cycles that depend on metadata parsing.
     pub fn abandon_cycle_quietly(&mut self) -> bool {
+        self.abandon_cycle_quietly_with(&mut PlyNet)
+    }
+
+    pub fn abandon_cycle_quietly_with(&mut self, net: &mut impl NetPort) -> bool {
         if matches!(
             self.phase,
             NhcFetchPhase::Phase1 | NhcFetchPhase::AwaitingMetadata
         ) {
+            for id in phase_one_net_ids() {
+                net.cancel(&id);
+            }
             self.phase = NhcFetchPhase::Idle;
             true
         } else {
@@ -1236,10 +1239,10 @@ impl NhcFetchState {
             (8, gis_ww_val.is_some()),
         ] {
             if !arrived {
-                // Refresh the request registration in case Ply evicted it
-                // while phase-1 metadata was being parsed off-thread.
-                fire_gis_layer(net, layer);
                 let net_id = format!("{NET_ID_GIS_PREFIX}{layer}");
+                if matches!(net.poll(&net_id), NetPoll::Missing) {
+                    fire_gis_layer(net, layer);
+                }
                 pending.push(PendingRequest {
                     net_id,
                     kind: PendingKind::GisLayer { layer },
@@ -1247,6 +1250,8 @@ impl NhcFetchState {
             }
         }
 
+        let mut earliest_fired = false;
+        let mut most_likely_fired = false;
         for meta in &metas {
             // Text products.
             for (title, url) in text_product_urls(meta) {
@@ -1283,7 +1288,8 @@ impl NhcFetchState {
             // We'll deduplicate by checking if we already fired a request for
             // this threshold.
             // Earliest arrival (per storm).
-            if !meta.earliest_arrival_kmz.is_empty() {
+            if !earliest_fired && !meta.earliest_arrival_kmz.is_empty() {
+                earliest_fired = true;
                 let net_id = "nhc-kmz-earliest".to_string();
                 net.get(&net_id, &meta.earliest_arrival_kmz, &[]);
                 pending.push(PendingRequest {
@@ -1291,7 +1297,8 @@ impl NhcFetchState {
                     kind: PendingKind::KmzEarliestArrival,
                 });
             }
-            if !meta.most_likely_arrival_kmz.is_empty() {
+            if !most_likely_fired && !meta.most_likely_arrival_kmz.is_empty() {
+                most_likely_fired = true;
                 let net_id = "nhc-kmz-mostlikely".to_string();
                 net.get(&net_id, &meta.most_likely_arrival_kmz, &[]);
                 pending.push(PendingRequest {
@@ -1388,7 +1395,7 @@ impl NhcFetchState {
                             let product = parse_text_product(
                                 &title,
                                 &url,
-                                String::from_utf8_lossy(&r).as_ref(),
+                                std::str::from_utf8(&r).unwrap_or(""),
                             );
                             if let Some(entry) = results
                                 .text_products
@@ -1401,7 +1408,7 @@ impl NhcFetchState {
                             }
                         }
                         PendingKind::Image { storm_id, index } => {
-                            let bytes = r.clone();
+                            let bytes = r;
                             if !bytes.is_empty()
                                 && let Some(entry) = results
                                     .image_products
@@ -1445,7 +1452,8 @@ impl NhcFetchState {
                             }
                         },
                         PendingKind::GisLayer { layer } => {
-                            let parsed = parse_gis_layer(String::from_utf8_lossy(&r).as_ref()).ok();
+                            let parsed =
+                                parse_gis_layer(std::str::from_utf8(&r).unwrap_or("")).ok();
                             match layer {
                                 7 => gis_cone = parsed,
                                 6 => gis_track = parsed,
@@ -2292,17 +2300,99 @@ mod transport_tests {
         state.start_with(&mut net);
         assert_eq!(net.fired.len(), 5);
         assert!(state.poll_with(&mut net).is_none());
-        assert!(state.abandon_cycle_quietly());
-        for id in phase_one_net_ids() {
-            net.cancel(&id);
-        }
+        assert!(state.abandon_cycle_quietly_with(&mut net));
         assert!(!state.is_fetching());
         assert!(state.poll_with(&mut net).is_none());
         assert_eq!(net.cancelled.len(), 5);
         metadata(&mut state, &mut net);
-        assert!(state.abandon_cycle_quietly());
+        assert!(state.abandon_cycle_quietly_with(&mut net));
+        assert!(net.live.is_empty());
+        assert_eq!(net.cancelled.len(), 10);
         assert!(state.poll_with(&mut net).is_none());
-        assert!(!state.abandon_cycle_quietly());
+        assert!(!state.abandon_cycle_quietly_with(&mut net));
+    }
+
+    #[test]
+    fn handoff_preserves_live_and_cached_gis_and_recovers_eviction() {
+        let mut net = FakeNet::default();
+        let mut state = NhcFetchState::new();
+        metadata(&mut state, &mut net);
+        net.respond(
+            "nhc-gis-7",
+            NetPoll::Done(Ok(br#"{"features":[]}"#.to_vec())),
+        );
+        net.respond("nhc-gis-5", NetPoll::Done(Ok(b"stale".to_vec())));
+        net.evict("nhc-gis-5");
+        state.accept_metadata_with(&mut net, vec![], None, None, None, None);
+        assert_eq!(
+            net.fired.iter().filter(|(id, _)| id == "nhc-gis-7").count(),
+            1
+        );
+        assert_eq!(
+            net.fired.iter().filter(|(id, _)| id == "nhc-gis-6").count(),
+            1
+        );
+        assert_eq!(
+            net.fired.iter().filter(|(id, _)| id == "nhc-gis-5").count(),
+            2
+        );
+        assert!(matches!(net.poll("nhc-gis-5"), NetPoll::Pending));
+        assert!(state.poll_with(&mut net).is_none());
+        if let NhcFetchPhase::Phase2 {
+            pending, gis_cone, ..
+        } = &state.phase
+        {
+            assert!(gis_cone.is_some());
+            assert!(!pending.iter().any(|p| p.net_id == "nhc-gis-7"));
+            assert!(pending.iter().any(|p| p.net_id == "nhc-gis-6"));
+        } else {
+            panic!("expected phase 2");
+        }
+    }
+
+    #[test]
+    fn arrival_requests_use_first_eligible_storm_once() {
+        let mut net = FakeNet::default();
+        let mut state = NhcFetchState::new();
+        metadata(&mut state, &mut net);
+        let mut metas = parse_current_storms(
+            r#"{"activeStorms":[{"id":"al012026","binNumber":"AT1","name":"A","classification":"TS","intensity":"40","pressure":"1000","latitudeNumeric":1.0,"longitudeNumeric":2.0,"lastUpdate":""},{"id":"al022026","binNumber":"AT2","name":"B","classification":"TS","intensity":"40","pressure":"1000","latitudeNumeric":1.0,"longitudeNumeric":2.0,"lastUpdate":""},{"id":"al032026","binNumber":"AT3","name":"C","classification":"TS","intensity":"40","pressure":"1000","latitudeNumeric":1.0,"longitudeNumeric":2.0,"lastUpdate":""}]}"#,
+        )
+        .unwrap();
+        metas[1].earliest_arrival_kmz = "earliest-first".into();
+        metas[1].most_likely_arrival_kmz = "likely-first".into();
+        metas[2].earliest_arrival_kmz = "earliest-later".into();
+        metas[2].most_likely_arrival_kmz = "likely-later".into();
+        state.accept_metadata_with(&mut net, metas, None, None, None, None);
+        for (id, url) in [
+            ("nhc-kmz-earliest", "earliest-first"),
+            ("nhc-kmz-mostlikely", "likely-first"),
+        ] {
+            assert_eq!(
+                net.fired
+                    .iter()
+                    .filter(|(i, _)| i == id)
+                    .collect::<Vec<_>>(),
+                vec![&(id.to_string(), url.to_string())]
+            );
+            if let NhcFetchPhase::Phase2 { pending, .. } = &state.phase {
+                assert_eq!(pending.iter().filter(|p| p.net_id == id).count(), 1);
+            } else {
+                panic!("expected phase 2");
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_utf8_storms_uses_response_text_fallback() {
+        let mut net = FakeNet::default();
+        let mut state = NhcFetchState::new();
+        state.start_with(&mut net);
+        net.respond(NET_ID_CURRENT_STORMS, NetPoll::Done(Ok(vec![0xff])));
+        match state.poll_with(&mut net) {
+            Some(Ok(NhcPoll::Metadata(bodies))) => assert!(bodies.storms.is_empty()),
+            _ => panic!("expected metadata"),
+        }
     }
 
     #[test]
@@ -2312,13 +2402,13 @@ mod transport_tests {
         metadata(&mut state, &mut net);
         state.accept_metadata_with(&mut net, vec![], None, None, None, None);
         assert!(state.is_fetching());
-        assert!(!state.abandon_cycle_quietly());
+        assert!(!state.abandon_cycle_quietly_with(&mut net));
         assert!(state.poll_with(&mut net).is_none());
         for id in phase_one_net_ids().iter().skip(1) {
             net.respond(id, NetPoll::Done(Ok(br#"{"features":[]}"#.to_vec())));
         }
         assert!(state.poll_with(&mut net).is_none());
-        assert!(!state.abandon_cycle_quietly());
+        assert!(!state.abandon_cycle_quietly_with(&mut net));
         assert!(matches!(
             state.poll_with(&mut net),
             Some(Ok(NhcPoll::Complete(_)))
