@@ -1340,6 +1340,7 @@ async fn main() {
                 &mut state.borders_fetch_fired,
                 parse_avail,
                 std::time::Instant::now(),
+                now,
             );
             apply_frame_effects(&mut state, now, fx);
         }

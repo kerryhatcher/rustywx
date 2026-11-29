@@ -303,6 +303,20 @@ impl AdeckFetcher {
         parse_cutoff: Instant,
         availability: ParseAvailability,
     ) -> TickReport {
+        self.tick_gated(active, net, parse_cutoff, availability, || true)
+    }
+
+    /// Like the availability tick, but `may_start` is re-asked immediately
+    /// before every new download, so a worker that closed mid-frame stops
+    /// further starts. In-flight polling is unaffected.
+    pub fn tick_gated(
+        &mut self,
+        active: &[String],
+        net: &mut impl NetPort,
+        parse_cutoff: Instant,
+        availability: ParseAvailability,
+        mut may_start: impl FnMut() -> bool,
+    ) -> TickReport {
         if availability == ParseAvailability::Terminal {
             self.enter_parse_terminal(net);
         }
@@ -354,7 +368,9 @@ impl AdeckFetcher {
             }
             match slot.phase {
                 Phase::Idle
-                    if availability == ParseAvailability::Accepting && now >= slot.next_due =>
+                    if availability == ParseAvailability::Accepting
+                        && now >= slot.next_due
+                        && may_start() =>
                 {
                     net.get(&slot.net_id, &slot.url, &[("User-Agent", "rustywx/0.3")]);
                     slot.phase = Phase::InFlight { started_at: now };

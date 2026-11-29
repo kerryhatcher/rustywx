@@ -15,6 +15,9 @@ pub trait NetPort {
     }
     fn start_get(&mut self, id: &str, url: &str, headers: &[(&str, &str)]);
     fn poll(&mut self, id: &str) -> NetPoll;
+    /// Whether `id` has a finished response. Must not copy the body, so a
+    /// caller can wait on several ids without re-cloning completed ones.
+    fn is_done(&mut self, id: &str) -> bool;
     fn cancel(&mut self, id: &str);
 }
 
@@ -38,6 +41,9 @@ impl NetPort for PlyNet {
             },
         }
     }
+    fn is_done(&mut self, id: &str) -> bool {
+        ply_engine::prelude::net::request(id).is_some_and(|req| req.response().is_some())
+    }
     fn cancel(&mut self, id: &str) {
         if let Some(req) = ply_engine::prelude::net::request(id) {
             req.cancel();
@@ -54,6 +60,8 @@ pub(crate) struct FakeNet {
     pub ignored: Vec<String>,
     pub responses: std::collections::HashMap<String, NetPoll>,
     pub cancelled: Vec<String>,
+    /// Completed bodies handed out by `poll` (each one is a body copy).
+    pub body_copies: usize,
 }
 #[cfg(test)]
 impl FakeNet {
@@ -84,7 +92,14 @@ impl NetPort for FakeNet {
         if !self.live.contains(id) {
             return NetPoll::Missing;
         }
-        self.responses.get(id).cloned().unwrap_or(NetPoll::Pending)
+        let poll = self.responses.get(id).cloned().unwrap_or(NetPoll::Pending);
+        if matches!(poll, NetPoll::Done(_)) {
+            self.body_copies += 1;
+        }
+        poll
+    }
+    fn is_done(&mut self, id: &str) -> bool {
+        self.live.contains(id) && matches!(self.responses.get(id), Some(NetPoll::Done(_)))
     }
     fn cancel(&mut self, id: &str) {
         if self.live.remove(id) {

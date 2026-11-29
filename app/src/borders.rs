@@ -90,6 +90,14 @@ pub fn poll_raw_with(net: &mut impl NetPort) -> Option<Result<(String, String, S
         NetPoll::Done(result) => Some(result),
         NetPoll::Pending | NetPoll::Missing => None,
     };
+    // Check every id first: `poll` copies a finished body, so polling the
+    // first while a peer is pending would re-copy it every frame.
+    if ![NET_ID_STATES, NET_ID_COAST, NET_ID_COUNTRY]
+        .into_iter()
+        .all(|id| net.is_done(id))
+    {
+        return None;
+    }
     let states = done(net.poll(NET_ID_STATES))?;
     let coast = done(net.poll(NET_ID_COAST))?;
     let country = done(net.poll(NET_ID_COUNTRY))?;
@@ -129,6 +137,21 @@ mod transport_tests {
         assert_eq!(net.cancelled, [NET_ID_STATES, NET_ID_COAST, NET_ID_COUNTRY]);
         assert!(net.ignored.is_empty());
         assert!(poll_raw_with(&mut net).is_none());
+    }
+
+    #[test]
+    fn pending_peers_never_copy_completed_bodies() {
+        let mut net = FakeNet::default();
+        fire_fetch_all_with(&mut net);
+        net.respond(NET_ID_STATES, NetPoll::Done(Ok(b"{}".to_vec())));
+        net.respond(NET_ID_COAST, NetPoll::Done(Ok(b"{}".to_vec())));
+        for _ in 0..100 {
+            assert!(poll_raw_with(&mut net).is_none());
+        }
+        assert_eq!(net.body_copies, 0);
+        net.respond(NET_ID_COUNTRY, NetPoll::Done(Ok(b"{}".to_vec())));
+        assert!(poll_raw_with(&mut net).unwrap().is_ok());
+        assert_eq!(net.body_copies, 3, "each body copied exactly once");
     }
 
     #[test]

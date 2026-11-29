@@ -48,6 +48,10 @@ pub struct ParseFrame {
     pub borders_lost_refetch: bool,
     pub alerts_retry_at: f64,
     pub nhc_retry_at: f64,
+    /// Earliest monotonic time for the next fetch after an ordinary
+    /// (non-lost-generation) Borders/Alerts fetch error.
+    pub borders_error_retry_at: Option<f64>,
+    pub alerts_error_retry_at: Option<f64>,
     full_logged: [bool; 4],
 }
 
@@ -76,6 +80,8 @@ impl ParseFrame {
             borders_lost_refetch: false,
             alerts_retry_at: 0.0,
             nhc_retry_at: 0.0,
+            borders_error_retry_at: None,
+            alerts_error_retry_at: None,
             full_logged: [false; 4],
         }
     }
@@ -86,6 +92,12 @@ impl ParseFrame {
 
     pub fn availability(&self, bg: &BackgroundWorkers) -> ParseAvailability {
         self.supervisor.availability(bg)
+    }
+
+    /// Live check, made immediately before each new HTTP start: the worker
+    /// can close after the frame's `avail` snapshot was taken.
+    fn accepting_now(&self, bg: &BackgroundWorkers) -> bool {
+        self.supervisor.availability(bg) == ParseAvailability::Accepting
     }
 
     /// Step 2: drain every buffered result. Runs to `Empty`/`Disconnected`.
@@ -231,6 +243,7 @@ impl ParseFrame {
     }
 
     /// Borders: poll, park, admit, then the fire gate.
+    #[allow(clippy::too_many_arguments)]
     pub fn borders_step(
         &mut self,
         bg: &BackgroundWorkers,
@@ -239,6 +252,7 @@ impl ParseFrame {
         fired: &mut bool,
         avail: ParseAvailability,
         now: Instant,
+        mono: f64,
     ) -> Vec<FrameEffect> {
         let mut fx = Vec::new();
         if *fired && !loaded {
@@ -256,6 +270,7 @@ impl ParseFrame {
                 match result {
                     Ok(bodies) => self.pending_borders = Some(bodies),
                     Err(e) => {
+                        self.borders_error_retry_at = Some(mono + LOST_RETRY.as_secs_f64());
                         fx.push(FrameEffect::Log(format!(
                             "Warning: border fetch failed: {e}"
                         )));
@@ -266,6 +281,7 @@ impl ParseFrame {
         }
         if avail == ParseAvailability::Terminal {
             self.pending_borders = None;
+            self.borders_error_retry_at = None;
         }
         if avail == ParseAvailability::Accepting
             && let Some((states, coast, country)) = self.pending_borders.take()
@@ -309,7 +325,10 @@ impl ParseFrame {
             && self.borders_owner.is_none()
             && self.pending_borders.is_none()
             && avail == ParseAvailability::Accepting
+            && self.borders_error_retry_at.is_none_or(|t| mono >= t)
+            && self.accepting_now(bg)
         {
+            self.borders_error_retry_at = None;
             if self.borders_lost_refetch {
                 self.borders_lost_refetch = false;
                 fx.push(FrameEffect::Log(
@@ -345,6 +364,7 @@ impl ParseFrame {
                 match result {
                     Ok(body) => self.pending_alerts = Some(body),
                     Err(e) => {
+                        self.alerts_error_retry_at = Some(mono + LOST_RETRY.as_secs_f64());
                         fx.push(FrameEffect::Log(format!(
                             "Warning: alert fetch failed: {e}"
                         )));
@@ -355,6 +375,7 @@ impl ParseFrame {
         }
         if avail == ParseAvailability::Terminal {
             self.pending_alerts = None;
+            self.alerts_error_retry_at = None;
         }
         if avail == ParseAvailability::Accepting
             && let Some(body) = self.pending_alerts.take()
@@ -380,13 +401,20 @@ impl ParseFrame {
                 Admit::Rejected { .. } => unreachable!("payload kind is preserved"),
             }
         }
+        // After an ordinary error the 30 s pace replaces the poll interval.
+        let error_due = self.alerts_error_retry_at.map(|t| mono >= t);
         if !*fired
             && self.alerts_owner.is_none()
             && self.pending_alerts.is_none()
             && avail == ParseAvailability::Accepting
             && mono >= self.alerts_retry_at
-            && (!loaded || mono - *last_poll > alerts::POLL_INTERVAL.as_secs() as f64)
+            && error_due != Some(false)
+            && (!loaded
+                || error_due == Some(true)
+                || mono - *last_poll > alerts::POLL_INTERVAL.as_secs() as f64)
+            && self.accepting_now(bg)
         {
+            self.alerts_error_retry_at = None;
             alerts::fire_fetch_with(net);
             *fired = true;
             *last_poll = mono;
@@ -497,6 +525,7 @@ impl ParseFrame {
             && avail == ParseAvailability::Accepting
             && mono >= self.nhc_retry_at
             && (!has_bundle || mono - *last_poll > refresh_secs)
+            && self.accepting_now(bg)
         {
             nhc_state.start_with(net);
             *fired = true;
@@ -518,8 +547,11 @@ impl ParseFrame {
         now: Instant,
     ) -> Vec<FrameEffect> {
         let mut fx = Vec::new();
+        let supervisor = &self.supervisor;
         if adeck
-            .tick_after_parse_drain_with_availability(active, net, cutoff, avail)
+            .tick_gated(active, net, cutoff, avail, || {
+                supervisor.availability(bg) == ParseAvailability::Accepting
+            })
             .show_toast
         {
             fx.push(FrameEffect::Toast);
@@ -632,6 +664,9 @@ mod tests {
         #[allow(dead_code)] // held so the alerts gate stays open for the rig's life
         gate_a: mpsc::Sender<()>,
         sig: Option<mpsc::Receiver<()>>,
+        /// Fires once a gated job holds its gate mutex (so it, and not a
+        /// later job, consumes the next release). Tagged "borders"/"a-gate".
+        entered: mpsc::Receiver<&'static str>,
         /// Every payload the parse worker actually received, in order.
         seen: Arc<Mutex<Vec<String>>>,
         /// Last field: senders above drop first so gated jobs unblock.
@@ -648,6 +683,8 @@ mod tests {
         let (rx_b, rx_a) = (Mutex::new(rx_b), Mutex::new(rx_a));
         let seen = Arc::new(Mutex::new(Vec::new()));
         let seen_in = Arc::clone(&seen);
+        let (entered_tx, entered) = mpsc::channel::<&'static str>();
+        let entered_tx = Mutex::new(entered_tx);
         let parse_fn: ParseFn = Arc::new(move |p| {
             seen_in.lock().unwrap().push(match &p {
                 ParsePayload::Borders { states, .. } => format!("borders:{states}"),
@@ -658,11 +695,15 @@ mod tests {
             if gated {
                 match p {
                     ParsePayload::Borders { .. } => {
-                        let _ = rx_b.lock().unwrap().recv();
+                        let guard = rx_b.lock().unwrap();
+                        let _ = entered_tx.lock().unwrap().send("borders");
+                        let _ = guard.recv();
                         return Ok(ParsedData::Borders(Vec::new()));
                     }
                     ParsePayload::Alerts(_) | ParsePayload::ADeck { .. } => {
-                        let _ = rx_a.lock().unwrap().recv();
+                        let guard = rx_a.lock().unwrap();
+                        let _ = entered_tx.lock().unwrap().send("a-gate");
+                        let _ = guard.recv();
                     }
                     _ => {}
                 }
@@ -712,6 +753,7 @@ mod tests {
             gate_b,
             gate_a,
             sig: Some(sig_rx),
+            entered,
             seen,
         }
     }
@@ -721,6 +763,9 @@ mod tests {
             self.frame.availability(&self.bg)
         }
         fn borders(&mut self, now: Instant) -> Vec<FrameEffect> {
+            self.borders_at(now, 1_000.0)
+        }
+        fn borders_at(&mut self, now: Instant, mono: f64) -> Vec<FrameEffect> {
             let a = self.avail();
             self.frame.borders_step(
                 &self.bg,
@@ -729,7 +774,16 @@ mod tests {
                 &mut self.bf,
                 a,
                 now,
+                mono,
             )
+        }
+        /// Block until a gated job of `kind` holds its gate.
+        fn wait_gate(&self, kind: &str) {
+            let got = self
+                .entered
+                .recv_timeout(Duration::from_secs(10))
+                .expect("gated job never entered its gate");
+            assert_eq!(got, kind);
         }
         fn alerts(&mut self, now: Instant, mono: f64) -> Vec<FrameEffect> {
             let a = self.avail();
@@ -907,14 +961,19 @@ mod tests {
 
     #[test]
     fn lost_borders_generation_refetches_once_cancel_first() {
-        let mut r = rig(false);
+        // Gated: the job is parked inside the worker, so no result is ever
+        // buffered; the loss is genuinely of an in-flight generation.
+        let mut r = rig(true);
         let now = r.t0;
         r.borders(now);
         r.respond_borders();
         r.borders(now);
         assert_eq!(r.frame.borders_owner, Some(1));
         assert_eq!(r.fired(), 3);
-        let fx = r.kill_and_supervise(now);
+        r.wait_gate("borders");
+        r.bg.kill_parse_worker_for_test();
+        let (d, fx) = r.supervise(now, 0.0);
+        assert!(d.disconnected && d.results.is_empty(), "no buffered result");
         assert!(logs(&fx).contains("outstanding=borders"));
         assert!(r.frame.borders_lost_refetch);
         // Gate: if the overlay somehow loaded, nothing is lost to refetch.
@@ -1407,7 +1466,7 @@ mod tests {
         r.net.respond(AL_ID, NetPoll::Done(Ok(vec![1, 2, 3])));
         r.adeck_frame(&active);
         assert_eq!(r.adeck.parsing_generation(), Some(1));
-        r.wait_seen(1);
+        r.wait_gate("a-gate");
 
         // Lost 10 s into a 60 s watchdog window.
         r.clock.advance(Duration::from_secs(10));
@@ -1612,7 +1671,7 @@ mod tests {
         respond_text(&mut r, alerts::NET_ID, "{}");
         r.alerts(now, 100.0);
         assert_eq!(r.frame.alerts_owner, Some(1));
-        r.wait_seen(1);
+        r.wait_gate("a-gate");
         r.bg.kill_parse_worker_for_test();
         let (_, fx) = r.supervise(now, 100.0);
         assert!(logs(&fx).contains("outstanding=alerts"));
@@ -1627,6 +1686,172 @@ mod tests {
             assert!(r.alerts(now, 130.0).is_empty(), "no toast");
         }
         assert_eq!(r.fired(), fired + 1, "one retry, then in flight");
+    }
+
+    /// Worker closed after the frame's availability snapshot: every step is
+    /// handed the stale `Accepting` value but must not start new HTTP.
+    #[test]
+    fn mid_frame_close_starts_no_http_and_never_refires_after_restart() {
+        let mut r = rig(false);
+        let now = r.t0;
+        let active = ids(&[AL]);
+        r.bg.kill_parse_worker_for_test();
+        assert_eq!(r.avail(), ParseAvailability::Unavailable);
+        let stale = ParseAvailability::Accepting;
+        r.frame
+            .borders_step(&r.bg, &mut r.net, false, &mut r.bf, stale, now, 1_000.0);
+        r.frame.alerts_step(
+            &r.bg,
+            &mut r.net,
+            false,
+            &mut r.af,
+            &mut r.last_alert,
+            stale,
+            now,
+            1_000.0,
+        );
+        r.frame.nhc_step(
+            &r.bg,
+            &mut r.nhc,
+            &mut r.net,
+            false,
+            &mut r.nf,
+            &mut r.last_nhc,
+            300.0,
+            stale,
+            now,
+            1_000.0,
+        );
+        r.frame
+            .adeck_step(&r.bg, &mut r.adeck, &mut r.net, &active, now, stale, now);
+        assert_eq!(r.fired(), 0, "no request started: {:?}", r.net.fired);
+        assert!(!r.bf && !r.af && !r.nf);
+        assert_eq!(r.adeck.status(AL), SlotStatus::Idle);
+        // After recovery each consumer starts exactly once and never again.
+        r.supervise(now, 1_000.0);
+        assert_eq!(r.avail(), ParseAvailability::Accepting);
+        for _ in 0..5 {
+            r.borders(now);
+            r.alerts(now, 1_000.0);
+            r.nhc(now, 1_000.0);
+            r.adeck_frame(&active);
+        }
+        let mut ids: Vec<&str> = r.net.fired.iter().map(|(id, _)| id.as_str()).collect();
+        let started = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), started, "one start each: {ids:?}");
+        for want in [borders::NET_ID_STATES, alerts::NET_ID, AL_ID] {
+            assert!(ids.contains(&want), "{want} started: {ids:?}");
+        }
+    }
+
+    #[test]
+    fn a_deck_in_flight_poll_continues_when_worker_closes_mid_frame() {
+        let mut r = rig(false);
+        let active = ids(&[AL]);
+        r.adeck_frame(&active);
+        assert_eq!(r.fired(), 1);
+        r.bg.kill_parse_worker_for_test();
+        r.net.respond(AL_ID, NetPoll::Done(Ok(vec![7])));
+        let now = r.clock.now();
+        r.frame.adeck_step(
+            &r.bg,
+            &mut r.adeck,
+            &mut r.net,
+            &active,
+            now,
+            ParseAvailability::Accepting,
+            now,
+        );
+        assert_eq!(r.adeck.status(AL), SlotStatus::Parsing, "reply still taken");
+        assert_eq!(r.fired(), 1);
+    }
+
+    #[test]
+    fn borders_fetch_error_retries_every_thirty_seconds_but_initial_is_immediate() {
+        let mut r = rig(false);
+        let now = r.t0;
+        r.borders_at(now, 5.0);
+        assert_eq!(r.fired(), 3, "initial fetch is immediate");
+        for id in [
+            borders::NET_ID_STATES,
+            borders::NET_ID_COAST,
+            borders::NET_ID_COUNTRY,
+        ] {
+            r.net.respond(id, NetPoll::Done(Err("boom".to_owned())));
+        }
+        let fx = r.borders_at(now, 6.0);
+        assert!(logs(&fx).contains("border fetch failed"));
+        assert!(fx.contains(&FrameEffect::Toast));
+        assert!(!r.bf);
+        assert_eq!(r.fired(), 3, "not refired the same frame");
+        for _ in 0..100 {
+            assert!(r.borders_at(now, 35.999).is_empty());
+        }
+        assert_eq!(r.fired(), 3, "paced");
+        r.borders_at(now, 36.0);
+        assert_eq!(r.fired(), 6, "exactly one retry at +30 s");
+        assert!(r.bf);
+        for _ in 0..100 {
+            r.borders_at(now, 36.0);
+        }
+        assert_eq!(r.fired(), 6);
+    }
+
+    #[test]
+    fn lost_borders_refetch_stays_immediate_despite_error_pacing() {
+        let mut r = rig(true);
+        let now = r.t0;
+        r.borders_at(now, 5.0);
+        r.respond_borders();
+        r.borders_at(now, 5.0);
+        r.wait_gate("borders");
+        r.bg.kill_parse_worker_for_test();
+        r.supervise(now, 5.0);
+        let fired = r.fired();
+        let fx = r.borders_at(now, 5.0);
+        assert!(logs(&fx).contains("borders_refetch_lost"));
+        assert_eq!(r.fired(), fired + 3, "one immediate refetch");
+        assert!(r.frame.borders_error_retry_at.is_none());
+    }
+
+    #[test]
+    fn alerts_fetch_error_retries_at_thirty_seconds_initial_and_persistent() {
+        for loaded in [false, true] {
+            let mut r = rig(false);
+            let now = r.t0;
+            let step = |r: &mut Rig, mono: f64| {
+                let a = r.avail();
+                r.frame.alerts_step(
+                    &r.bg,
+                    &mut r.net,
+                    loaded,
+                    &mut r.af,
+                    &mut r.last_alert,
+                    a,
+                    now,
+                    mono,
+                )
+            };
+            // A loaded overlay's first poll waits out the interval.
+            let start = if loaded { 500.0 } else { 5.0 };
+            step(&mut r, start);
+            assert_eq!(r.fired(), 1, "loaded={loaded}: first fetch");
+            r.net
+                .respond(alerts::NET_ID, NetPoll::Done(Err("boom".to_owned())));
+            let fx = step(&mut r, start + 1.0);
+            assert!(logs(&fx).contains("alert fetch failed"));
+            assert!(fx.contains(&FrameEffect::Toast));
+            for _ in 0..100 {
+                step(&mut r, start + 30.999);
+            }
+            assert_eq!(r.fired(), 1, "loaded={loaded}: paced");
+            for _ in 0..100 {
+                step(&mut r, start + 31.0);
+            }
+            assert_eq!(r.fired(), 2, "loaded={loaded}: one retry at +30 s");
+        }
     }
 
     #[test]
