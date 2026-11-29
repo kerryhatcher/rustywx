@@ -37,6 +37,17 @@ test-doc:
 msrv:
     cargo +$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "rustywx") | .rust_version') test --locked --release --all-features
 
+# Offline release-evidence stage (#47): SHA256SUMS + evidence.json tests
+release-evidence-test:
+    python3 -I -m unittest discover -s scripts/tests -p 'test_release_evidence.py'
+    python3 -I -m unittest discover -s scripts/tests -p 'test_release_sbom.py'
+
+# Rehearse Linux SBOM generation (#47): needs cargo-cyclonedx 0.5.7 on PATH, installed
+# into a private root, e.g. `cargo install --locked --root DIR cargo-cyclonedx@0.5.7`.
+# Example: just release-sbom x86_64-unknown-linux-gnu 0.11.0 rustywx-0.11.0-x86_64-unknown-linux-gnu.tar.gz $(git rev-parse HEAD) out.cdx.json
+release-sbom target version subject source_sha out:
+    python3 -I scripts/release_sbom.py generate --root . --target {{quote(target)}} --version {{quote(version)}} --subject {{quote(subject)}} --source-sha {{quote(source_sha)}} --out {{quote(out)}}
+
 # ── Security ────────────────────────────────────────────────────
 audit:
     # RUSTSEC-2026-0192: ttf-parser 0.21.1 unmaintained, transitive via
