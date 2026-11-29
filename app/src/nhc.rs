@@ -129,6 +129,10 @@ pub struct GisTrackIdentity {
     pub basin: String,
     pub storm_num: u32,
     pub idp_filedate_ms: Option<i64>,
+    #[serde(default)]
+    pub bin_number: String,
+    #[serde(default)]
+    pub name: String,
 }
 
 /// Complete NHC data bundle.
@@ -722,21 +726,24 @@ fn parse_polygon_rings(coords: &Value) -> Option<Vec<Ring>> {
     if rings.is_empty() { None } else { Some(rings) }
 }
 
-/// Parse a GeoJSON LineString coordinates array into a ring.
-fn parse_line_ring(coords: &Value) -> Option<Ring> {
-    let points: Vec<(f64, f64)> = coords
+fn parse_position(value: &Value) -> Option<(f64, f64)> {
+    let coords = value.as_array()?;
+    let lon = coords.first()?.as_f64()?;
+    let lat = coords.get(1)?.as_f64()?;
+    (lon.is_finite()
+        && lat.is_finite()
+        && (-180.0..=180.0).contains(&lon)
+        && (-90.0..=90.0).contains(&lat))
+    .then_some((lat, lon))
+}
+
+fn parse_line_path_strict(coords: &Value) -> Option<Ring> {
+    let points: Ring = coords
         .as_array()?
         .iter()
-        .filter_map(|pt| {
-            let arr = pt.as_array()?;
-            Some((arr.get(1)?.as_f64()?, arr.first()?.as_f64()?))
-        })
-        .collect();
-    if points.len() >= 2 {
-        Some(points)
-    } else {
-        None
-    }
+        .map(parse_position)
+        .collect::<Option<_>>()?;
+    (points.len() >= 2).then_some(points)
 }
 
 fn prop_str(feature: &Value, key: &str) -> String {
@@ -808,175 +815,392 @@ fn parse_track_identity(feature: &Value) -> Option<GisTrackIdentity> {
         basin: canonical_basin(&prop_str(feature, "basin"))?.to_string(),
         storm_num: prop_storm_num(feature, "stormnum")?,
         idp_filedate_ms: prop_i64(feature, "idp_filedate"),
+        bin_number: prop_str(feature, "binnumber").trim().to_string(),
+        name: prop_str(feature, "stormname").trim().to_string(),
     })
 }
 
-/// Extract rings from a single GeoJSON feature.
-fn extract_rings_for_feature(feature: &Value) -> Vec<Ring> {
-    let Some(geometry) = feature.get("geometry") else {
-        return Vec::new();
-    };
-    let Some(geom_type) = geometry.get("type").and_then(Value::as_str) else {
-        return Vec::new();
-    };
-    let Some(coords) = geometry.get("coordinates") else {
-        return Vec::new();
-    };
-    match geom_type {
-        "Polygon" => parse_polygon_rings(coords).unwrap_or_default(),
-        "MultiPolygon" => {
-            let mut rings = Vec::new();
-            if let Some(polygons) = coords.as_array() {
-                for polygon in polygons {
-                    if let Some(r) = parse_polygon_rings(polygon) {
-                        rings.extend(r);
-                    }
-                }
-            }
-            rings
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Evidence<T> {
+    Absent,
+    Known(T),
+    Invalid,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum WeakKey {
+    Bin(String, Evidence<&'static str>, Evidence<u32>),
+    Name(String, Evidence<&'static str>, Evidence<u32>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GisLayer {
+    Cone,
+    Track,
+    Points,
+    Watches,
+}
+
+struct GisRecord<'a> {
+    layer: GisLayer,
+    feature: &'a Value,
+    bin: Option<String>,
+    basin: Evidence<&'static str>,
+    num: Evidence<u32>,
+    name_key: Option<String>,
+    rings: Vec<Ring>,
+    point: Option<(f64, f64)>,
+    tau: Option<f64>,
+}
+
+impl GisRecord<'_> {
+    fn identity(&self) -> Option<(&'static str, u32)> {
+        match (&self.basin, &self.num) {
+            (Evidence::Known(b), Evidence::Known(n)) => Some((*b, *n)),
+            _ => None,
         }
-        "LineString" => parse_line_ring(coords).map(|r| vec![r]).unwrap_or_default(),
-        "MultiLineString" => {
-            let mut rings = Vec::new();
-            if let Some(lines) = coords.as_array() {
-                for line in lines {
-                    if let Some(ring) = parse_line_ring(line) {
-                        rings.push(ring);
-                    }
-                }
-            }
-            rings
+    }
+    fn weak_key(&self) -> WeakKey {
+        if let Some(bin) = &self.bin {
+            WeakKey::Bin(bin.clone(), self.basin.clone(), self.num.clone())
+        } else {
+            WeakKey::Name(
+                self.name_key.clone().expect("usable record has a key"),
+                self.basin.clone(),
+                self.num.clone(),
+            )
         }
-        _ => Vec::new(),
     }
 }
 
-/// Finds the `StormGis` entry a layer feature (`bin_number`, `name`)
-/// belongs to. When the feature carries a non-empty `bin_number`, this
-/// matches **by bin only** — a feature with a bin that matches no known
-/// storm returns `None` rather than falling through to a name match
-/// (review R2-2: NHC's four MapServer layers update independently, so a
-/// feature can show up with a bin that the cone layer hasn't caught up to
-/// yet; falling back to substring matching for it could still attach its
-/// track to a *different*, unrelated storm, exactly the N2 bug this was
-/// meant to fix). The name-substring rule is a fallback only when the
-/// feature has no bin at all, and even then only against storms that
-/// themselves have no bin — a storm with a confirmed bin is never
-/// re-matched by a substring guess.
-fn find_storm_mut<'a>(
-    storms: &'a mut [StormGis],
-    bin_number: &str,
-    name: &str,
-) -> Option<&'a mut StormGis> {
-    if !bin_number.trim().is_empty() {
-        return storms
+fn gis_name_key(name: &str) -> Option<String> {
+    let mut name = name.trim();
+    for prefix in [
+        "Hurricane",
+        "Tropical Storm",
+        "Tropical Depression",
+        "Subtropical Storm",
+        "Subtropical Depression",
+        "Post-Tropical Cyclone",
+        "Potential Tropical Cyclone",
+    ] {
+        if name
+            .get(..prefix.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+            && name.as_bytes().get(prefix.len()) == Some(&b' ')
+        {
+            name = name[prefix.len() + 1..].trim();
+            break;
+        }
+    }
+    (!name.is_empty()).then(|| name.to_ascii_uppercase())
+}
+
+fn gis_record(feature: &Value, layer: GisLayer) -> Option<GisRecord<'_>> {
+    let geometry = feature.get("geometry")?;
+    let kind = geometry.get("type")?.as_str()?;
+    let coords = geometry.get("coordinates")?;
+    let mut point = None;
+    let rings = match (layer, kind) {
+        (GisLayer::Cone, "Polygon") => parse_polygon_rings(coords)?,
+        (GisLayer::Cone, "MultiPolygon") => coords
+            .as_array()?
             .iter()
-            .position(|s| bins_match(&s.bin_number, bin_number))
-            .and_then(|pos| storms.get_mut(pos));
+            .filter_map(parse_polygon_rings)
+            .flatten()
+            .collect(),
+        (GisLayer::Track | GisLayer::Watches, "LineString") => {
+            vec![parse_line_path_strict(coords)?]
+        }
+        (GisLayer::Track, "MultiLineString") => coords
+            .as_array()?
+            .iter()
+            .map(parse_line_path_strict)
+            .collect::<Option<Vec<_>>>()?,
+        (GisLayer::Watches, "MultiLineString") => coords
+            .as_array()?
+            .iter()
+            .filter_map(parse_line_path_strict)
+            .collect(),
+        (GisLayer::Points, "Point") => {
+            point = Some(parse_position(coords)?);
+            Vec::new()
+        }
+        _ => return None,
+    };
+    if layer != GisLayer::Points && rings.is_empty() {
+        return None;
     }
-    storms
-        .iter_mut()
-        .find(|s| s.bin_number.trim().is_empty() && name.contains(&s.name))
+    let bin = prop_str(feature, "binnumber").trim().to_ascii_uppercase();
+    let bin = (!bin.is_empty()).then_some(bin);
+    let basin = match feature.get("properties").and_then(|p| p.get("basin")) {
+        None | Some(Value::Null) => Evidence::Absent,
+        Some(Value::String(raw)) if raw.trim().is_empty() => Evidence::Absent,
+        Some(Value::String(raw)) => canonical_basin(raw).map_or(Evidence::Invalid, Evidence::Known),
+        Some(_) => Evidence::Invalid,
+    };
+    let num_value = feature.get("properties").and_then(|p| p.get("stormnum"));
+    let num = if num_value.is_none_or(Value::is_null) {
+        Evidence::Absent
+    } else if let Some(n) = prop_storm_num(feature, "stormnum") {
+        Evidence::Known(n)
+    } else {
+        Evidence::Invalid
+    };
+    let name_key = gis_name_key(&prop_str(feature, "stormname"));
+    if bin.is_none()
+        && name_key.is_none()
+        && !matches!((&basin, &num), (Evidence::Known(_), Evidence::Known(_)))
+    {
+        return None;
+    }
+    let tau = feature
+        .get("properties")
+        .and_then(|p| p.get("tau"))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite());
+    Some(GisRecord {
+        layer,
+        feature,
+        bin,
+        basin,
+        num,
+        name_key,
+        rings,
+        point,
+        tau,
+    })
 }
 
-/// Parse all GIS storm data from four MapServer layer JSON responses.
-/// Layers: 5 = forecast points, 6 = track, 7 = cone, 8 = watches/warnings.
+fn cmp_ring(a: &Ring, b: &Ring) -> std::cmp::Ordering {
+    a.iter()
+        .zip(b)
+        .map(|(a, b)| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)))
+        .find(|o| !o.is_eq())
+        .unwrap_or_else(|| a.len().cmp(&b.len()))
+}
+fn cmp_rings(a: &[Ring], b: &[Ring]) -> std::cmp::Ordering {
+    a.iter()
+        .zip(b)
+        .map(|(a, b)| cmp_ring(a, b))
+        .find(|o| !o.is_eq())
+        .unwrap_or_else(|| a.len().cmp(&b.len()))
+}
+fn cmp_optional_float(a: Option<f64>, b: Option<f64>) -> std::cmp::Ordering {
+    match (a, b) {
+        (Some(a), Some(b)) => a.total_cmp(&b),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
+}
+fn cmp_record(a: &GisRecord<'_>, b: &GisRecord<'_>) -> std::cmp::Ordering {
+    let mut order = prop_i64(b.feature, "idp_filedate").cmp(&prop_i64(a.feature, "idp_filedate"));
+    for key in [
+        "stormname",
+        "stormtype",
+        "basin",
+        "advisnum",
+        "advdate",
+        "binnumber",
+    ] {
+        order = order.then_with(|| prop_str(a.feature, key).cmp(&prop_str(b.feature, key)));
+    }
+    order
+        .then_with(|| a.basin.cmp(&b.basin))
+        .then_with(|| a.num.cmp(&b.num))
+        .then_with(|| cmp_rings(&a.rings, &b.rings))
+        .then_with(|| match (a.point, b.point) {
+            (Some(a), Some(b)) => a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)),
+            _ => std::cmp::Ordering::Equal,
+        })
+        .then_with(|| cmp_optional_float(a.tau, b.tau))
+        .then_with(|| prop_str(a.feature, "datelbl").cmp(&prop_str(b.feature, "datelbl")))
+        .then_with(|| prop_str(a.feature, "tcww").cmp(&prop_str(b.feature, "tcww")))
+}
+
+#[derive(Default)]
+struct GisGroup<'a> {
+    bins: std::collections::BTreeSet<String>,
+    names: std::collections::BTreeSet<String>,
+    records: Vec<GisRecord<'a>>,
+}
+
+fn assemble_group(mut group: GisGroup<'_>) -> StormGis {
+    group.records.sort_by(cmp_record);
+    let records = &group.records;
+    let mut cones: Vec<_> = records
+        .iter()
+        .filter(|r| r.layer == GisLayer::Cone)
+        .collect();
+    cones.dedup_by(|a, b| cmp_record(a, b).is_eq());
+    if let Some(first) = cones.first() {
+        let date = prop_i64(first.feature, "idp_filedate");
+        cones.retain(|r| prop_i64(r.feature, "idp_filedate") == date);
+    }
+    let mut tracks: Vec<_> = records
+        .iter()
+        .filter(|r| r.layer == GisLayer::Track)
+        .collect();
+    tracks.dedup_by(|a, b| cmp_record(a, b).is_eq());
+    if let Some(first) = tracks.first() {
+        let date = prop_i64(first.feature, "idp_filedate");
+        tracks.retain(|r| prop_i64(r.feature, "idp_filedate") == date);
+    }
+    if tracks.len() > 1 {
+        eprintln!("NHC GIS: conflicting tracks");
+    }
+    let track = (tracks.len() == 1).then(|| tracks[0]);
+    let source = cones
+        .first()
+        .copied()
+        .or(track)
+        .or_else(|| tracks.first().copied())
+        .or_else(|| records.iter().find(|r| r.layer == GisLayer::Watches))
+        .or_else(|| records.iter().find(|r| r.layer == GisLayer::Points))
+        .expect("group has records");
+    let mut points: Vec<(f64, f64, String, Option<f64>)> = Vec::new();
+    for r in records.iter().filter(|r| r.layer == GisLayer::Points) {
+        let (lat, lon) = r.point.expect("point record");
+        let label = prop_str(r.feature, "datelbl");
+        if let Some(existing) = points
+            .iter_mut()
+            .find(|p| p.0.total_cmp(&lat).is_eq() && p.1.total_cmp(&lon).is_eq() && p.2 == label)
+        {
+            if cmp_optional_float(r.tau, existing.3).is_lt() {
+                existing.3 = r.tau;
+            }
+        } else {
+            points.push((lat, lon, label, r.tau));
+        }
+    }
+    points.sort_by(|a, b| {
+        cmp_optional_float(a.3, b.3)
+            .then_with(|| a.0.total_cmp(&b.0))
+            .then_with(|| a.1.total_cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    let mut watches: Vec<_> = records
+        .iter()
+        .filter(|r| r.layer == GisLayer::Watches)
+        .flat_map(|r| {
+            r.rings
+                .iter()
+                .map(|ring| (ring.clone(), prop_str(r.feature, "tcww")))
+        })
+        .collect();
+    watches.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| cmp_ring(&a.0, &b.0)));
+    watches.dedup_by(|a, b| a.1 == b.1 && cmp_ring(&a.0, &b.0).is_eq());
+    StormGis {
+        name: prop_str(source.feature, "stormname"),
+        storm_type: prop_str(source.feature, "stormtype"),
+        basin: prop_str(source.feature, "basin"),
+        bin_number: if group.bins.len() == 1 {
+            group.bins.first().cloned().unwrap_or_default()
+        } else {
+            String::new()
+        },
+        advisory_num: prop_str(source.feature, "advisnum"),
+        advisory_date: prop_str(source.feature, "advdate"),
+        idp_filedate_ms: track
+            .and_then(|r| prop_i64(r.feature, "idp_filedate"))
+            .or_else(|| {
+                cones
+                    .first()
+                    .and_then(|r| prop_i64(r.feature, "idp_filedate"))
+            }),
+        track_identity: track.and_then(|r| parse_track_identity(r.feature)),
+        cone: cones.iter().flat_map(|r| r.rings.clone()).collect(),
+        track: track.map_or_else(Vec::new, |r| r.rings.clone()),
+        points: points.into_iter().map(|(a, b, c, _)| (a, b, c)).collect(),
+        watches_warnings: watches,
+    }
+}
+
+/// Parse all GIS storm data from four independent MapServer layers.
 pub fn parse_gis_storms(
     cone_json: Option<&Value>,
     track_json: Option<&Value>,
     points_json: Option<&Value>,
     ww_json: Option<&Value>,
 ) -> Vec<StormGis> {
-    let mut storms: Vec<StormGis> = Vec::new();
-
-    if let Some(cone) = cone_json
-        && let Some(features) = cone.get("features").and_then(Value::as_array)
-    {
-        for feature in features {
-            let name = prop_str(feature, "stormname");
-            if name.is_empty() {
-                continue;
-            }
-            storms.push(StormGis {
-                name,
-                storm_type: prop_str(feature, "stormtype"),
-                basin: prop_str(feature, "basin"),
-                bin_number: prop_str(feature, "binnumber"),
-                advisory_num: prop_str(feature, "advisnum"),
-                advisory_date: prop_str(feature, "advdate"),
-                idp_filedate_ms: prop_i64(feature, "idp_filedate"),
-                track_identity: None,
-                cone: extract_rings_for_feature(feature),
-                track: Vec::new(),
-                points: Vec::new(),
-                watches_warnings: Vec::new(),
-            });
-        }
-    }
-
-    // Preserve the track timestamp for display; suppression uses the track identity.
-    if let Some(track) = track_json
-        && let Some(features) = track.get("features").and_then(Value::as_array)
-    {
-        for feature in features {
-            let name = prop_str(feature, "stormname");
-            let bin = prop_str(feature, "binnumber");
-            if let Some(storm) = find_storm_mut(&mut storms, &bin, &name) {
-                let rings = extract_rings_for_feature(feature);
-                storm.track_identity = if rings.is_empty() {
-                    None
+    use std::collections::BTreeMap;
+    let mut verified: BTreeMap<(&str, u32), GisGroup<'_>> = BTreeMap::new();
+    let mut weak = Vec::new();
+    for (json, layer) in [
+        (cone_json, GisLayer::Cone),
+        (track_json, GisLayer::Track),
+        (points_json, GisLayer::Points),
+        (ww_json, GisLayer::Watches),
+    ] {
+        if let Some(features) = json
+            .and_then(|j| j.get("features"))
+            .and_then(Value::as_array)
+        {
+            for record in features.iter().filter_map(|f| gis_record(f, layer)) {
+                if let Some(identity) = record.identity() {
+                    let group = verified.entry(identity).or_default();
+                    if let Some(bin) = &record.bin {
+                        group.bins.insert(bin.clone());
+                    }
+                    if let Some(name) = &record.name_key {
+                        group.names.insert(name.clone());
+                    }
+                    group.records.push(record);
                 } else {
-                    parse_track_identity(feature)
-                };
-                storm.track = rings;
-                if let Some(ms) = prop_i64(feature, "idp_filedate") {
-                    storm.idp_filedate_ms = Some(ms);
+                    weak.push(record);
                 }
             }
         }
     }
-
-    // Merge forecast points. The points layer (5) uses a full "Tropical
-    // Storm Fausto" style stormname, while the cone layer (7) uses just
-    // "Fausto" — the name-substring fallback above handles that shape
-    // mismatch when binnumber isn't available on this layer.
-    if let Some(points) = points_json
-        && let Some(features) = points.get("features").and_then(Value::as_array)
-    {
-        for feature in features {
-            let name = prop_str(feature, "stormname");
-            let bin = prop_str(feature, "binnumber");
-            if let Some(storm) = find_storm_mut(&mut storms, &bin, &name)
-                && let Some(geom) = feature.get("geometry")
-                && let Some(coords) = geom.get("coordinates").and_then(Value::as_array)
-                && let (Some(lon), Some(lat)) = (
-                    coords.first().and_then(|v| v.as_f64()),
-                    coords.get(1).and_then(|v| v.as_f64()),
-                )
-            {
-                let label = prop_str(feature, "datelbl");
-                storm.points.push((lat, lon, label));
-            }
+    for group in verified.values() {
+        if group.bins.len() > 1 {
+            eprintln!("NHC GIS: conflicting bins");
         }
     }
-
-    // Merge watches/warnings.
-    if let Some(ww) = ww_json
-        && let Some(features) = ww.get("features").and_then(Value::as_array)
-    {
-        for feature in features {
-            let name = prop_str(feature, "stormname");
-            let bin = prop_str(feature, "binnumber");
-            let ww_type = prop_str(feature, "tcww");
-            if let Some(storm) = find_storm_mut(&mut storms, &bin, &name) {
-                for ring in extract_rings_for_feature(feature) {
-                    storm.watches_warnings.push((ring, ww_type.clone()));
+    let mut weak_groups: BTreeMap<WeakKey, GisGroup<'_>> = BTreeMap::new();
+    for record in weak {
+        let claimants: Vec<_> = verified
+            .iter()
+            .filter(|(_, g)| {
+                if let Some(bin) = &record.bin {
+                    g.bins.contains(bin)
+                } else {
+                    record
+                        .name_key
+                        .as_ref()
+                        .is_some_and(|name| g.names.contains(name))
                 }
+            })
+            .map(|(k, _)| *k)
+            .collect();
+        if claimants.is_empty() {
+            let group = weak_groups.entry(record.weak_key()).or_default();
+            if let Some(bin) = &record.bin {
+                group.bins.insert(bin.clone());
             }
+            group.records.push(record);
+        } else if claimants.len() == 1 {
+            let id = claimants[0];
+            let group = verified.get_mut(&id).expect("claimant exists");
+            let veto = matches!(&record.basin, Evidence::Invalid)
+                || matches!(&record.num, Evidence::Invalid)
+                || matches!(&record.basin, Evidence::Known(b) if *b != id.0)
+                || matches!(&record.num, Evidence::Known(n) if *n != id.1);
+            if !veto && group.bins.len() <= 1 && (record.bin.is_some() || group.bins.is_empty()) {
+                group.records.push(record);
+            } else {
+                eprintln!("NHC GIS: rejected weak record");
+            }
+        } else {
+            eprintln!("NHC GIS: ambiguous weak record");
         }
     }
-
-    storms
+    verified
+        .into_values()
+        .chain(weak_groups.into_values())
+        .map(assemble_group)
+        .collect()
 }
 
 // ── Fetch state machine ──────────────────────────────────────────────────
@@ -1556,7 +1780,7 @@ mod tests {
 
     #[test]
     fn track_identity_follows_stored_geometry_and_its_own_properties() {
-        let cone = serde_json::json!({"features":[{"properties":{"stormname":"Nadine","basin":"AL","binnumber":"AT2","stormnum":12.0,"idp_filedate":1000},"geometry":null}]});
+        let cone = serde_json::json!({"features":[{"properties":{"stormname":"Nadine","basin":"AL","binnumber":"AT2","stormnum":15.0,"idp_filedate":1000},"geometry":{"type":"Polygon","coordinates":[[[-80,10],[-81,11],[-80,10]]]}}]});
         let mut track = serde_json::json!({"features":[{"properties":{"stormname":"Nadine","basin":"AL","binnumber":" at2 ","stormnum":15.0,"idp_filedate":2000},"geometry":{"type":"LineString","coordinates":[[-80,10],[-81,11]]}}]});
         let parsed = parse_gis_storms(Some(&cone), Some(&track), None, None);
         assert!(!parsed[0].track.is_empty());
@@ -1565,7 +1789,9 @@ mod tests {
             Some(GisTrackIdentity {
                 basin: "AL".into(),
                 storm_num: 15,
-                idp_filedate_ms: Some(2000)
+                idp_filedate_ms: Some(2000),
+                bin_number: "at2".into(),
+                name: "Nadine".into(),
             })
         );
         track["features"][0]["properties"]
@@ -1599,8 +1825,8 @@ mod tests {
         empty["geometry"] = serde_json::Value::Null;
         track["features"].as_array_mut().unwrap().push(empty);
         let parsed = parse_gis_storms(Some(&cone), Some(&track), None, None);
-        assert!(parsed[0].track.is_empty());
-        assert!(parsed[0].track_identity.is_none());
+        assert!(!parsed[0].track.is_empty());
+        assert!(parsed[0].track_identity.is_some());
         assert!(
             parse_gis_storms(Some(&cone), None, None, None)[0]
                 .track_identity
@@ -2001,18 +2227,18 @@ mod tests {
     }
 
     #[test]
-    fn parse_gis_storms_matches_points_by_substring() {
+    fn parse_gis_storms_matches_points_by_storm_type_prefix() {
         // Points layer uses "Tropical Storm Fausto" but cone uses "Fausto"
         let cone_json: Value = serde_json::from_str(r#"{
             "features": [{
-                "properties": {"stormname": "Fausto", "stormtype": "TS", "basin": "EP", "advisnum": "7", "advdate": "2026-07-20"},
+                "properties": {"stormname": "Fausto", "stormtype": "TS", "basin": "EP", "stormnum": 3, "advisnum": "7", "advdate": "2026-07-20"},
                 "geometry": {"type": "Polygon", "coordinates": [[[-80.0, 25.0], [-81.0, 26.0], [-80.5, 27.0], [-80.0, 25.0]]]}
             }]
         }"#).unwrap();
         let points_json: Value = serde_json::from_str(
             r#"{
             "features": [{
-                "properties": {"stormname": "Tropical Storm Fausto", "datelbl": "8:00 AM Mon"},
+                "properties": {"stormname": "Tropical Storm Fausto", "basin": "EP", "datelbl": "8:00 AM Mon"},
                 "geometry": {"type": "Point", "coordinates": [-116.4, 13.5]}
             }]
         }"#,
@@ -2040,7 +2266,7 @@ mod tests {
                     "geometry": {"type": "Polygon", "coordinates": [[[-80.0, 25.0], [-81.0, 26.0], [-80.5, 27.0], [-80.0, 25.0]]]}
                 },
                 {
-                    "properties": {"stormname": "Fourteen-E", "stormtype": "HU", "basin": "EP", "binnumber": "EP3", "advisnum": "9", "advdate": "2026-08-01"},
+                    "properties": {"stormname": "Fourteen-E", "stormtype": "HU", "basin": "EP", "stormnum": 14, "binnumber": "EP3", "advisnum": "9", "advdate": "2026-08-01"},
                     "geometry": {"type": "Polygon", "coordinates": [[[-120.0, 15.0], [-121.0, 16.0], [-120.5, 17.0], [-120.0, 15.0]]]}
                 }
             ]
@@ -2078,7 +2304,7 @@ mod tests {
         let cone_json: Value = serde_json::from_str(
             r#"{
             "features": [{
-                "properties": {"stormname": "TD Fifteen", "stormtype": "TD", "basin": "AT", "binnumber": "AT3", "advisnum": "2", "advdate": "2026-08-02"},
+                "properties": {"stormname": "TD Fifteen", "stormtype": "TD", "basin": "AT", "stormnum": 15, "binnumber": "AT3", "advisnum": "2", "advdate": "2026-08-02"},
                 "geometry": {"type": "Polygon", "coordinates": [[[-80.0, 25.0], [-81.0, 26.0], [-80.5, 27.0], [-80.0, 25.0]]]}
             }]
         }"#,
@@ -2128,7 +2354,7 @@ mod tests {
         )
         .unwrap();
         let storms = parse_gis_storms(Some(&cone_json), Some(&track_json), None, None);
-        assert_eq!(storms.len(), 1, "Sixteen-E has no cone entry to attach to");
+        assert_eq!(storms.len(), 2);
         assert!(
             storms[0].track.is_empty(),
             "Six must not inherit Sixteen-E's track just because its bin went unmatched"
@@ -2148,7 +2374,7 @@ mod tests {
                     "geometry": {"type": "Polygon", "coordinates": [[[-80.0, 25.0], [-81.0, 26.0], [-80.5, 27.0], [-80.0, 25.0]]]}
                 },
                 {
-                    "properties": {"stormname": "Sixteen-E", "stormtype": "HU", "basin": "EP", "binnumber": "EP3", "advisnum": "9", "advdate": "2026-08-01"},
+                    "properties": {"stormname": "Sixteen-E", "stormtype": "HU", "basin": "EP", "stormnum": 16, "binnumber": "EP3", "advisnum": "9", "advdate": "2026-08-01"},
                     "geometry": {"type": "Polygon", "coordinates": [[[-120.0, 15.0], [-121.0, 16.0], [-120.5, 17.0], [-120.0, 15.0]]]}
                 }
             ]
@@ -2182,7 +2408,7 @@ mod tests {
                     "geometry": {"type": "Polygon", "coordinates": [[[-80.0, 25.0], [-81.0, 26.0], [-80.5, 27.0], [-80.0, 25.0]]]}
                 },
                 {
-                    "properties": {"stormname": "Sixteen-E", "stormtype": "HU", "basin": "EP", "binnumber": "EP3", "advisnum": "9", "advdate": "2026-08-01"},
+                    "properties": {"stormname": "Sixteen-E", "stormtype": "HU", "basin": "EP", "stormnum": 16, "binnumber": "EP3", "advisnum": "9", "advdate": "2026-08-01"},
                     "geometry": {"type": "Polygon", "coordinates": [[[-120.0, 15.0], [-121.0, 16.0], [-120.5, 17.0], [-120.0, 15.0]]]}
                 }
             ]
@@ -2212,8 +2438,11 @@ mod tests {
         let points = serde_json::json!({"features":[{"properties":{"stormname":"Hurricane Sixteen-E","binnumber":"EP3","datelbl":"test"},"geometry":{"type":"Point","coordinates":[-116.4,13.5]}}]});
         let watches = serde_json::json!({"features":[{"properties":{"stormname":"Hurricane Sixteen-E","binnumber":"EP3","tcww":"HW"},"geometry":{"type":"LineString","coordinates":[[-120.0,15.0],[-121.0,16.0]]}}]});
         let storms = parse_gis_storms(Some(&cone), None, Some(&points), Some(&watches));
-        assert_eq!(storms.len(), 1);
-        storms.into_iter().next().unwrap()
+        assert_eq!(storms.len(), 2);
+        let other = storms.iter().find(|s| s.bin_number == "EP3").unwrap();
+        assert_eq!(other.points.len(), 1);
+        assert_eq!(other.watches_warnings.len(), 1);
+        storms.into_iter().find(|s| s.name == "Six").unwrap()
     }
 
     #[test]
@@ -2224,5 +2453,196 @@ mod tests {
     #[test]
     fn unmatched_bin_does_not_attach_watches_by_name() {
         assert!(unmatched_bin_storm().watches_warnings.is_empty());
+    }
+    #[test]
+    fn cone_less_tracks_and_ambiguous_weak_records_are_order_independent() {
+        let mut tracks = serde_json::json!({"features":[
+            {"properties":{"stormname":"Kirk","basin":"AL","stormnum":12,"binnumber":"AT2","idp_filedate":10},"geometry":{"type":"LineString","coordinates":[[-80,10],[-81,11]]}},
+            {"properties":{"stormname":"Nadine","basin":"AL","stormnum":15,"binnumber":"AT2","idp_filedate":10},"geometry":{"type":"LineString","coordinates":[[-70,10],[-71,11]]}}
+        ]});
+        let points = serde_json::json!({"features":[{"properties":{"stormname":"Nadine","binnumber":"AT2"},"geometry":{"type":"Point","coordinates":[-70,10]}}]});
+        let cones = serde_json::json!({"features":[
+            {"properties":{"stormname":"Kirk","basin":"AL","stormnum":12,"binnumber":"AT2"},"geometry":{"type":"Polygon","coordinates":[[[-80,10],[-81,11],[-80,10]]]}},
+            {"properties":{"stormname":"Nadine","basin":"AL","stormnum":15,"binnumber":"AT2"},"geometry":{"type":"Polygon","coordinates":[[[-70,10],[-71,11],[-70,10]]]}}
+        ]});
+        let first = parse_gis_storms(Some(&cones), Some(&tracks), Some(&points), None);
+        tracks["features"].as_array_mut().unwrap().reverse();
+        let reversed = parse_gis_storms(Some(&cones), Some(&tracks), Some(&points), None);
+        assert_eq!(
+            serde_json::to_value(&first).unwrap(),
+            serde_json::to_value(&reversed).unwrap()
+        );
+        assert_eq!(first.len(), 2);
+        assert!(
+            first
+                .iter()
+                .all(|s| !s.cone.is_empty() && !s.track.is_empty() && s.points.is_empty())
+        );
+        assert_eq!(first[0].track_identity.as_ref().unwrap().storm_num, 12);
+        assert_eq!(first[1].track_identity.as_ref().unwrap().storm_num, 15);
+    }
+
+    #[test]
+    fn invalid_tracks_do_not_bridge_or_compete_with_valid_tracks() {
+        let mut tracks = serde_json::json!({"features":[
+            {"properties":{"stormname":"Nadine","basin":"AL","stormnum":15,"binnumber":"AT2"},"geometry":{"type":"LineString","coordinates":[[-80,10],[null,11],[-82,12]]}},
+            {"properties":{"stormname":"Nadine","basin":"AL","stormnum":15,"binnumber":"AT2"},"geometry":{"type":"LineString","coordinates":[[-80,10],[-81,11]]}}
+        ]});
+        let first = parse_gis_storms(None, Some(&tracks), None, None);
+        tracks["features"].as_array_mut().unwrap().reverse();
+        let reversed = parse_gis_storms(None, Some(&tracks), None, None);
+        assert_eq!(
+            serde_json::to_value(&first).unwrap(),
+            serde_json::to_value(&reversed).unwrap()
+        );
+        assert_eq!(first[0].track[0], vec![(10.0, -80.0), (11.0, -81.0)]);
+    }
+    #[test]
+    fn weak_evidence_and_conflicting_tracks_are_not_joined() {
+        let cone = serde_json::json!({"features":[{"properties":{"stormname":"Nadine","basin":"AL","stormnum":15,"binnumber":"AT2"},"geometry":{"type":"Polygon","coordinates":[[[-80,10],[-81,11],[-80,10]]]}}]});
+        let mut points = serde_json::json!({"features":[{"properties":{"stormname":"Nadine","basin":"EP","binnumber":"AT2"},"geometry":{"type":"Point","coordinates":[-80,10]}}]});
+        let parsed = parse_gis_storms(Some(&cone), None, Some(&points), None);
+        assert_eq!(parsed.len(), 1);
+        assert!(parsed[0].points.is_empty());
+        points["features"][0]["properties"]["basin"] = serde_json::json!("AL");
+        assert_eq!(
+            parse_gis_storms(Some(&cone), None, Some(&points), None)[0]
+                .points
+                .len(),
+            1
+        );
+        let tracks = serde_json::json!({"features":[
+            {"properties":{"stormname":"Nadine","basin":"AL","stormnum":15,"binnumber":"AT2","idp_filedate":10},"geometry":{"type":"LineString","coordinates":[[-80,10],[-81,11]]}},
+            {"properties":{"stormname":"Nadine","basin":"AL","stormnum":15,"binnumber":"AT2","idp_filedate":10},"geometry":{"type":"LineString","coordinates":[[-81,11],[-80,10]]}}
+        ]});
+        let parsed = parse_gis_storms(Some(&cone), Some(&tracks), None, None);
+        assert!(parsed[0].track.is_empty());
+        assert!(parsed[0].track_identity.is_none());
+    }
+    #[test]
+    fn validates_coordinate_range_and_keeps_only_valid_watch_paths() {
+        for coordinates in [serde_json::json!([-180, -90]), serde_json::json!([180, 90])] {
+            assert!(parse_position(&coordinates).is_some());
+        }
+        for coordinates in [
+            serde_json::json!([-180.01, 0]),
+            serde_json::json!([180.01, 0]),
+            serde_json::json!([0, -90.01]),
+            serde_json::json!([0, 90.01]),
+            serde_json::json!([null, 0]),
+        ] {
+            assert!(parse_position(&coordinates).is_none());
+        }
+        let watches = serde_json::json!({"features":[{"properties":{"stormname":"Nine","binnumber":"AT9","tcww":"HW"},"geometry":{"type":"MultiLineString","coordinates":[[[-80,10],[-81,11]],[[-80,10],[0,95]]]}}]});
+        let parsed = parse_gis_storms(None, None, None, Some(&watches));
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].watches_warnings.len(), 1);
+        let mut track = watches.clone();
+        track["features"][0]["geometry"]["type"] = serde_json::json!("MultiLineString");
+        assert!(parse_gis_storms(None, Some(&track), None, None).is_empty());
+    }
+    #[test]
+    fn weak_groups_do_not_learn_keys_and_conflicted_bins_reject_claimants() {
+        let mut points = serde_json::json!({"features":[
+            {"properties":{"stormname":"Nine","binnumber":"AT9"},"geometry":{"type":"Point","coordinates":[-80,10]}},
+            {"properties":{"stormname":"Tropical Storm Nine"},"geometry":{"type":"Point","coordinates":[-81,11]}},
+            {"properties":{"stormname":"Nine","binnumber":"AT9","basin":"AL"},"geometry":{"type":"Point","coordinates":[-82,12]}}
+        ]});
+        let first = parse_gis_storms(None, None, Some(&points), None);
+        points["features"].as_array_mut().unwrap().reverse();
+        assert_eq!(
+            serde_json::to_value(&first).unwrap(),
+            serde_json::to_value(parse_gis_storms(None, None, Some(&points), None)).unwrap()
+        );
+        assert_eq!(first.len(), 3);
+        let cones = serde_json::json!({"features":[
+            {"properties":{"stormname":"Nine","basin":"AL","stormnum":9,"binnumber":"AT9"},"geometry":{"type":"Polygon","coordinates":[[[-80,10],[-81,11],[-80,10]]]}},
+            {"properties":{"stormname":"Nine","basin":"AL","stormnum":9,"binnumber":"AT1"},"geometry":{"type":"Polygon","coordinates":[[[-80,10],[-81,11],[-80,10]]]}}
+        ]});
+        points["features"].as_array_mut().unwrap().retain(|f| {
+            f["properties"]["binnumber"] == "AT9" && f["properties"].get("basin").is_none()
+        });
+        let parsed = parse_gis_storms(Some(&cones), None, Some(&points), None);
+        assert_eq!(parsed.len(), 1);
+        assert!(parsed[0].bin_number.is_empty() && parsed[0].points.is_empty());
+    }
+    #[test]
+    fn storm_name_keys_strip_only_recognized_prefixes() {
+        for prefix in [
+            "Hurricane",
+            "Tropical Storm",
+            "Tropical Depression",
+            "Subtropical Storm",
+            "Subtropical Depression",
+            "Post-Tropical Cyclone",
+            "Potential Tropical Cyclone",
+        ] {
+            assert_eq!(
+                gis_name_key(&format!("{prefix} Fausto")),
+                gis_name_key("Fausto")
+            );
+        }
+        assert_ne!(gis_name_key("Sixteen-E"), gis_name_key("Six"));
+        assert_ne!(gis_name_key("Super Fausto"), gis_name_key("Fausto"));
+    }
+    #[test]
+    fn partial_layers_preserve_storms_and_healthy_output() {
+        let cone = serde_json::json!({"features":[{"properties":{"stormname":"Jerry","stormtype":"TS","basin":"AL","stormnum":9,"binnumber":"AT3","advisnum":"4","advdate":"today","idp_filedate":100},"geometry":{"type":"Polygon","coordinates":[[[-80,10],[-81,11],[-80,10]]]}}]});
+        let track = serde_json::json!({"features":[{"properties":{"stormname":"Jerry","basin":"AL","stormnum":9,"binnumber":"AT3","idp_filedate":100},"geometry":{"type":"LineString","coordinates":[[-80,10],[-81,11]]}}]});
+        let points = serde_json::json!({"features":[{"properties":{"stormname":"Jerry","binnumber":"AT3","datelbl":"now"},"geometry":{"type":"Point","coordinates":[-80,10]}}]});
+        let watches = serde_json::json!({"features":[{"properties":{"stormname":"Jerry","binnumber":"AT3","tcww":"HW"},"geometry":{"type":"LineString","coordinates":[[-80,10],[-81,11]]}}]});
+        let healthy = parse_gis_storms(Some(&cone), Some(&track), Some(&points), Some(&watches));
+        assert_eq!(
+            serde_json::to_value(&healthy).unwrap(),
+            serde_json::json!([{
+                "name":"Jerry","storm_type":"TS","basin":"AL","bin_number":"AT3","advisory_num":"4","advisory_date":"today","idp_filedate_ms":100,
+                "track_identity":{"basin":"AL","storm_num":9,"idp_filedate_ms":100,"bin_number":"AT3","name":"Jerry"},
+                "cone":[[[10.0,-80.0],[11.0,-81.0],[10.0,-80.0]]],"track":[[[10.0,-80.0],[11.0,-81.0]]],"points":[[10.0,-80.0,"now"]],"watches_warnings":[[[[10.0,-80.0],[11.0,-81.0]],"HW"]]
+            }])
+        );
+        let empty = serde_json::json!({"features":[]});
+        for c in [None, Some(&empty)] {
+            let parsed = parse_gis_storms(c, Some(&track), Some(&points), Some(&watches));
+            assert_eq!(parsed.len(), 1);
+            assert!(parsed[0].cone.is_empty());
+            assert_eq!(parsed[0].track, healthy[0].track);
+            assert_eq!(parsed[0].points, healthy[0].points);
+            assert_eq!(parsed[0].watches_warnings, healthy[0].watches_warnings);
+        }
+        let mut other_track = track.clone();
+        other_track["features"][0]["properties"]["stormname"] = serde_json::json!("Kirk");
+        other_track["features"][0]["properties"]["stormnum"] = serde_json::json!(12);
+        other_track["features"][0]["properties"]["binnumber"] = serde_json::json!("AT2");
+        let mut other_points = points.clone();
+        other_points["features"][0]["properties"]["stormname"] = serde_json::json!("Kirk");
+        other_points["features"][0]["properties"]["binnumber"] = serde_json::json!("AT2");
+        other_points["features"][0]["properties"]["basin"] = serde_json::json!("AL");
+        other_points["features"][0]["properties"]["stormnum"] = serde_json::json!(12);
+        let parsed = parse_gis_storms(Some(&cone), Some(&other_track), Some(&other_points), None);
+        assert_eq!(parsed.len(), 2);
+        assert!(
+            !parsed
+                .iter()
+                .find(|s| s.name == "Jerry")
+                .unwrap()
+                .cone
+                .is_empty()
+        );
+        let other = parsed.iter().find(|s| s.name == "Kirk").unwrap();
+        assert!(other.cone.is_empty() && !other.track.is_empty() && other.points.len() == 1);
+    }
+
+    #[test]
+    fn tied_track_copies_with_missing_identity_conflict() {
+        let mut tracks = serde_json::json!({"features":[
+            {"properties":{"stormname":"Jerry","basin":"AL","stormnum":9,"binnumber":"AT3","idp_filedate":100},"geometry":{"type":"LineString","coordinates":[[-80,10],[-81,11]]}},
+            {"properties":{"stormname":"Jerry","basin":"AL","binnumber":"AT3","idp_filedate":100},"geometry":{"type":"LineString","coordinates":[[-80,10],[-81,11]]}}
+        ]});
+        for _ in 0..2 {
+            let parsed = parse_gis_storms(None, Some(&tracks), None, None);
+            assert_eq!(parsed.len(), 1);
+            assert!(parsed[0].track.is_empty() && parsed[0].track_identity.is_none());
+            tracks["features"].as_array_mut().unwrap().reverse();
+        }
     }
 }
