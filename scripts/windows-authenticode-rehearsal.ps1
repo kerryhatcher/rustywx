@@ -3,8 +3,7 @@ $binary = Join-Path $env:GITHUB_WORKSPACE 'target/x86_64-pc-windows-msvc/release
 $unsigned = Join-Path $env:RUNNER_TEMP 'wx48-unsigned.exe'
 $altered = Join-Path $env:RUNNER_TEMP 'wx48-altered.exe'
 $certificate = $null
-$root = $null
-$rootOpen = $false
+$publicCertPath = Join-Path $env:RUNNER_TEMP 'wx48-public.cer'
 
 function Test-ExpectedSigner($Signature, [string] $Thumbprint) {
     return $Signature.Status -eq 'Valid' -and
@@ -32,15 +31,21 @@ try {
     if ($size -eq 0 -or $offset -eq 0 -or $offset -ge $bytes.Length) { throw 'Invalid first PE section' }
     Copy-Item -LiteralPath $binary -Destination $unsigned
 
+    Write-Host 'Creating ephemeral certificate...'
     $certificate = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=wx48 ephemeral rehearsal' `
         -CertStoreLocation 'Cert:\CurrentUser\My' -KeyExportPolicy NonExportable -HashAlgorithm SHA256
-    $root = [System.Security.Cryptography.X509Certificates.X509Store]::new('Root', 'CurrentUser')
-    $root.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
-    $rootOpen = $true
-    $publicCertificate = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($certificate.RawData)
-    $root.Add($publicCertificate)
+    Write-Host 'Certificate created.'
+    $rootPath = "Cert:\CurrentUser\Root\$($certificate.Thumbprint)"
+    [IO.File]::WriteAllBytes($publicCertPath, $certificate.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert))
+    Write-Host 'Importing temporary Root trust...'
+    & certutil.exe -user -f -addstore Root $publicCertPath | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Root import failed with exit code $LASTEXITCODE" }
+    if (-not (Test-Path -LiteralPath $rootPath)) { throw 'Generated certificate missing from CurrentUser Root' }
+    Write-Host 'Temporary Root trust verified.'
 
+    Write-Host 'Signing binary...'
     $result = Set-AuthenticodeSignature -LiteralPath $binary -Certificate $certificate -HashAlgorithm SHA256
+    Write-Host 'Signing returned.'
     if ($result.Status -ne 'Valid') { throw "Signing failed: $($result.Status) $($result.StatusMessage)" }
     $signedSignature = Get-AuthenticodeSignature -LiteralPath $binary
     if (-not (Test-ExpectedSigner $signedSignature $certificate.Thumbprint)) {
@@ -63,16 +68,26 @@ try {
     Write-Host "Verified exact built binary and signer $($certificate.Thumbprint); all negative checks rejected."
 
 } finally {
+    Write-Host 'Cleaning up temporary certificate and trust...'
     try {
-        if ($null -ne $certificate -and $rootOpen) {
-            foreach ($item in @($root.Certificates | Where-Object { $_.Thumbprint -eq $certificate.Thumbprint })) { $root.Remove($item) }
+        if ($null -ne $certificate) {
+            $rootPath = "Cert:\CurrentUser\Root\$($certificate.Thumbprint)"
+            if (Test-Path -LiteralPath $rootPath) {
+                & certutil.exe -user -f -delstore Root $certificate.Thumbprint | Out-Null
+                if ($LASTEXITCODE -ne 0) { throw "Root removal failed with exit code $LASTEXITCODE" }
+            }
+            if (Test-Path -LiteralPath $rootPath) { throw 'Generated certificate remains in CurrentUser Root' }
         }
     } finally {
-        if ($null -ne $root) { $root.Close() }
-        if ($null -ne $certificate) {
-            Remove-Item -LiteralPath "Cert:\CurrentUser\My\$($certificate.Thumbprint)" -DeleteKey -ErrorAction Stop
+        try {
+            if ($null -ne $certificate) {
+                Remove-Item -LiteralPath "Cert:\CurrentUser\My\$($certificate.Thumbprint)" -DeleteKey -ErrorAction Stop
+            }
+        } finally {
+            Remove-Item -LiteralPath $publicCertPath -Force -ErrorAction SilentlyContinue
         }
     }
+    Write-Host 'Temporary certificate and trust cleanup complete.'
 }
 
 @'

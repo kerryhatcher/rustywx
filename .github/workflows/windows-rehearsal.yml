@@ -30,5 +30,6 @@ jobs:
           cargo build --release --locked -p rustywx --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
       - name: Sign and verify with an ephemeral identity
-        shell: powershell
+        timeout-minutes: 2
+        shell: powershell -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ". '{0}'"
         run: ./scripts/windows-authenticode-rehearsal.ps1
