@@ -18,21 +18,24 @@ fmt-fix:
 
 # ── Linting ─────────────────────────────────────────────────────
 lint:
-    cargo clippy --all-targets --all-features -- -D warnings
+    cargo clippy --locked --all-targets --all-features -- -D warnings
 
 lint-fix:
-    cargo clippy --all-targets --all-features --fix --allow-dirty --allow-staged
+    cargo clippy --locked --all-targets --all-features --fix --allow-dirty --allow-staged
 
 # ── Compilation ─────────────────────────────────────────────────
 check:
-    cargo check --all-targets --all-features
+    cargo check --locked --all-targets --all-features
 
 # ── Testing ─────────────────────────────────────────────────────
 test:
-    cargo test --all-features
+    cargo test --locked --all-features
 
 test-doc:
-    cargo test --doc
+    cargo test --locked --doc
+
+msrv:
+    cargo +$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "rustywx") | .rust_version') test --locked --release --all-features
 
 # ── Security ────────────────────────────────────────────────────
 audit:
@@ -93,11 +96,11 @@ ci-full: ci test-doc trivy lychee kingfisher
 
 # ── Build ───────────────────────────────────────────────────────
 build:
-    cargo build --release
+    cargo build --locked --release
 
 # ── Run (release build) ─────────────────────────────────────────
 run:
-    cd app && cargo run --release
+    cd app && cargo run --locked --release
 
 # ── Native Wayland smoke test ──────────────────────────────────
 wayland-smoke: build

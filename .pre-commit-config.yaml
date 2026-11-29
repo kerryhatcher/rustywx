@@ -51,7 +51,7 @@ repos:
     hooks:
       - id: cargo-clippy
         name: cargo clippy
-        entry: cargo clippy --all-targets --all-features -- -D warnings
+        entry: cargo clippy --locked --all-targets --all-features -- -D warnings
         language: system
         types: [rust]
         pass_filenames: false
@@ -61,7 +61,7 @@ repos:
     hooks:
       - id: cargo-check
         name: cargo check
-        entry: cargo check --all-targets --all-features
+        entry: cargo check --locked --all-targets --all-features
         language: system
         types: [rust]
         pass_filenames: false
@@ -71,7 +71,7 @@ repos:
     hooks:
       - id: cargo-test
         name: cargo test
-        entry: cargo test --all-features
+        entry: cargo test --locked --all-features
         language: system
         types: [rust]
         pass_filenames: false
@@ -107,7 +107,7 @@ repos:
     hooks:
       - id: cargo-test-doc
         name: cargo test --doc
-        entry: cargo test --doc
+        entry: cargo test --locked --doc
         language: system
         types: [rust]
         pass_filenames: false
