@@ -7,12 +7,16 @@ use ply_engine::render_commands::{RenderCommand, RenderCommandConfig};
 
 pub const WIDTH: f32 = 196.0;
 pub const GAP_PX: f32 = 8.0;
-/// Runtime maxima across both fonts and all official-track states: 421 px.
-/// The bound adds 8 px of allowance.
-pub const FULL_HEIGHT_BOUND: f32 = 429.0;
-/// Runtime maximum across both fonts and all official-track states: 149 px.
-/// The bound adds 8 px of allowance.
-pub const COMPACT_HEIGHT_BOUND: f32 = 157.0;
+pub const CONTENT_W: f32 = WIDTH - 2.0 * 8.0;
+pub const CAVEAT: &str = "May differ from NHC products.";
+pub const ATTRIBUTION: &str = "Source: NOAA/NHC ATCF";
+pub const CONSULT: &str = "Consult nhc.noaa.gov";
+/// Maximum measured stress-matrix height is 433.8 px (OpenDyslexic at 1.25x).
+/// Round up and allow at least 8 px for measurement variation.
+pub const FULL_HEIGHT_BOUND: f32 = 442.0;
+/// Maximum measured stress-matrix height is 161.8 px (OpenDyslexic at 1.25x).
+/// Round up and allow at least 8 px for measurement variation.
+pub const COMPACT_HEIGHT_BOUND: f32 = 170.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ViewKey {
@@ -290,9 +294,7 @@ pub fn draw(
         // source) — shown in both modes, alongside the other two
         // safety-critical caveats above, since it's the same category of
         // warning (what the models are, not just that they exist).
-        ui.text("May differ from official NHC products.", |t| {
-            t.font_size(10).color(WARN)
-        });
+        ui.text(CAVEAT, |t| t.font_size(10).color(WARN));
 
         // Review L1: the full disclaimer and "Source: NOAA/NHC" credit
         // only live in the Tropical card, which can be closed or sit
@@ -301,9 +303,9 @@ pub fn draw(
         // keeps just the source credit — attribution the legend shouldn't
         // drop entirely even on a short or mobile window (review N12) —
         // and drops only the secondary "consult" pointer to save space.
-        ui.text("Source: NOAA/NHC ATCF", |t| t.font_size(10).color(MUTED));
+        ui.text(ATTRIBUTION, |t| t.font_size(10).color(MUTED));
         if mode == LegendMode::Full {
-            ui.text("Consult nhc.noaa.gov", |t| t.font_size(10).color(MUTED));
+            ui.text(CONSULT, |t| t.font_size(10).color(MUTED));
         }
     });
 }
@@ -393,6 +395,312 @@ fn dash_swatch_row(
 mod tests {
     use super::*;
     use ply_engine::math::Dimensions;
+
+    // Mirrors macroquad's zero-spacing measurement for the bundled legend fonts.
+    fn real_measure(
+        dyslexic: bool,
+        dpi: f32,
+    ) -> impl Fn(&str, &ply_engine::text::TextConfig) -> Dimensions {
+        let regular: &[u8] = if dyslexic {
+            include_bytes!("../../assets/fonts/OpenDyslexicNerdFont-Regular.otf")
+        } else {
+            include_bytes!("../../assets/fonts/Inter-Regular.ttf")
+        };
+        let regular = fontdue::Font::from_bytes(regular, fontdue::FontSettings::default()).unwrap();
+        let symbols = fontdue::Font::from_bytes(
+            include_bytes!("../../assets/fonts/SymbolsNerdFontMono-Regular.ttf") as &[u8],
+            fontdue::FontSettings::default(),
+        )
+        .unwrap();
+        move |text, config| {
+            assert_eq!(config.letter_spacing, 0);
+            let font = if config
+                .font_asset
+                .is_some_and(|asset| std::ptr::eq(asset, &SYMBOL_FONT))
+            {
+                &symbols
+            } else {
+                &regular
+            };
+            let size = (f32::from(config.font_size) * dpi).ceil();
+            let width = text
+                .chars()
+                .map(|c| font.metrics(c, size).advance_width)
+                .sum::<f32>()
+                / dpi;
+            let (min_y, max_y) = "Xig"
+                .chars()
+                .map(|c| font.metrics(c, size))
+                .fold((i32::MAX, i32::MIN), |(lo, hi), m| {
+                    (lo.min(m.ymin), hi.max(m.ymin + m.height as i32))
+                });
+            Dimensions::new(width, (max_y - min_y) as f32 / dpi)
+        }
+    }
+
+    fn fits(
+        text: &str,
+        budget: f32,
+        measure: &impl Fn(&str, &ply_engine::text::TextConfig) -> Dimensions,
+    ) -> bool {
+        let mut config = ply_engine::text::TextConfig::default();
+        config.font_size = 10;
+        measure(text, &config).width <= budget
+    }
+
+    #[test]
+    fn bundled_font_widths_and_official_labels_fit() {
+        for dyslexic in [false, true] {
+            for dpi in [1.0, 1.25, 1.5, 2.0] {
+                let measure = real_measure(dyslexic, dpi);
+                assert!(fits(CAVEAT, CONTENT_W, &measure));
+                if dpi == 1.0 {
+                    let mut config = ply_engine::text::TextConfig::default();
+                    config.font_size = 10;
+                    let expected = if dyslexic { 163.4 } else { 146.6 };
+                    let old_expected = if dyslexic { 203.8 } else { 181.4 };
+                    assert!((measure(CAVEAT, &config).width - expected).abs() < 1.0);
+                    assert!(
+                        (measure("May differ from official NHC products.", &config).width
+                            - old_expected)
+                            .abs()
+                            < 1.0
+                    );
+                }
+                assert!(!fits(
+                    "May differ from official NHC products.",
+                    CONTENT_W,
+                    &measure
+                ));
+                let trap = "WWWW WWWW WWWW WWWW WWWW WWWW";
+                assert!(trap.chars().count() <= 32);
+                assert!(!fits(trap, CONTENT_W, &measure));
+                for state in [
+                    adeck_style::OfficialLegendState::Drawn,
+                    adeck_style::OfficialLegendState::SuppressedForGis,
+                    adeck_style::OfficialLegendState::NotIssued,
+                ] {
+                    let budget = if state == adeck_style::OfficialLegendState::Drawn {
+                        CONTENT_W - 22.0 - 6.0
+                    } else {
+                        CONTENT_W
+                    };
+                    assert!(
+                        fits(adeck_style::official_legend_label(state), budget, &measure),
+                        "{state:?}, dyslexic={dyslexic}, dpi={dpi}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn measured_frame(
+        mode: LegendMode,
+        state: adeck_style::OfficialLegendState,
+        cycle: &str,
+        dyslexic: bool,
+        dpi: f32,
+        near_threshold: bool,
+    ) -> (
+        ply_engine::math::BoundingBox,
+        Vec<RenderCommand<ChartWidget>>,
+    ) {
+        let k = ViewKey {
+            w: 1200.0,
+            h: if near_threshold {
+                (match mode {
+                    LegendMode::Full => FULL_HEIGHT_BOUND,
+                    LegendMode::Compact => COMPACT_HEIGHT_BOUND,
+                }) + 2.0 * GAP_PX
+            } else {
+                960.0
+            },
+            dyslexic,
+        };
+        let mut ply = Ply::<ChartWidget>::new_headless(Dimensions::new(k.w, k.h));
+        ply.set_measure_text_function(real_measure(dyslexic, dpi));
+        let previous = Some(SlotMetrics {
+            key: k,
+            y: 0.0,
+            h: k.h,
+        });
+        let decided = if near_threshold {
+            decide(previous, k, mode == LegendMode::Compact)
+        } else {
+            Some(mode)
+        };
+        assert_eq!(decided, Some(mode));
+        let data = LegendDraw {
+            mode: decided.unwrap(),
+            cycle_line: cycle.into(),
+            cycle_stale: true,
+            age_line: "checked 123 h 59 min ago (stale)".into(),
+            fetch_stale: true,
+            ofcl_state: state,
+        };
+        let mut ui = ply.begin();
+        ui.element()
+            .width(grow!())
+            .height(grow!())
+            .layout(|l| l.direction(TopToBottom))
+            .children(|ui| {
+                map_slot(ui, false, 0xffffff, &SYMBOL_FONT, Some(&data));
+            });
+        let mut commands = ui.eval();
+        let panel = ui.bounding_box("model-legend").unwrap();
+        finish(&ui, &mut commands, k, previous, decided);
+        assert!(
+            has_legend(&commands),
+            "panel={panel:?} map={previous:?} mode={mode:?}"
+        );
+        (panel, commands)
+    }
+
+    fn fragments<'a>(
+        commands: &'a [RenderCommand<ChartWidget>],
+        text: &str,
+    ) -> Vec<&'a RenderCommand<ChartWidget>> {
+        let words: Vec<_> = text.split_whitespace().collect();
+        let mut selected = Vec::new();
+        let mut index = 0;
+        for command in commands {
+            if let RenderCommandConfig::Text(t) = &command.config {
+                let part: Vec<_> = t.text.split_whitespace().collect();
+                if !part.is_empty() && words.get(index..index + part.len()) == Some(part.as_slice())
+                {
+                    index += part.len();
+                    selected.push(command);
+                    if index == words.len() {
+                        break;
+                    }
+                } else if index > 0 {
+                    panic!("missing fragment of {text:?}");
+                }
+            }
+        }
+        assert_eq!(index, words.len(), "missing text {text:?}");
+        selected
+    }
+
+    #[test]
+    fn real_layout_preserves_fixed_and_wrapped_rows() {
+        let now = crate::adeck::cycle_time_unix(2026101012).unwrap() + 123 * 3600 + 59 * 60;
+        let (cycle, stale) = adeck_style::cycle_freshness_line(2026101012, true, now);
+        let cycle = adeck_style::stale_suffix(&cycle, stale);
+        for dyslexic in [false, true] {
+            for dpi in [1.0, 1.25, 1.5, 2.0] {
+                for mode in [LegendMode::Full, LegendMode::Compact] {
+                    for state in [
+                        adeck_style::OfficialLegendState::Drawn,
+                        adeck_style::OfficialLegendState::SuppressedForGis,
+                        adeck_style::OfficialLegendState::NotIssued,
+                    ] {
+                        let (baseline, _) =
+                            measured_frame(mode, state, "cycle", dyslexic, dpi, false);
+                        let (panel, commands) =
+                            measured_frame(mode, state, &cycle, dyslexic, dpi, true);
+                        for text in [
+                            "Model tracks",
+                            CAVEAT,
+                            ATTRIBUTION,
+                            "Guidance only.",
+                            "Not an official forecast.",
+                            adeck_style::official_legend_label(state),
+                        ] {
+                            assert_eq!(
+                                fragments(&commands, text).len(),
+                                1,
+                                "{text:?} {mode:?} {state:?} {dyslexic} {dpi}"
+                            );
+                        }
+                        if mode == LegendMode::Full {
+                            assert_eq!(fragments(&commands, CONSULT).len(), 1);
+                            for text in [
+                                "NHC advisory track",
+                                "NHC advisory cone",
+                                "CARQ  past track",
+                            ] {
+                                assert_eq!(fragments(&commands, text).len(), 1, "{text:?}");
+                            }
+                            for cat in WindCategory::LEGEND {
+                                assert_eq!(fragments(&commands, cat.label()).len(), 1);
+                            }
+                            for group in adeck_style::MODEL_GROUP_LEGEND_ORDER {
+                                if let Some(label) = adeck_style::model_group_legend_label(group) {
+                                    assert_eq!(fragments(&commands, label).len(), 1);
+                                }
+                            }
+                        } else {
+                            assert!(!commands.iter().any(|c| matches!(&c.config, RenderCommandConfig::Text(t) if t.text == CONSULT)));
+                        }
+                        let (trap_panel, trap_commands) = measured_frame(
+                            mode,
+                            state,
+                            "WWWW WWWW WWWW WWWW WWWW WWWW",
+                            dyslexic,
+                            dpi,
+                            true,
+                        );
+                        let bound = match mode {
+                            LegendMode::Full => FULL_HEIGHT_BOUND,
+                            LegendMode::Compact => COMPACT_HEIGHT_BOUND,
+                        };
+                        assert!(
+                            panel.height <= bound,
+                            "{mode:?} {state:?} dyslexic={dyslexic} dpi={dpi}: {} > {bound}",
+                            panel.height
+                        );
+                        assert!(
+                            trap_panel.height <= bound,
+                            "{mode:?} {state:?} dyslexic={dyslexic} dpi={dpi}: {} > {bound}",
+                            trap_panel.height
+                        );
+                        let trap_lines = fragments(&trap_commands, "WWWW WWWW WWWW WWWW WWWW WWWW");
+                        assert!(trap_lines.len() >= 2);
+                        for command in trap_lines {
+                            assert!(
+                                command.bounding_box.x + command.bounding_box.width
+                                    <= trap_panel.x + WIDTH - 8.0 + 0.1
+                            );
+                        }
+                        let age_lines = fragments(&commands, "checked 123 h 59 min ago (stale)");
+                        assert!(!age_lines.is_empty());
+                        let lines = fragments(&commands, &cycle);
+                        assert!(lines.len() >= 2);
+                        let mut config = ply_engine::text::TextConfig::default();
+                        config.font_size = 10;
+                        let height = real_measure(dyslexic, dpi)("Xig", &config).height;
+                        for pair in lines.windows(2) {
+                            assert!(
+                                (pair[1].bounding_box.y - pair[0].bounding_box.y - height).abs()
+                                    <= 1.0
+                            );
+                        }
+                        assert!(
+                            (panel.height - baseline.height - (lines.len() - 1) as f32 * height)
+                                .abs()
+                                <= 1.0,
+                            "panel {} baseline {} lines {} height {}",
+                            panel.height,
+                            baseline.height,
+                            lines.len(),
+                            height
+                        );
+                        for command in &commands {
+                            if matches!(command.config, RenderCommandConfig::Text(_)) {
+                                let b = command.bounding_box;
+                                assert!(
+                                    b.x >= panel.x + 8.0 - 0.1
+                                        && b.x + b.width <= panel.x + WIDTH - 8.0 + 0.1,
+                                    "{command:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     fn key(w: f32, h: f32) -> ViewKey {
         ViewKey {

@@ -1783,24 +1783,6 @@ mod tests {
     }
 
     #[test]
-    fn official_legend_labels_fit_the_legend_panel() {
-        // Legend content width is WIDTH (196) minus 8px padding each side =
-        // 180px; same ~5.5 px/char density `disclaimer_lines_fit_the_panel`
-        // uses below, giving a budget of about 32 chars.
-        for state in [
-            OfficialLegendState::Drawn,
-            OfficialLegendState::SuppressedForGis,
-            OfficialLegendState::NotIssued,
-        ] {
-            let label = official_legend_label(state);
-            assert!(
-                label.chars().count() <= 32,
-                "{label:?} too long for the legend"
-            );
-        }
-    }
-
-    #[test]
     fn stale_suffix_appends_only_when_stale() {
         assert_eq!(
             stale_suffix("12Z Oct 9 cycle, 3 h ago", false),
