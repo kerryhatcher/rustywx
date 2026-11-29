@@ -110,37 +110,9 @@ const STORM_DROPDOWN: DropdownConfig = DropdownConfig {
 const NHC_MODAL_LINE_HEIGHT: f32 = 14.0;
 const NHC_MODAL_TEXT_COLUMNS: usize = 82;
 
-/// Height of one control-bar button/dropdown, before the bar's own 8px
-/// padding (`CONTROLS_BAR_PADDING_PX`). Shared by every button/dropdown in
-/// the controls bar below AND by `controls_bar_height_estimate`, which
-/// feeds the model-legend's `top_bar_px` (`model_legend::legend_mode` /
-/// `legend_y`) — so the two can't silently drift apart again. The legend
-/// previously hard-coded `36.0` against the bar's real ~40px desktop /
-/// ~60px mobile height (review N6).
 const CONTROL_HEIGHT_PX: f32 = 24.0;
 const CONTROL_HEIGHT_MOBILE_PX: f32 = 44.0;
-
-/// Padding inside the controls bar, top and bottom — mirrors the bar's own
-/// `layout.padding(8)` a few hundred lines below. Kept as its own named
-/// constant (rather than inlined into `controls_bar_height_estimate`) so a
-/// change to that `padding(...)` call is a visible prompt to update this
-/// too, instead of a silent mismatch.
-const CONTROLS_BAR_PADDING_PX: f32 = 8.0;
-
-/// Estimated height of the controls bar for a single, unwrapped row: one
-/// control's height plus padding on both sides. The bar's own
-/// `layout.wrap()` lets it grow taller at narrow widths, but that only
-/// matters below the `is_mobile` breakpoint (900px), where the legend
-/// already always uses `LegendMode::Compact` regardless of height (see
-/// `model_legend::legend_mode`) — so a single-row estimate is sufficient
-/// for the desktop `Full`-mode case this feeds (review N6).
-fn controls_bar_height_estimate(is_mobile: bool) -> f32 {
-    (if is_mobile {
-        CONTROL_HEIGHT_MOBILE_PX
-    } else {
-        CONTROL_HEIGHT_PX
-    }) + 2.0 * CONTROLS_BAR_PADDING_PX
-}
+const CONTROLS_BAR_PADDING_PX: u16 = 8;
 
 /// Build the full alert-detail modal body: headline, full NWS description, and
 /// precautionary instruction, skipping any part the feed left empty.
@@ -743,6 +715,7 @@ async fn main() {
     let mut ply = Ply::<rustywx::widgets::ChartWidget>::new(&DEFAULT_FONT).await;
     // Which body font Ply was last built with, so we can detect setting changes.
     let mut active_dyslexic = false;
+    let mut previous_map_slot = None;
 
     // Secondary fonts (Inter Bold, JetBrains Mono) are lazy-loaded on
     // first use via .font(&ASSET) on TextConfig — no explicit loading needed.
@@ -1963,6 +1936,13 @@ async fn main() {
 
         // ── Ply UI ─────────────────────────────────────────────────
         let is_mobile = screen_width() < 900.0;
+        let view_key = rustywx::widgets::model_legend::ViewKey {
+            w: screen_width(),
+            h: screen_height(),
+            dyslexic: active_dyslexic,
+        };
+        let decided =
+            rustywx::widgets::model_legend::decide(previous_map_slot, view_key, is_mobile);
         let mut ui = ply.begin();
 
         ui.element()
@@ -1974,11 +1954,11 @@ async fn main() {
                 // Height fits content so the bar can grow to multiple rows at
                 // narrow widths (layout.wrap) instead of squeezing controls to
                 // slivers / spilling text. Wide desktop stays a single row.
-                glass_panel::glass(ui.element().width(grow!()).height(fit!()))
+                glass_panel::glass(ui.element().id("controls-bar").width(grow!()).height(fit!()))
                     .layout(|layout| {
                         layout
                             .direction(LeftToRight)
-                            .padding(8)
+                            .padding(CONTROLS_BAR_PADDING_PX)
                             .gap(12)
                             .align(Left, CenterY)
                             .wrap()
@@ -3213,7 +3193,7 @@ async fn main() {
                 }
 
                 // ── Spaghetti-models legend (bottom-left, above the bar) ──
-                if state.view_mode == ViewMode::Radar
+                let legend = if state.view_mode == ViewMode::Radar
                     && state.show_nhc_data
                     && state.settings.show_model_tracks
                     && let Some(oldest) = state.model_guidance.oldest()
@@ -3281,53 +3261,10 @@ async fn main() {
                     );
                     let ofcl_state =
                         rustywx::adeck_style::official_legend_state(any_drawn, any_suppressed);
-                    // Review S10: height is content-sized (`fit!()` inside
-                    // `model_legend::draw`), so the fixed `HEIGHT` constant
-                    // this `y` calc used to depend on is gone — `legend_y`
-                    // only needs a rough per-mode estimate to anchor the
-                    // panel above the bottom bar, and clamps so it can never
-                    // go above the top bar or off-screen on a short or
-                    // mobile window. `top_bar_px` is derived from the same
-                    // constants the controls bar itself is built with
-                    // (`controls_bar_height_estimate`), not a separately
-                    // hard-coded guess — a flat `36.0` here used to
-                    // understate the bar's real ~40px desktop / ~60px
-                    // mobile height, which could leave Full mode's trigger
-                    // too low and overlap the bottom bar (review N5/N6).
-                    let top_bar_px = controls_bar_height_estimate(is_mobile);
-                    let legend_mode = rustywx::widgets::model_legend::legend_mode(
-                        screen_height(),
-                        is_mobile,
-                        top_bar_px,
-                        54.0,
-                    );
-                    let height_estimate = match legend_mode {
-                        rustywx::widgets::model_legend::LegendMode::Full => {
-                            rustywx::widgets::model_legend::FULL_HEIGHT_ESTIMATE
-                        }
-                        rustywx::widgets::model_legend::LegendMode::Compact => {
-                            rustywx::widgets::model_legend::COMPACT_HEIGHT_ESTIMATE
-                        }
-                    };
-                    // 46 px bottom status bar + 8 px gap.
-                    let y = rustywx::widgets::model_legend::legend_y(
-                        screen_height(),
-                        top_bar_px,
-                        54.0,
-                        height_estimate,
-                    );
-                    rustywx::widgets::model_legend::draw(
-                        ui,
-                        8.0,
-                        y,
-                        legend_mode,
-                        &cycle_line,
-                        cycle_stale,
-                        &age_line,
-                        fetch_stale,
-                        ofcl_state,
-                    );
-                }
+                    decided.map(|mode| rustywx::widgets::model_legend::LegendDraw {
+                        mode, cycle_line, cycle_stale, age_line, fetch_stale, ofcl_state,
+                    })
+                } else { None };
 
                 // ── NHC product modal (Stage 5) ────────────────────────────
                 if !matches!(state.nhc_modal, NhcModal::None) {
@@ -3577,24 +3514,10 @@ async fn main() {
                     toast_widget::draw(ui, toast, opacity);
                 }
 
-                // ── Radar scope (transparent — drawn directly to screen) ──
-                // Loading skeleton: pulsing indicator while first scan loads.
-                if state.scan.is_none() {
-                    ui.element()
-                        .width(grow!())
-                        .height(grow!())
-                        .layout(|l| l.gap(8).align(CenterX, CenterY))
-                        .children(|ui| {
-                            let pulse = (0.5 + 0.5 * (now * 2.0).sin()) as f32;
-                            let c = blend_hex(0x9E9590, 0x0dc5b8, pulse);
-                            ui.text(nf::RADAR, |t| t.font_size(18).font(&SYMBOL_FONT).color(c));
-                            ui.text("Loading radar data…", |t| {
-                                t.font_size(18).font(&MONO_FONT).color(c)
-                            });
-                        });
-                } else {
-                    ui.element().width(grow!()).height(grow!()).empty();
-                }
+                // The loading indicator is centered independently of the legend.
+                let pulse = (0.5 + 0.5 * (now * 2.0).sin()) as f32;
+                let color = blend_hex(0x9E9590, 0x0dc5b8, pulse);
+                rustywx::widgets::model_legend::map_slot(ui, state.scan.is_none(), color, &MONO_FONT, legend.as_ref());
 
                 // ── Bottom status bar: 2 rows (color key on top, data below);
                 //    settings gear spans both rows on the right ────────────
@@ -3789,7 +3712,15 @@ async fn main() {
                     });
             });
 
-        ui.show(draw_custom_widget).await;
+        let mut cmds = ui.eval();
+        previous_map_slot = rustywx::widgets::model_legend::finish(
+            &ui,
+            &mut cmds,
+            view_key,
+            previous_map_slot,
+            decided,
+        );
+        ply_engine::renderer::render(cmds, draw_custom_widget).await;
 
         // ── Draw NHC modal image ───────────────────────────────────
         // Text products are rendered exclusively by Ply inside the modal.
