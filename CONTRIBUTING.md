@@ -44,6 +44,41 @@ downloads and decodes a real volume from S3. Run it explicitly when you
 change anything in [`src/data.rs`](app/src/data.rs)'s fetch path, or after
 bumping the `nexrad-data`/`nexrad-model` dependency versions.
 
+### Platform workflow and startup probes
+
+[`.github/workflows/platform.yml`](.github/workflows/platform.yml) is a
+standalone workflow, so changes to `ci.yml` do not conflict with it. It emits
+`test (linux-x86_64)`, `test (linux-aarch64)`, `test (macos-aarch64)` and
+`test (windows-x86_64)`. Each leg checks that `rustc`'s host is the target,
+links the lib, bin and every test binary (`--locked --no-run`), runs the same
+offline selection, builds the app and runs a startup probe. Doctests stay in
+`ci.yml`; the existing `cargo test` job is unchanged until #44 settles the
+required checks.
+
+- **Network isolation is Linux x86_64 only.** `scripts/netns-exec.sh` runs the
+  tests in a fresh network namespace and first verifies that only loopback
+  exists and no route is present. It fails closed (no un-isolated fallback).
+  Other legs run the same deterministic fixtures without a namespace. Setup
+  downloads happen before the namespace and are outside the guarantee. Locally:
+  `just test-offline`.
+- **Startup probes** (`scripts/startup-smoke.sh`, `scripts/startup-smoke.ps1`)
+  start the binary with a fresh storage root (`XDG_*` on Linux, `HOME` on macOS,
+  `APPDATA` on Windows), wait up to 10 s for `startup phase=storage_ready` and
+  `startup phase=settings_ready`, require the process to be alive and stderr to
+  have no `panicked`, then terminate that exact process and delete the storage.
+  A pass means the app entered the frame loop and loaded settings. It does not
+  mean a frame rendered, and it does not depend on any feed endpoint.
+  Exit codes: `0` pass, `77` graphics advisory, `1` failure. Self-test:
+  `just startup-smoke-selftest`.
+- **Linux** runs the probe under `xvfb-run` with `RUSTYWX_LINUX_BACKEND=x11` and
+  asserts the log says `X11Only`. Wayland stays in `native Wayland smoke test`.
+- **macOS and Windows** launch the real binary. Only a missing display or GL
+  stack (matched by an explicit signature list) is reported as a visible
+  `startup advisory` warning (exit 77). Any other startup error, panic or
+  early exit fails the job. The native link and offline tests stay required on
+  every leg. If a runner proves to support graphics, drop
+  `--allow-graphics-advisory` / `-AllowGraphicsAdvisory` for that leg.
+
 ## Linting and formatting
 
 ```

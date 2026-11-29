@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Self-test for scripts/startup-smoke.sh using stub "apps". Offline, no GPU.
+set -uo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+probe="$here/../startup-smoke.sh"
+work="$(mktemp -d "${TMPDIR:-/tmp}/smoke-selftest.XXXXXX")"
+trap 'rm -rf "$work"' EXIT
+fails=0
+
+mkstub() { printf '#!/usr/bin/env bash\n%s\n' "$2" >"$work/$1"; chmod +x "$work/$1"; }
+
+expect() { # name want_rc stub-name [probe flags...]
+  local name="$1" want="$2" stub="$3"; shift 3
+  "$probe" --deadline 3 "$@" -- "$work/$stub" >"$work/$name.out" 2>&1
+  local rc=$?
+  if [[ $rc -ne $want ]]; then
+    echo "FAIL $name: rc=$rc want=$want"; sed 's/^/  | /' "$work/$name.out"; fails=$((fails+1))
+  else
+    echo "ok   $name (rc=$rc)"
+  fi
+}
+
+ready='echo "startup phase=storage_ready elapsed_ms=1" >&2; echo "startup phase=settings_ready" >&2'
+mkstub pass          "$ready"$'\nexec sleep 61'
+mkstub panic         "$ready"$'\necho "thread main panicked at x" >&2\nexec sleep 61'
+mkstub exit_after    "$ready"$'\nexit 0'
+mkstub only_storage  'echo "startup phase=storage_ready" >&2; exec sleep 61'
+mkstub app_error     'echo "Ply storage initialisation: permission denied" >&2; exit 101'
+mkstub gfx_exit      'echo "thread main panicked: wglCreateContext failed" >&2; exit 101'
+mkstub gfx_x11       'echo "Failed to open display" >&2; exit 1'
+mkstub x11_log       "$ready"$'\necho "rustywx: Linux window backend: X11Only" >&2\nexec sleep 61'
+mkstub storage_env   "$ready"$'\n[[ -n "${XDG_DATA_HOME:-}${HOME:-}" ]] || exit 3\nexec sleep 61'
+
+expect pass             0  pass
+expect panic            1  panic
+expect exit_after       1  exit_after
+expect only_storage     1  only_storage
+expect app_error        1  app_error --allow-graphics-advisory
+expect gfx_exit_strict  1  gfx_exit
+expect gfx_exit_advice  77 gfx_exit --allow-graphics-advisory
+expect gfx_x11_advice   77 gfx_x11  --allow-graphics-advisory
+expect expect_log_ok    0  x11_log   --expect-log 'window backend: X11Only'
+expect expect_log_miss  1  pass      --expect-log 'window backend: X11Only'
+expect storage_env      0  storage_env
+
+# The probe must leave no stub process behind and no storage directory.
+if pgrep -f "[s]leep 61" >/dev/null 2>&1; then echo "FAIL leaked process"; fails=$((fails+1)); else echo "ok   no leaked process"; fi
+if ls "${TMPDIR:-/tmp}"/rustywx-smoke.* >/dev/null 2>&1; then echo "FAIL leaked storage dir"; fails=$((fails+1)); else echo "ok   no leaked storage dir"; fi
+
+[[ $fails -eq 0 ]] || { echo "$fails failure(s)"; exit 1; }
+echo "all startup-smoke self-tests passed"

@@ -37,6 +37,19 @@ test-live:
 test-doc:
     cargo test --doc
 
+# Offline tests inside a verified network-less namespace (Linux only)
+test-offline:
+    cargo test --locked --all-features --lib --bins --tests --no-run
+    scripts/netns-exec.sh cargo test --locked --offline --all-features --lib --bins --tests
+
+# Bounded startup probe against a debug build (needs a display or xvfb-run)
+startup-smoke: 
+    cargo build --locked --all-features
+    scripts/startup-smoke.sh -- target/debug/rustywx
+
+startup-smoke-selftest:
+    scripts/tests/startup-smoke-selftest.sh
+
 # ── Security ────────────────────────────────────────────────────
 audit:
     # RUSTSEC-2026-0192: ttf-parser 0.21.1 unmaintained, transitive via
