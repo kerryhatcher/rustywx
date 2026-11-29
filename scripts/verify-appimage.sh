@@ -70,6 +70,7 @@ verify_signature() {
   [[ $fingerprint =~ ^[[:xdigit:]]{40,64}$ ]] || { echo 'APPIMAGE_GPG_FINGERPRINT is required' >&2; return 1; }
   python3 "$here/appimage-signature-digest.py" "$image" >"$scratch/digest" || return 1
   tgpg --batch --status-fd 1 --verify "$scratch/signature" "$scratch/digest" >"$scratch/gpg-status" 2>"$scratch/gpg-error" || { cat "$scratch/gpg-error" >&2; return 1; }
+  if grep -Eq '^\[GNUPG:\] (REVKEYSIG|EXPKEYSIG|EXPSIG|KEYREVOKED)( |$)' "$scratch/gpg-status"; then return 1; fi
   read -r signing primary < <(awk '$1 == "[GNUPG:]" && $2 == "VALIDSIG" {print $3, $12; exit}' "$scratch/gpg-status")
   [[ -n $signing && -n $primary && ${primary^^} == ${fingerprint^^} ]] || return 1
   mkdir -m 700 "$scratch/keyring"

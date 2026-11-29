@@ -48,7 +48,6 @@ field() { jq -er "$1" <<<"$meta" 2>/dev/null; }
 [[ $(field '.workflow_run.id | tostring') == "$run_id" ]] || fail "artifact $id belongs to a different run"
 [[ $(field '.workflow_run.head_sha') == "$head_sha" ]] || fail "artifact $id was built from a different commit"
 api_digest=$(jq -r '.digest // ""' <<<"$meta") || fail "cannot read artifact digest"
-[[ -z $api_digest || $api_digest == "sha256:$digest" ]] || fail "service digest differs from the upload digest"
 created_at=$(jq -r '.created_at // ""' <<<"$meta") || fail "cannot read created_at"
 
 gh api "repos/$repo/actions/artifacts/$id/zip" >"$scratch/artifact.zip" || fail "cannot download artifact $id"
@@ -57,6 +56,7 @@ zip_size=$(stat -c %s -- "$scratch/artifact.zip") || fail "cannot stat ZIP"
 sum=$(sha256sum -- "$scratch/artifact.zip") || fail "cannot hash ZIP"
 sum=${sum%% *}
 [[ $sum == "$digest" ]] || fail "raw ZIP sha256 $sum does not match upload digest $digest"
+[[ -z $api_digest || $api_digest == "sha256:$digest" ]] || fail "service digest differs from the upload digest"
 
 mkdir -m 700 -- "$dest" || fail "cannot create destination"
 python3 -I - "$scratch/artifact.zip" "$dest" <<'PY' || { rm -rf -- "$dest"; fail "unsafe or unreadable ZIP contents"; }
@@ -95,5 +95,5 @@ jq -n --arg id "$id" --arg name "$name" --arg run_id "$run_id" --arg head_sha "$
   --arg service_digest "$api_digest" \
   '{id: $id, name: $name, run_id: $run_id, head_sha: $head_sha, expired: false, created_at: $created_at,
     zip_sha256: $zip_sha256, zip_size: $zip_size, service_digest: $service_digest}' >"$provenance" \
-  || fail "cannot write provenance"
+  || { rm -rf -- "$dest"; fail "cannot write provenance"; }
 echo "fetched artifact $id ($name): raw ZIP sha256 $sum matches the upload digest"

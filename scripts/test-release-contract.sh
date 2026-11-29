@@ -25,7 +25,7 @@ t "legacy workflow and live config are unchanged from the verified base" \
 t "release-please manifest and Cargo version agree" \
   "$(rc test "$(jq -r .app .release-please-manifest.json)" = "$(awk -F '"' '/^version = / { print $2; exit }' app/Cargo.toml)")"
 t "nothing dispatches or reruns the legacy workflow" \
-  "$(code .github/workflows/*.yml scripts/*.sh | grep -qE 'gh (workflow run|run rerun)|actions/workflows/release-please|release-please\.yml/(dispatches|rerun)' && echo 1 || echo 0)"
+  "$(code .github/workflows/*.yml $(find scripts -maxdepth 1 -name '*.sh' ! -name 'test-release-contract.sh' -print) | grep -qE 'gh (workflow run|run rerun)|actions/workflows/release-please|release-please\.yml/(dispatches|rerun)' && echo 1 || echo 0)"
 
 # Manifests
 t "production manifest is exactly 10 unique assets" \

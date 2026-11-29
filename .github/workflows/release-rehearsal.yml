@@ -497,8 +497,10 @@ jobs:
           $ErrorActionPreference = 'Stop'
           Expand-Archive "out/rustywx-$env:VERSION-x86_64-pc-windows-msvc.zip" -DestinationPath smoke
           $exe = "smoke/rustywx-$env:VERSION-x86_64-pc-windows-msvc/rustywx.exe"
-          $head = [System.IO.File]::ReadAllBytes((Resolve-Path $exe).Path)[0..1]
-          if ($head[0] -ne 0x4D -or $head[1] -ne 0x5A) { throw 'rustywx.exe is not a PE file' }
+          $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $exe).Path)
+          if ($bytes.Length -lt 64 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) { throw 'invalid DOS header' }
+          $offset = [BitConverter]::ToUInt32($bytes, 60)
+          if ($offset -gt $bytes.Length - 6 -or [BitConverter]::ToUInt32($bytes, $offset) -ne 0x4550 -or [BitConverter]::ToUInt16($bytes, $offset + 4) -ne 0x8664) { throw 'invalid x64 PE header' }
           "archive-smoke=pass" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
       # Hosted Windows may lack an OpenGL context, so a failed launch is
       # evidence for the waiver decision, not a rehearsal gate result. The step
@@ -570,6 +572,7 @@ jobs:
         run: |
           jq -c '.["build-macos-aarch64"].outputs["artifact-digest"] |= (if startswith("0") then "1" + .[1:] else "0" + .[1:] end)' needs.json > needs.tmp
           mv needs.tmp needs.json
+      # Reruns must rerun all jobs; artifacts from earlier attempts are rejected.
       # Download by artifact ID, never by name. The raw ZIP is hashed against
       # the digest this run's upload step reported before anything is unpacked.
       - name: Fetch and authenticate artifacts

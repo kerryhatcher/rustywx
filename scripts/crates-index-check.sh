@@ -14,6 +14,7 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd) || exit 2
 source "$here/release-common.sh"
 crate='' version='' expect=0
 while (($#)); do
+  [[ $1 == --expect-present || $# -ge 2 ]] || die "option requires a value: $1"
   case "$1" in --crate) crate=${2:-}; shift 2 ;; --version) version=${2:-}; shift 2 ;; --expect-present) expect=1; shift ;; *) die "usage: --crate N --version V [--expect-present]" ;; esac
 done
 [[ $crate =~ ^[a-z0-9_-]+$ && $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "invalid crate or version"

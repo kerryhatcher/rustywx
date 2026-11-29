@@ -11,6 +11,7 @@ Options:
   --output DIR       Artifact directory (default: dist/appimage)
   --appdir DIR       AppDir to create (default: build/appimage/AppDir)
   --source-root DIR  Source checkout (default: repository containing this script)
+  --icon-file PATH   Icon to bundle (default: source checkout icon)
   --runtime-file PATH  Explicit, independently verified AppImage runtime
   --unsigned         Do not sign (intended for local validation only)
 EOF
@@ -24,9 +25,11 @@ appdir='build/appimage/AppDir'
 sign=true
 source_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 runtime_file=''
+icon_file=''
 while (($#)); do
   case "$1" in
     --source-root) source_root="$2"; shift 2 ;;
+    --icon-file) icon_file="$2"; shift 2 ;;
     --runtime-file) runtime_file="$2"; shift 2 ;;
     --binary) binary="$2"; shift 2 ;;
     --version) version="$2"; shift 2 ;;
@@ -66,7 +69,7 @@ command -v zsyncmake >/dev/null || { echo "zsyncmake is required to generate upd
 root_dir="$(cd "$source_root" && pwd)"
 desktop_file="$root_dir/packaging/appimage/rustywx.desktop"
 metainfo_file="$root_dir/packaging/appimage/com.github.kerryhatcher.rustywx.metainfo.xml"
-icon_file="$root_dir/app/assets/icon/rustywx.svg"
+icon_file="${icon_file:-$root_dir/app/assets/icon/rustywx.svg}"
 
 rm -rf "$appdir"
 mkdir -p \

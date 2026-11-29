@@ -38,10 +38,10 @@ GOOD='zf.writestr("a.txt", "alpha"); zf.writestr("b.bin", "beta")'
 run_case() {
   local name=$1 want=$2 body=$3 filter=$4; shift 4
   local zip="$work/in.zip" sum out status=0 dest="$work/dest"
-  rm -rf "$dest" "$work/prov.json"
-  mkzip "$zip" "$body"
-  sum=$(sha256sum "$zip"); sum=${sum%% *}
-  meta "$(sed "s/@SUM@/$sum/g" <<<"$filter")"
+  rm -rf "$dest" "$work/prov.json" "$zip" "$work/meta.json"
+  mkzip "$zip" "$body" || { echo "FAILED: $name fixture ZIP" >&2; bad=$((bad+1)); total=$((total+1)); return; }
+  sum=$(sha256sum "$zip") || { echo "FAILED: $name fixture hash" >&2; bad=$((bad+1)); total=$((total+1)); return; }; sum=${sum%% *}
+  meta "${filter//@SUM@/$sum}" || { echo "FAILED: $name fixture metadata" >&2; bad=$((bad+1)); total=$((total+1)); return; }
   out=$(STUB_ZIP=$zip STUB_META=$work/meta.json "$fetch" --repo o/r --run-id 77 --id 55 --name rehearsal-build-x-attempt-1 \
     --digest "$sum" --head-sha "$head" --dest "$dest" --provenance "$work/prov.json" "$@" 2>&1) || status=$?
   total=$((total+1))
@@ -74,6 +74,13 @@ run_case directory-member "unsafe or unreadable" 'zf.writestr("d/", "")' '.'
 run_case symlink-member "unsafe or unreadable" 'i = zipfile.ZipInfo("link"); i.external_attr = 0o120777 << 16; zf.writestr(i, "/etc/passwd")' '.'
 run_case duplicate-member "unsafe or unreadable" 'import warnings; warnings.simplefilter("ignore"); zf.writestr("a", "1"); zf.writestr("a", "2")' '.'
 run_case empty-zip "unsafe or unreadable" 'pass' '.'
+# A provenance write failure must remove the extracted destination.
+total=$((total+1)); rm -rf "$work/dest"
+mkzip "$work/in.zip" "$GOOD" || exit 2
+sum=$(sha256sum "$work/in.zip") || exit 2; sum=${sum%% *}
+meta . || exit 2
+out=$(STUB_ZIP="$work/in.zip" STUB_META="$work/meta.json" "$fetch" --repo o/r --run-id 77 --id 55 --name rehearsal-build-x-attempt-1 --digest "$sum" --head-sha "$head" --dest "$work/dest" --provenance "$work/missing/prov.json" 2>&1) && status=0 || status=$?
+if [[ $status == 1 && $out == *"cannot write provenance"* && ! -e $work/dest ]]; then echo 'ok: provenance-failure'; else echo "FAILED: provenance-failure: $out" >&2; bad=$((bad+1)); fi
 # gh failures are refusals, not "absent".
 total=$((total+1)); rm -rf "$work/dest"
 mkzip "$work/in.zip" "$GOOD"; sum=$(sha256sum "$work/in.zip"); sum=${sum%% *}; meta .

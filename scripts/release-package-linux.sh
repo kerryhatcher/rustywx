@@ -49,7 +49,8 @@ chmod +x .tools/linuxdeploy .tools/appimagetool   # build-appimage.sh checks the
 export GNUPGHOME
 GNUPGHOME=$(mktemp -d)
 chmod 700 "$GNUPGHOME"
-trap 'gpgconf --kill gpg-agent >/dev/null 2>&1 || true; rm -rf "$GNUPGHOME"' EXIT
+stage_root=$(mktemp -d)
+trap 'gpgconf --kill gpg-agent >/dev/null 2>&1 || true; rm -rf "$GNUPGHOME" "$stage_root"' EXIT
 passphrase=$(openssl rand -hex 24)
 gpg --batch --pinentry-mode loopback --passphrase "$passphrase" \
   --quick-gen-key 'rustywx-rehearsal <rehearsal@invalid>' rsa3072 sign never
@@ -60,18 +61,17 @@ gpg --batch --armor --export "$fingerprint" >"$outdir/rehearsal-pubkey-$arch.asc
 APPIMAGE_GPG_KEY_ID=$fingerprint APPIMAGETOOL_SIGN_PASSPHRASE=$passphrase \
 LINUXDEPLOY="$PWD/.tools/linuxdeploy" APPIMAGETOOL="$PWD/.tools/appimagetool" \
   packaging/appimage/build-appimage.sh \
-    --binary "$binary" --version "$version" --arch "$arch" \
+    --binary "$binary" --icon-file "$source_root/app/assets/icon/rustywx.svg" --version "$version" --arch "$arch" \
     --runtime-file .tools/runtime --output "$outdir/appimage"
 image="$outdir/appimage/rustywx-$version-$arch.AppImage"
 
 APPIMAGE_GPG_FINGERPRINT=$fingerprint scripts/verify-appimage.sh "$image" "$arch" "$version" signed
 
 stage="rustywx-$version-$target"
-rm -rf "$stage" && mkdir "$stage"
-cp "$binary" "$source_root/README.md" "$source_root/LICENSE" "$stage/"
-cp -R "$source_root/app/assets" "$stage/assets"
-tar -czf "$outdir/$stage.tar.gz" "$stage"
-rm -rf "$stage"
+mkdir "$stage_root/$stage"
+cp "$binary" "$source_root/README.md" "$source_root/LICENSE" "$stage_root/$stage/"
+cp -R "$source_root/app/assets" "$stage_root/$stage/assets"
+tar -czf "$outdir/$stage.tar.gz" -C "$stage_root" "$stage"
 mv "$image" "$image.zsync" "$image.sha256" "$outdir/"
 rmdir "$outdir/appimage"
 ls -l "$outdir"

@@ -190,7 +190,7 @@ while read -r job name; do
       for member in "$stage/rustywx" "$stage/README.md" "$stage/LICENSE"; do
         grep -Fxq -- "$member" <<<"$listing" || fail "$name: missing $member"
       done
-      grep -Fq -- "$stage/assets/" <<<"$listing" || fail "$name: missing assets"
+      grep -F -- "$stage/assets/" <<<"$listing" | grep -E '/assets/.*[^/]$' >/dev/null || fail "$name: missing assets"
       ;;
     *.zip)
       stage=${name%.zip}
@@ -199,7 +199,7 @@ for n in zipfile.ZipFile(sys.argv[1]).namelist(): print(n.replace("\\","/"))' "$
       for member in "$stage/rustywx.exe" "$stage/README.md" "$stage/LICENSE"; do
         grep -Fxq -- "$member" <<<"$listing" || fail "$name: missing $member"
       done
-      grep -Fq -- "$stage/assets/" <<<"$listing" || fail "$name: missing assets"
+      grep -F -- "$stage/assets/" <<<"$listing" | grep -E '/assets/.*[^/]$' >/dev/null || fail "$name: missing assets"
       ;;
     rehearsal-pubkey-*.asc)
       IFS= read -r line <"$file" || fail "$name: unreadable"
@@ -209,7 +209,6 @@ for n in zipfile.ZipFile(sys.argv[1]).namelist(): print(n.replace("\\","/"))' "$
   asset_list=$(jq -c --arg job "$job" --arg name "$name" --argjson size "$size" --arg sha256 "$sum" \
     '. + [{job: $job, name: $name, size: $size, sha256: $sha256}]' <<<"$asset_list") || fail "cannot record $name"
 done <<<"$expected_all"
-assets=$asset_list
 
 # --- authenticate the signed Linux images ----------------------------------
 # Static only: checksum, embedded signature, key and architecture, with no
@@ -225,5 +224,6 @@ for job in build-linux-x86_64 build-linux-aarch64; do
   [[ $verify_status == 0 ]] || fail "$job: AppImage not authenticated: $(grep -m1 '^FAILED' <<<"$verify_out" || echo 'verifier failed')"
 done
 
+assets=$asset_list
 write_json true "" || { echo 'GATE FAILED: could not write gate.json' >&2; exit 1; }
 echo "GATE PASSED: ${#job_id[@]} builds, $(jq length <<<"$assets") assets"

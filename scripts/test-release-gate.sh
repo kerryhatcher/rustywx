@@ -135,7 +135,7 @@ run_case() {
   if [[ $want == PASS ]]; then
     if [[ $status == 0 && $pass == true ]] && jq -e '(.assets | length) == 12 and (.artifacts | length) == 4 and .run_id == "1" and .run_attempt == "1" and .helper_sha == "'"$helper"'" and .source_sha == "'"$sha"'" and (.artifacts | to_entries | all(.value.toolchain != "" and .value.zip_size == 1234))' "$work/gate.json" >/dev/null; then echo "ok: $name"; else echo "FAILED: $name (status $status, reason: $reason)" >&2; bad=$((bad+1)); fi
   else
-    if [[ $status == 1 && $pass == false && $reason == *"$want"* ]]; then echo "ok: $name"; else echo "FAILED: $name (status $status, pass $pass, reason: $reason, wanted: $want)" >&2; bad=$((bad+1)); fi
+    if [[ $status == 1 && $pass == false && $reason == *"$want"* ]] && jq -e '.assets == []' "$work/gate.json" >/dev/null; then echo "ok: $name"; else echo "FAILED: $name (status $status, pass $pass, reason: $reason, wanted: $want)" >&2; bad=$((bad+1)); fi
   fi
 }
 fresh() { build_tree "$work/tree"; good_provenance "$work/provenance"; }
@@ -197,6 +197,10 @@ fresh; printf 'junk' >"$work/tree/build-linux-x86_64/rustywx-$version-x86_64-unk
 run_case bad-tarball "unreadable archive" "$needs"
 fresh; make_tar "$work/tree/build-macos-aarch64/rustywx-$version-aarch64-apple-darwin.tar.gz" other
 run_case tar-missing-binary "missing rustywx-$version-aarch64-apple-darwin/rustywx" "$needs"
+fresh; stage="rustywx-$version-aarch64-apple-darwin"; make_tar "$work/tree/build-macos-aarch64/$stage.tar.gz" rustywx; rm "$work/pkg/$stage/assets/a"; tar -czf "$work/tree/build-macos-aarch64/$stage.tar.gz" -C "$work/pkg" "$stage"
+run_case tar-empty-assets 'missing assets' "$needs"
+fresh; stage="rustywx-$version-x86_64-pc-windows-msvc"; rm "$work/pkg/$stage/assets/a" "$work/tree/build-windows-x86_64/$stage.zip"; (cd "$work/pkg" && zip -qr "$work/tree/build-windows-x86_64/$stage.zip" "$stage")
+run_case zip-empty-assets 'missing assets' "$needs"
 fresh; printf 'junk' >"$work/tree/build-windows-x86_64/rustywx-$version-x86_64-pc-windows-msvc.zip"
 run_case bad-zip "unreadable archive" "$needs"
 fresh; printf 'not a key\n' >"$work/tree/build-linux-aarch64/rehearsal-pubkey-aarch64.asc"
