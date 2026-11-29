@@ -11,7 +11,10 @@ git -C "$tmp/checkout" fetch -q --unshallow
 # Test the current fixture, including uncommitted changes.
 cp "$root/scripts/test-release-contract.sh" "$tmp/checkout/scripts/"
 cd "$tmp/checkout"
-! git show-ref --verify --quiet refs/heads/main
+if git show-ref --verify --quiet refs/heads/main; then
+  echo "local main branch unexpectedly exists" >&2
+  exit 1
+fi
 RELEASE_CONTRACT_BASE=$base scripts/test-release-contract.sh
 if RELEASE_CONTRACT_BASE=0000000000000000000000000000000000000000 scripts/test-release-contract.sh >/dev/null 2>&1; then
   echo 'invalid base unexpectedly passed' >&2; exit 1

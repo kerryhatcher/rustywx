@@ -122,9 +122,8 @@ required — headless servers won't display a window.
 
 ## 🛠️ Usage
 
-```bash
-rustywx                                     # launch the scope
-```
+For tagged source, run `cargo run --release --locked` from the `app/`
+directory. For the downloaded Windows ZIP, run the extracted executable.
 
 Developing on rustywx? Run the tests from the repo:
 
