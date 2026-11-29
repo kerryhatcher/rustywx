@@ -52,7 +52,7 @@ def family(triple: str) -> str:
 
 
 def deny_triples(root: pathlib.Path) -> list[str]:
-    doc = tomllib.loads((root / "deny.toml").read_text())
+    doc = tomllib.loads((root / "deny.toml").read_text(encoding="utf-8"))
     return [t["triple"] for t in doc["graph"]["targets"]]
 
 

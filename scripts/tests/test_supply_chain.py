@@ -280,10 +280,27 @@ class AuditInvocationTests(unittest.TestCase):
         self.assertEqual(ap.index_errors("cargo audit", "Fetching advisory database\n"), [])
         self.assertTrue(ap.index_errors("cargo audit", "error: Unable to check for yanked crates: boom"))
 
+    def test_disabled_yanked_config_rejected_before_audit(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(ap.subprocess, "run") as run:
+            root = pathlib.Path(d)
+            (root / ".cargo").mkdir()
+            (root / ".cargo" / "audit.toml").write_text("[yanked]\nenabled = false\n", encoding="utf-8")
+            with self.assertRaisesRegex(SystemExit, "enable yanked checks"):
+                ap.run_cargo_audit(root, [])
+            run.assert_not_called()
+
+    def test_vet_filter_rejected_before_launch(self):
+        with mock.patch.object(vp.subprocess, "run") as run:
+            errors = vp.run_vet(vp.ROOT, ["--filter-graph=exclude(eq(name(accesskit_windows)))"])
+            self.assertTrue(errors)
+            run.assert_not_called()
+
     def test_run_uses_selected_root(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(
                 ap.subprocess, "run", return_value=completed(json.dumps(good_report()), 0)) as run:
             root = pathlib.Path(d)
+            (root / ".cargo").mkdir()
+            (root / ".cargo" / "audit.toml").write_text("[yanked]\nenabled = true\n", encoding="utf-8")
             ap.run_cargo_audit(root, ["--no-fetch"])
             self.assertEqual(run.call_args.kwargs["cwd"], root)
             self.assertIn(str(root / "Cargo.lock"), run.call_args.args[0])

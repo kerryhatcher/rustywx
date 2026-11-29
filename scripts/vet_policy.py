@@ -102,7 +102,7 @@ def normalize_criteria(value: object) -> tuple[list[str], str | None]:
 
 def lock_names(root: pathlib.Path) -> tuple[set[str], str | None]:
     try:
-        lock = tomllib.loads((root / "Cargo.lock").read_text())
+        lock = tomllib.loads((root / "Cargo.lock").read_text(encoding="utf-8"))
     except (OSError, tomllib.TOMLDecodeError) as exc:
         return set(), f"cannot read Cargo.lock for the graph sentinels: {exc}"
     pkgs = lock.get("package")
@@ -113,7 +113,7 @@ def lock_names(root: pathlib.Path) -> tuple[set[str], str | None]:
 
 def read_toml(path: pathlib.Path) -> tuple[dict, str | None]:
     try:
-        return tomllib.loads(path.read_text()), None
+        return tomllib.loads(path.read_text(encoding="utf-8")), None
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         return {}, f"cannot read {STORE}/{path.name}: {exc}"
 
@@ -227,6 +227,8 @@ def tool_errors(root: pathlib.Path = ROOT) -> list[str]:
 
 
 def run_vet(root: pathlib.Path, extra: list[str]) -> list[str]:
+    if any(arg != "--frozen" for arg in extra):
+        return ["cargo vet only accepts --frozen through this wrapper"]
     proc = subprocess.run(["cargo", "vet", "--locked", "--manifest-path", str(root / "Cargo.toml"), *extra], cwd=root, capture_output=True, text=True, check=False)
     out = proc.stdout + proc.stderr
     sys.stdout.write(out)
@@ -247,7 +249,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("cmd", choices=["check", "tools", "run"])
     p.add_argument("--root", type=pathlib.Path, default=ROOT)
     p.add_argument("--now")
-    p.add_argument("extra", nargs="*", help="after --, arguments for cargo vet")
+    p.add_argument("extra", nargs="*", help="after --, optionally pass --frozen to cargo vet")
     args = p.parse_args(argv)
     root = args.root.resolve()
     if args.extra and args.cmd != "run":

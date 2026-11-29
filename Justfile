@@ -51,25 +51,25 @@ supply-chain-venv:
     @echo "export SUPPLY_CHAIN_PYTHON=$PWD/target/supply-chain-venv/bin/python"
 
 supply-chain-tools:
-    {{py}} -I scripts/advisory_policy.py tools
-    {{py}} -I scripts/vet_policy.py tools
+    {{quote(py)}} -I scripts/advisory_policy.py tools
+    {{quote(py)}} -I scripts/vet_policy.py tools
 
 audit:
-    {{py}} -I scripts/advisory_policy.py audit
+    {{quote(py)}} -I scripts/advisory_policy.py audit
 
 audit-offline:
-    {{py}} -I scripts/advisory_policy.py audit -- --no-fetch --stale
+    {{quote(py)}} -I scripts/advisory_policy.py audit -- --no-fetch --stale
 
 deny:
-    {{py}} -I scripts/advisory_policy.py deny
-    {{py}} -I scripts/check_target_deps.py
+    {{quote(py)}} -I scripts/advisory_policy.py deny
+    {{quote(py)}} -I scripts/check_target_deps.py
 
 # cargo-vet: exemption policy (owner, UTC review-by, ceiling), then `cargo vet --locked`.
 vet:
-    {{py}} -I scripts/vet_policy.py run
+    {{quote(py)}} -I scripts/vet_policy.py run
 
 supply-chain-test:
-    {{py}} -I -m unittest discover -s scripts/tests
+    {{quote(py)}} -I -m unittest discover -s scripts/tests
 
 # ── Secrets detection ───────────────────────────────────────────
 gitleaks:

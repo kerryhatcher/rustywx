@@ -47,7 +47,7 @@ def _yaml():
 def load(path: pathlib.Path) -> object:
     yaml = _yaml()
     try:
-        return yaml.safe_load(path.read_text())
+        return yaml.safe_load(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
         raise PinError(f"cannot parse {path.name}: {str(exc).splitlines()[0] if str(exc) else type(exc).__name__}") from None
 

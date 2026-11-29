@@ -118,7 +118,7 @@ def load_policy(deny_path: pathlib.Path) -> tuple[list[Exception_], list[str]]:
     """Return (exceptions, errors) parsed from deny.toml."""
     errors: list[str] = []
     try:
-        doc = tomllib.loads(deny_path.read_text())
+        doc = tomllib.loads(deny_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         return [], [f"cannot read {deny_path.name}: {exc}"]
     adv = doc.get("advisories", {})
@@ -194,7 +194,7 @@ def check_drift(root: pathlib.Path) -> list[str]:
             if path in seen or not path.is_file():
                 continue
             seen.add(path)
-            text = path.read_text()
+            text = path.read_text(encoding="utf-8")
             for rx, what in DRIFT_PATTERNS:
                 if rx.search(text):
                     errors.append(f"{path.relative_to(root)}: {what}; deny.toml is the only ignore list")
@@ -230,7 +230,8 @@ def validate_report(report: object) -> list[str]:
             if settings.get(key) != want:
                 errs.append(f"report.settings.{key} must be {want!r} (unfiltered scan), got {settings.get(key)!r}")
         info = settings.get("informational_warnings")
-        if not isinstance(info, list) or {"unmaintained", "unsound", "notice"} - set(info):
+        if not isinstance(info, list) or not all(isinstance(item, str) for item in info) \
+                or {"unmaintained", "unsound", "notice"} - set(info):
             errs.append(f"report.settings.informational_warnings must include unmaintained, unsound and notice, got {info!r}")
     vulns = report.get("vulnerabilities")
     if not isinstance(vulns, dict) or not isinstance(vulns.get("found"), bool) \
@@ -334,6 +335,13 @@ def audit_arg_errors(extra: list[str]) -> list[str]:
 
 def run_cargo_audit(root: pathlib.Path, extra: list[str]) -> tuple[object, int, str]:
     """Run cargo audit in `root`; return (parsed JSON, exit status, stderr). Fail closed on anything else."""
+    config = root / ".cargo" / "audit.toml"
+    try:
+        settings = tomllib.loads(config.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"cannot read the project Cargo Audit config {config}: {exc}") from None
+    if settings != {"yanked": {"enabled": True}} or settings["yanked"]["enabled"] is not True:
+        raise SystemExit("the project Cargo Audit config must explicitly enable yanked checks without overrides")
     try:
         proc = subprocess.run(
             ["cargo", "audit", "--json", "--file", str(root / "Cargo.lock"), *extra],
@@ -458,7 +466,7 @@ def main(argv: list[str] | None = None) -> int:
         stderr = ""
         if args.report:
             try:
-                doc, rc = json.loads(args.report.read_text()), None
+                doc, rc = json.loads(args.report.read_text(encoding="utf-8")), None
             except (OSError, ValueError) as exc:
                 doc, rc = None, None
                 errors.append(f"cannot read --report {args.report}: {exc}")
