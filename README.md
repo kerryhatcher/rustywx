@@ -53,7 +53,7 @@ forecast.
 ## 🚀 Quick Start
 
 ```bash
-cargo install rustywx
+cargo install rustywx --locked
 rustywx
 ```
 
@@ -91,10 +91,10 @@ radarscope — no subscriptions, no telemetry, no middleman.
 
 ### From crates.io (recommended)
 
-Requires a stable Rust toolchain (edition 2024, **Rust 1.85+**).
+Requires a stable Rust toolchain (edition 2024, **Rust 1.88.0+**).
 
 ```bash
-cargo install rustywx
+cargo install rustywx --locked
 rustywx
 ```
 
@@ -163,8 +163,8 @@ rustywx                                     # launch the scope
 Developing on rustywx? Run the tests from the repo:
 
 ```bash
-cargo test                                  # unit tests, no network
-cargo test --test network -- --ignored      # live end-to-end fetch/decode
+cargo test --locked                                  # unit tests, no network
+cargo test --locked --test network -- --ignored      # live end-to-end fetch/decode
 ```
 
 On launch, rustywx opens on your default site and begins polling. Switch

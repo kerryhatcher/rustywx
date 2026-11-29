@@ -2,6 +2,7 @@
 name = "rustywx"
 version = "0.11.0"
 edition = "2024"
+rust-version.workspace = true
 license = "AGPL-3.0-only"
 description = "NEXRAD Level II weather radar scope — a live Doppler radar viewer with alerts and tropical-cyclone overlays."
 repository = "https://github.com/kerryhatcher/rustywx"

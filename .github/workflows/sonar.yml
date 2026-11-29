@@ -29,9 +29,9 @@ jobs:
         with:
           tool: cargo-llvm-cov
       - name: Clippy report
-        run: cargo clippy --all-targets --all-features --message-format json > clippy-report.json
+        run: cargo clippy --locked --all-targets --all-features --message-format json > clippy-report.json
       - name: Test coverage (lcov)
-        run: cargo llvm-cov --all-features --lcov --output-path lcov.info
+        run: cargo llvm-cov --locked --all-features --lcov --output-path lcov.info
       - uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16  # v8.5.1
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
