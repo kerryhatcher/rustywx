@@ -1,5 +1,5 @@
 //! Live-network test, excluded from normal runs. Execute explicitly with:
-//! `cargo test --test network -- --ignored`
+//! `cargo test -p rustywx --test network -- --ignored`
 
 #[tokio::test]
 #[ignore = "requires network access to the NEXRAD AWS archive"]

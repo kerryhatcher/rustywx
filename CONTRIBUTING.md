@@ -30,8 +30,8 @@ noticeably slow. Always use `--release` when running the app interactively.
 ```
 cd app
 cargo test                                         # unit tests — no network required
-cargo test --test network -- --ignored             # live NEXRAD fetch/decode
-cargo test --test borders_network -- --ignored     # live TIGERweb state-border fetch
+cargo test -p rustywx --test network -- --ignored  # live NEXRAD fetch/decode
+just test-live                                      # opt-in live NEXRAD and Natural Earth tests
 ```
 
 The unit test suite (`src/*.rs`, inline `#[cfg(test)]` modules) covers
@@ -39,7 +39,7 @@ geometry math, color banding, scan-model conversion, and rasterization, all
 using synthetic data built from `nexrad-model`'s public constructors — no
 network access needed, and they run in milliseconds.
 
-[`tests/network.rs`](tests/network.rs) is `#[ignore]`d by default because it
+[`app/tests/network.rs`](app/tests/network.rs) is `#[ignore]`d by default because it
 downloads and decodes a real volume from S3. Run it explicitly when you
 change anything in [`src/data.rs`](app/src/data.rs)'s fetch path, or after
 bumping the `nexrad-data`/`nexrad-model` dependency versions.
@@ -174,3 +174,5 @@ Change `SITE` in `app/src/data.rs` and `KJGX_LAT`/`KJGX_LON` in `app/src/geo.rs`
   plan this project was built from) lives under
   [`docs/superpowers/`](docs/superpowers/) if you want background on why
   certain choices were made.
+
+Offline integration fixtures are documented in [`app/tests/fixtures/README.md`](app/tests/fixtures/README.md). Keep them small and deterministic, and record the source and capture date for captured data. Live tests are ignored by default, opt-in only, and never required. `cargo --offline` prevents dependency downloads but does not isolate test sockets; verified network namespaces can enforce that isolation on Linux. Other platforms run the same deterministic fixtures without that Linux enforcement.

@@ -31,6 +31,9 @@ check:
 test:
     cargo test --all-features
 
+test-live:
+    cargo test -p rustywx --test network --test borders_network -- --ignored --test-threads=1
+
 test-doc:
     cargo test --doc
 
