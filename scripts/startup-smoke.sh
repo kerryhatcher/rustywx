@@ -15,6 +15,12 @@
 #   --deadline SECS            readiness deadline (default 10, the wx41 §3.6 value)
 #   --allow-graphics-advisory  report a missing display/GL stack as exit 77
 #                              instead of a failure (never applies to other errors)
+#   --allow-macos-gl-advisory  with the above, also accept the paired miniquad-ply
+#                              macOS pixel-format panic (see macos_loc_re); for
+#                              hosted macOS runners only
+#   --allow-windows-wgl-advisory  with the above, also accept the paired
+#                              miniquad-ply Windows WGL_ARB_pixel_format panic;
+#                              for hosted Windows runners only
 #   --expect-log REGEX         also require REGEX in stderr (ERE)
 #   --log-dir DIR              keep stdout/stderr copies and a result file here
 #
@@ -33,6 +39,8 @@ set -uo pipefail
 
 deadline=10
 allow_graphics=0
+allow_macos_gl=0
+allow_win_wgl=0
 expect_log=""
 log_dir=""
 
@@ -40,6 +48,8 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --deadline) deadline="${2:?--deadline needs a value}"; shift 2 ;;
     --allow-graphics-advisory) allow_graphics=1; shift ;;
+    --allow-macos-gl-advisory) allow_macos_gl=1; shift ;;
+    --allow-windows-wgl-advisory) allow_win_wgl=1; shift ;;
     --expect-log) expect_log="${2:?--expect-log needs a value}"; shift 2 ;;
     --log-dir) log_dir="${2:?--log-dir needs a value}"; shift 2 ;;
     --) shift; break ;;
@@ -56,6 +66,18 @@ done
 # --allow-graphics-advisory, only after an early exit, and only when it is the
 # failure itself. Informational lines such as "OpenGL initialized" never match.
 graphics_re='(WGL: |Failed to load opengl32[.]dll|[Cc]annot open display|[Cc]an.t open display|Failed to open (X )?display|[Nn]o suitable (device|adapter)|[Ff]ailed to create (a )?(window|GL|OpenGL) ?context)'
+
+# Hosted macOS runners have no usable GL pixel format. miniquad-ply 0.4.8 then
+# panics in native/macos.rs with `assertion failed: !glpixelformat_obj.is_null()`.
+# Both halves must appear in the SAME panic (location and assertion); either
+# alone, or a different panic, is never waived. Needs --allow-macos-gl-advisory.
+macos_loc_re='miniquad-ply[^[:space:]]*/native/macos[.]rs'
+macos_msg_re='assertion failed: !glpixelformat_obj[.]is_null[(][)]'
+# Hosted Windows runners lack WGL_ARB_pixel_format: miniquad-ply 0.4.8
+# native/windows/wgl.rs panics `WGL_ARB_pixel_format is required`. Same pairing
+# rule as macOS; needs --allow-windows-wgl-advisory.
+win_loc_re='miniquad-ply[^[:space:]]*/native/windows/wgl[.]rs'
+win_msg_re='WGL_ARB_pixel_format is required'
 
 root="$(mktemp -d "${TMPDIR:-/tmp}/rustywx-smoke.XXXXXX")"
 out="$root/stdout.log"
@@ -141,11 +163,13 @@ has_phases() {
 # terminal graphics diagnostic: every panic message matches, and at least one
 # panic matches or (with no panics) the last non-empty line matches.
 graphics_diagnostic() {
-  GFX_RE="$graphics_re" awk '
+  GFX_RE="$graphics_re" MAC_ON="$allow_macos_gl" MAC_LOC="$macos_loc_re" MAC_MSG="$macos_msg_re" WIN_ON="$allow_win_wgl" WIN_LOC="$win_loc_re" WIN_MSG="$win_msg_re" awk '
     /panicked/ {
-      sub(/^.*panicked/, ""); msg = $0
+      sub(/^.*panicked/, ""); msg = $0; loc = $0
       if (msg ~ /:[[:space:]]*$/ && (getline nxt) > 0) msg = nxt
-      if (msg ~ ENVIRON["GFX_RE"]) { g++; if (diag == "") diag = msg } else u++
+      mac = (ENVIRON["MAC_ON"] == "1" && loc ~ ENVIRON["MAC_LOC"] && msg ~ ENVIRON["MAC_MSG"])
+      win = (ENVIRON["WIN_ON"] == "1" && loc ~ ENVIRON["WIN_LOC"] && msg ~ ENVIRON["WIN_MSG"])
+      if (mac || win || msg ~ ENVIRON["GFX_RE"]) { g++; if (diag == "") diag = msg } else u++
       next
     }
     NF { last = $0 }

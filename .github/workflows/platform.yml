@@ -150,7 +150,7 @@ jobs:
         run: |
           mkdir -p artifacts/startup
           rc=0
-          scripts/startup-smoke.sh --allow-graphics-advisory --log-dir artifacts/startup \
+          scripts/startup-smoke.sh --allow-graphics-advisory --allow-macos-gl-advisory --log-dir artifacts/startup \
             -- target/${{ matrix.target }}/debug/rustywx || rc=$?
           if [ "$rc" -eq 77 ]; then
             echo "::warning title=startup advisory (${{ matrix.slug }})::known graphics diagnostic on this runner; see the startup log"
@@ -165,7 +165,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path artifacts/startup | Out-Null
           & ./scripts/startup-smoke.ps1 `
             -Binary "target/${{ matrix.target }}/debug/rustywx.exe" `
-            -AllowGraphicsAdvisory -LogDir artifacts/startup
+            -AllowGraphicsAdvisory -AllowWindowsWglAdvisory -LogDir artifacts/startup
           $rc = $LASTEXITCODE
           if ($rc -eq 77) {
             Write-Host "::warning title=startup advisory (${{ matrix.slug }})::known graphics diagnostic on this runner; see the startup log"

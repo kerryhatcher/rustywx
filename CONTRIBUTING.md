@@ -87,7 +87,17 @@ required checks.
   diagnostic (for example a `WGL:` panic or a failure to open a display). A
   timeout, an unrelated panic, a graphics-looking line that is not the
   terminal error, or any other early exit fails the job. The native link and
-  offline tests stay required on every leg. If a runner proves to support
+  offline tests stay required on every leg. Hosted macOS also passes
+  `--allow-macos-gl-advisory`, which accepts one more signature: a single panic
+  from `miniquad-ply` `native/macos.rs` with `assertion failed:
+  !glpixelformat_obj.is_null()` (no GL pixel format on the runner). Both the
+  location and the assertion must be in the same panic, and any other panic
+  still fails. This is a startup advisory only: the native link and the real
+  offline tests ran and passed on that leg before the probe. Hosted Windows
+  likewise passes `-AllowWindowsWglAdvisory` for one paired signature: a panic
+  from `miniquad-ply` `native/windows/wgl.rs` with `WGL_ARB_pixel_format is
+  required`. The broad `WGL: ` match is not enough on its own for that message.
+  If a runner proves to support
   graphics, drop `--allow-graphics-advisory` / `-AllowGraphicsAdvisory` for
   that leg.
 

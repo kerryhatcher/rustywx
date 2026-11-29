@@ -19,6 +19,7 @@ param(
   [Parameter(Mandatory = $true)][string]$Binary,
   [int]$Deadline = 10,
   [switch]$AllowGraphicsAdvisory,
+  [switch]$AllowWindowsWglAdvisory,
   [string]$LogDir = '',
   [string[]]$AppArgs = @()
 )
@@ -32,6 +33,13 @@ if ($Deadline -lt 1) { Write-Error 'startup-smoke: -Deadline must be >= 1'; exit
 # Known terminal graphics diagnostics (case-sensitive where the source is). Only
 # the fatal message counts; informational lines such as "OpenGL initialized" do not.
 $graphicsRe = '(WGL: |Failed to load opengl32\.dll|[Cc]annot open display|[Cc]an.t open display|Failed to open (X )?display|[Nn]o suitable (device|adapter)|[Ff]ailed to create (a )?(window|GL|OpenGL) ?context)'
+
+# Hosted Windows runners lack WGL_ARB_pixel_format: miniquad-ply 0.4.8
+# native/windows/wgl.rs panics `WGL_ARB_pixel_format is required`. The location
+# and the message must be in the SAME panic; either alone never counts. Needs
+# -AllowWindowsWglAdvisory (and -AllowGraphicsAdvisory).
+$winLocRe = 'miniquad-ply[^\s]*[/\\]native[/\\]windows[/\\]wgl\.rs'
+$winMsgRe = 'WGL_ARB_pixel_format is required'
 
 $root = Join-Path ([IO.Path]::GetTempPath()) ("rustywx-smoke-" + [Guid]::NewGuid().ToString('N'))
 $appdata = Join-Path $root 'appdata'
@@ -69,9 +77,10 @@ function Get-GraphicsDiagnostic {
   for ($i = 0; $i -lt $lines.Count; $i++) {
     $l = $lines[$i]
     if ($l -match 'panicked(.*)$') {
-      $msg = $Matches[1]
+      $msg = $Matches[1]; $loc = $msg
       if ($msg -match ':\s*$' -and ($i + 1) -lt $lines.Count) { $i++; $msg = $lines[$i] }
-      if ($msg -cmatch $graphicsRe) { $good += $msg } else { $unrelated++ }
+      $win = $AllowWindowsWglAdvisory -and ($loc -cmatch $winLocRe) -and ($msg -cmatch $winMsgRe)
+      if ($win -or ($msg -cmatch $graphicsRe)) { $good += $msg } else { $unrelated++ }
     } elseif ($l.Trim()) { $last = $l }
   }
   if ($unrelated -gt 0) { return $null }

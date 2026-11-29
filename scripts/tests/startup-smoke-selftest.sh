@@ -28,6 +28,14 @@ mkstub only_storage  'echo "startup phase=storage_ready" >&2; exec sleep 61'
 mkstub app_error     'echo "Ply storage initialisation: permission denied" >&2; exit 101'
 mkstub gfx_exit      'echo "thread main panicked: WGL: Didn'"'"'t find matching pixel format." >&2; exit 101'
 mkstub gfx_exit_new  'printf "thread '"'"'main'"'"' (1) panicked at wgl.rs:385:13:\nWGL: Failed to create OpenGL context\n" >&2; exit 101'
+mkstub mac_gl 'printf "thread '"'"'main'"'"' panicked at /home/runner/.cargo/registry/src/x/miniquad-ply-0.4.8/src/native/macos.rs:812:9:\nassertion failed: !glpixelformat_obj.is_null()\n" >&2; exit 101'
+mkstub mac_gl_msgonly 'printf "thread '"'"'main'"'"' panicked at src/other.rs:1:1:\nassertion failed: !glpixelformat_obj.is_null()\n" >&2; exit 101'
+mkstub mac_gl_looconly 'printf "thread '"'"'main'"'"' panicked at /x/miniquad-ply-0.4.8/src/native/macos.rs:9:9:\nindex out of bounds\n" >&2; exit 101'
+mkstub mac_gl_mixed 'printf "thread '"'"'main'"'"' panicked at /x/miniquad-ply-0.4.8/src/native/macos.rs:812:9:\nassertion failed: !glpixelformat_obj.is_null()\nthread '"'"'main'"'"' panicked at src/app.rs:3:3:\nsettings: bad json\n" >&2; exit 101'
+mkstub win_wgl 'printf "thread '"'"'main'"'"' panicked at C:\\\\Users\\\\runneradmin\\\\.cargo\\\\registry\\\\src\\\\x\\\\miniquad-ply-0.4.8/src/native/windows/wgl.rs:279:9:\nWGL_ARB_pixel_format is required\n" >&2; exit 101'
+mkstub win_wgl_msgonly 'printf "thread '"'"'main'"'"' panicked at src/other.rs:1:1:\nWGL_ARB_pixel_format is required\n" >&2; exit 101'
+mkstub win_wgl_loconly 'printf "thread '"'"'main'"'"' panicked at /x/miniquad-ply-0.4.8/src/native/windows/wgl.rs:9:9:\nindex out of bounds\n" >&2; exit 101'
+mkstub win_wgl_mixed 'printf "thread '"'"'main'"'"' panicked at /x/miniquad-ply-0.4.8/src/native/windows/wgl.rs:279:9:\nWGL_ARB_pixel_format is required\nthread '"'"'main'"'"' panicked at src/app.rs:3:3:\nsettings: bad json\n" >&2; exit 101'
 mkstub gfx_x11       'echo "Failed to open display" >&2; exit 1'
 # Must never be waived: a graphics-looking line that is not the failure, an
 # unrelated panic, a hang that mentions graphics, and a graphics panic mixed
@@ -54,6 +62,19 @@ expect gfx_info_exit    1  gfx_info_exit  --allow-graphics-advisory
 expect gfx_timeout_flag 1  gfx_timeout    --allow-graphics-advisory
 expect gfx_mixed        1  gfx_mixed      --allow-graphics-advisory
 expect gfx_then_ready   0  gfx_then_ready --allow-graphics-advisory
+expect mac_gl_strict    1  mac_gl
+expect mac_gl_advisory  1  mac_gl         --allow-graphics-advisory
+expect mac_gl_flag      77 mac_gl         --allow-graphics-advisory --allow-macos-gl-advisory
+expect mac_gl_msgonly   1  mac_gl_msgonly --allow-graphics-advisory --allow-macos-gl-advisory
+expect mac_gl_looconly  1  mac_gl_looconly --allow-graphics-advisory --allow-macos-gl-advisory
+expect mac_gl_mixed     1  mac_gl_mixed   --allow-graphics-advisory --allow-macos-gl-advisory
+expect win_wgl_strict   1  win_wgl
+expect win_wgl_advisory 1  win_wgl         --allow-graphics-advisory
+expect win_wgl_flag     77 win_wgl         --allow-graphics-advisory --allow-windows-wgl-advisory
+expect win_wgl_msgonly  1  win_wgl_msgonly --allow-graphics-advisory --allow-windows-wgl-advisory
+expect win_wgl_loconly  1  win_wgl_loconly --allow-graphics-advisory --allow-windows-wgl-advisory
+expect win_wgl_mixed    1  win_wgl_mixed   --allow-graphics-advisory --allow-windows-wgl-advisory
+expect win_wgl_on_mac   1  mac_gl          --allow-graphics-advisory --allow-windows-wgl-advisory
 expect gfx_x11_advice   77 gfx_x11  --allow-graphics-advisory
 expect expect_log_ok    0  x11_log   --expect-log 'window backend: X11Only'
 expect expect_log_miss  1  pass      --expect-log 'window backend: X11Only'
