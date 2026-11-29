@@ -1,46 +1,148 @@
-//! Floating map legend for the spaghetti-models overlay: wind-category
-//! swatches, line keys, data age, and the short "not an official forecast"
-//! notice. Shown whenever model tracks are drawn.
-//!
-//! Review S10: the panel's height is sized from its own content
-//! (`fit!()`), not a hand-counted constant, and its `y` offset is clamped so
-//! it can never sit above the top bar or collide with the bottom status
-//! bar even on a short or mobile window. `legend_mode` and `legend_y` are
-//! the two pure, unit-tested decisions behind that; `draw` just follows
-//! whichever `LegendMode` the caller (`main.rs`) picked.
+//! Map legend for tropical model guidance.
 
 use crate::adeck_style::{self, WindCategory};
 use crate::widgets::{ChartWidget, SYMBOL_FONT, glass_panel, nf};
 use ply_engine::prelude::*;
+use ply_engine::render_commands::{RenderCommand, RenderCommandConfig};
 
 pub const WIDTH: f32 = 196.0;
+pub const GAP_PX: f32 = 8.0;
+/// Runtime maxima across both fonts and all official-track states: 421 px.
+/// The bound adds 8 px of allowance.
+pub const FULL_HEIGHT_BOUND: f32 = 429.0;
+/// Runtime maximum across both fonts and all official-track states: 149 px.
+/// The bound adds 8 px of allowance.
+pub const COMPACT_HEIGHT_BOUND: f32 = 157.0;
 
-/// Rough estimate of the full-mode panel's rendered height, used only to
-/// compute where to anchor it from the bottom of the screen (`legend_y`) —
-/// NOT as the panel's actual `.height()`, which is `fit!()` (content-sized)
-/// so a wrong estimate here can only shift the panel a few px, never clip
-/// or overflow it (review S10). Tune by eye if rows are added; doesn't need
-/// to be exact.
-pub const FULL_HEIGHT_ESTIMATE: f32 = 420.0;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ViewKey {
+    pub w: f32,
+    pub h: f32,
+    pub dyslexic: bool,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SlotMetrics {
+    pub key: ViewKey,
+    pub y: f32,
+    pub h: f32,
+}
 
-/// Same estimate, for `LegendMode::Compact`'s much shorter content (review
-/// S10 item 3): header, cycle/age freshness lines, the OFCL-state line, the
-/// three-line disclaimer ("Guidance only.", "Not an official forecast.",
-/// "May differ from official NHC products." — review L1 fix-round
-/// follow-up), and one source-attribution line (review N12) — the
-/// safety-critical rows plus minimal attribution, nothing else.
-pub const COMPACT_HEIGHT_ESTIMATE: f32 = 160.0;
+pub fn decide(prev: Option<SlotMetrics>, key: ViewKey, is_mobile: bool) -> Option<LegendMode> {
+    let prev = prev.filter(|p| p.key == key && p.y.is_finite() && p.h.is_finite() && p.h > 0.0)?;
+    let avail = prev.h - 2.0 * GAP_PX;
+    if !is_mobile && avail >= FULL_HEIGHT_BOUND {
+        Some(LegendMode::Full)
+    } else if avail >= COMPACT_HEIGHT_BOUND {
+        Some(LegendMode::Compact)
+    } else {
+        None
+    }
+}
 
-/// Below this window height, or on the mobile layout, `legend_mode` returns
-/// `Compact` (review S10 item 3). Derived from the SAME numbers `legend_y`
-/// clamps with (`FULL_HEIGHT_ESTIMATE` plus the top-bar and bottom-margin
-/// pixels), so the mode decision and the y-clamp can never disagree about
-/// whether the Full legend actually fits — a flat, independently-chosen
-/// constant here previously left windows roughly 400-490px tall in Full
-/// mode even though the Full legend didn't fit them (review S10 fix-round
-/// follow-up: the two decisions must share one source of truth).
-pub fn compact_height_trigger_px(top_bar_px: f32, bottom_margin_px: f32) -> f32 {
-    FULL_HEIGHT_ESTIMATE + top_bar_px + bottom_margin_px
+pub struct LegendDraw {
+    pub mode: LegendMode,
+    pub cycle_line: String,
+    pub cycle_stale: bool,
+    pub age_line: String,
+    pub fetch_stale: bool,
+    pub ofcl_state: adeck_style::OfficialLegendState,
+}
+
+pub fn map_slot(
+    ui: &mut Ui<'_, ChartWidget>,
+    loading: bool,
+    color: i32,
+    mono: &'static FontAsset,
+    legend: Option<&LegendDraw>,
+) {
+    ui.element()
+        .id("map-area")
+        .width(grow!())
+        .height(grow!())
+        .overflow(|o| o.clip())
+        .layout(|l| l.direction(TopToBottom).align(Left, Bottom))
+        .children(|ui| {
+            if loading {
+                ui.element()
+                    .id("radar-loading")
+                    .width(grow!())
+                    .height(grow!())
+                    .floating(|f| f.attach_parent().anchor((Left, Top), (Left, Top)))
+                    .layout(|l| l.gap(8).align(CenterX, CenterY))
+                    .children(|ui| {
+                        ui.text(nf::RADAR, |t| {
+                            t.font_size(18).font(&SYMBOL_FONT).color(color)
+                        });
+                        ui.text("Loading radar data…", |t| {
+                            t.font_size(18).font(mono).color(color)
+                        });
+                    });
+            }
+            ui.element().width(grow!()).height(grow!()).empty();
+            if let Some(legend) = legend {
+                ui.element()
+                    .id("model-legend-slot")
+                    .width(fit!())
+                    .height(fit!())
+                    .overflow(|o| o.clip())
+                    .layout(|l| l.padding((8, 0, 8, 8)))
+                    .children(|ui| {
+                        draw(
+                            ui,
+                            legend.mode,
+                            &legend.cycle_line,
+                            legend.cycle_stale,
+                            &legend.age_line,
+                            legend.fetch_stale,
+                            legend.ofcl_state,
+                        )
+                    });
+            }
+        });
+}
+
+pub fn finish(
+    ui: &Ui<'_, ChartWidget>,
+    cmds: &mut Vec<RenderCommand<ChartWidget>>,
+    key: ViewKey,
+    prev: Option<SlotMetrics>,
+    decided: Option<LegendMode>,
+) -> Option<SlotMetrics> {
+    let current = ui.bounding_box("map-area").map(|b| SlotMetrics {
+        key,
+        y: b.y,
+        h: b.height,
+    });
+    let valid = decided.is_some()
+        && current
+            .zip(prev)
+            .is_some_and(|(a, b)| (a.y - b.y).abs() <= 0.5 && (a.h - b.h).abs() <= 0.5)
+        && current
+            .zip(ui.bounding_box("model-legend"))
+            .is_some_and(|(slot, panel)| {
+                panel.y >= slot.y + GAP_PX && panel.y + panel.height <= slot.y + slot.h - GAP_PX
+            });
+    if !valid {
+        let id = Id::new("model-legend-slot").id;
+        let mut depth = 0usize;
+        cmds.retain(|cmd| {
+            if depth == 0 {
+                if cmd.id == id && matches!(cmd.config, RenderCommandConfig::ScissorStart()) {
+                    depth = 1;
+                    return false;
+                }
+                true
+            } else {
+                match cmd.config {
+                    RenderCommandConfig::ScissorStart() => depth += 1,
+                    RenderCommandConfig::ScissorEnd() => depth -= 1,
+                    _ => {}
+                }
+                false
+            }
+        });
+    }
+    current
 }
 
 const TEXT: u32 = 0xE8E0DC;
@@ -63,56 +165,9 @@ pub enum LegendMode {
     Compact,
 }
 
-/// Picks `Full` or `Compact` from two independent window-shape signals
-/// (review S10): a short window, one where the Full legend genuinely
-/// wouldn't fit between the top and bottom bars
-/// (`compact_height_trigger_px`), can't fit the full legend no matter the
-/// platform; and the app's own mobile breakpoint (`is_mobile`, `main.rs`'s
-/// `screen_width() < 900.0`, which already switches to larger touch
-/// targets elsewhere) implies a layout where full-screen panels cover the
-/// map and the legend has much less room to work with regardless of
-/// height. Either alone is enough to trigger `Compact`. `top_bar_px` and
-/// `bottom_margin_px` must be the same values passed to `legend_y`, so the
-/// two can't disagree about whether Full actually fits.
-pub fn legend_mode(
-    screen_height_px: f32,
-    is_mobile: bool,
-    top_bar_px: f32,
-    bottom_margin_px: f32,
-) -> LegendMode {
-    if is_mobile || screen_height_px < compact_height_trigger_px(top_bar_px, bottom_margin_px) {
-        LegendMode::Compact
-    } else {
-        LegendMode::Full
-    }
-}
-
-/// The legend's floating `y` offset, anchored above the bottom status bar
-/// like before, but clamped so it can never sit above the top bar
-/// (`top_bar_px`, 36px elsewhere in `main.rs`) or collide with the bottom
-/// bar — the review S10 failure mode on a window shorter than about
-/// 320-400px, where the old fixed-height calculation could go negative or
-/// overlap both bars at once.
-///
-/// `content_h_estimate` only needs to be in the right ballpark (see
-/// `FULL_HEIGHT_ESTIMATE` / `COMPACT_HEIGHT_ESTIMATE`): the panel's real
-/// `.height(fit!())` means a misestimate shifts the panel's position by a
-/// few px, it never truncates or overflows the panel itself.
-pub fn legend_y(
-    screen_height_px: f32,
-    top_bar_px: f32,
-    bottom_margin_px: f32,
-    content_h_estimate: f32,
-) -> f32 {
-    let from_bottom = screen_height_px - bottom_margin_px - content_h_estimate;
-    from_bottom.max(top_bar_px)
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn draw(
     ui: &mut Ui<'_, ChartWidget>,
-    x: f32,
-    y: f32,
     mode: LegendMode,
     cycle_line: &str,
     cycle_stale: bool,
@@ -131,16 +186,8 @@ pub fn draw(
         ui.element()
             .id("model-legend")
             .width(fixed!(WIDTH))
-            // Review S10: content-sized, not a hand-counted fixed height —
-            // the old `HEIGHT` constant had to be re-tuned by eye every
-            // time a row was added or removed, and a wrong guess either
-            // clipped rows or left dead space. `legend_y` below only needs
-            // a rough height *estimate* to anchor the panel from the
-            // bottom, not an exact one, because `fit!()` means the panel
-            // always sizes to its real content regardless.
             .height(fit!()),
     )
-    .floating(|f| f.offset((x, y)).z_index(40).attach_root())
     .layout(|l| l.direction(TopToBottom).padding(8).gap(3))
     .children(|ui| {
         ui.element()
@@ -337,130 +384,226 @@ fn dash_swatch_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ply_engine::math::Dimensions;
 
-    // ── S10: compact/full legend-mode selection ─────────────────────────
-
-    #[test]
-    fn legend_mode_full_on_a_tall_desktop_window() {
-        assert_eq!(legend_mode(1080.0, false, 36.0, 54.0), LegendMode::Full);
-    }
-
-    #[test]
-    fn legend_mode_compact_on_a_400_to_490px_window_with_the_real_top_bar_height() {
-        // Review N5/N6's exact failure scenario: with the controls bar's
-        // real desktop height (40px: 24px control + 8px padding on each
-        // side — main.rs's `controls_bar_height_estimate(false)`) instead
-        // of the too-low 36px this used to hard-code, every window in the
-        // 400-490px band that previously stayed (wrongly) Full must now
-        // read Compact, and legend_y must never overlap the bottom bar
-        // even if it didn't.
-        const REAL_TOP_BAR_PX: f32 = 40.0;
-        const BOTTOM_MARGIN_PX: f32 = 54.0;
-        for height in [400.0, 420.0, 450.0, 470.0, 490.0] {
-            assert_eq!(
-                legend_mode(height, false, REAL_TOP_BAR_PX, BOTTOM_MARGIN_PX),
-                LegendMode::Compact,
-                "window height {height} must be Compact with the real top-bar height"
-            );
-            let y = legend_y(
-                height,
-                REAL_TOP_BAR_PX,
-                BOTTOM_MARGIN_PX,
-                COMPACT_HEIGHT_ESTIMATE,
-            );
-            assert!(
-                y + COMPACT_HEIGHT_ESTIMATE <= height - BOTTOM_MARGIN_PX + 1.0,
-                "legend at y={y} must not overlap the bottom bar on a {height}px window"
-            );
+    fn key(w: f32, h: f32) -> ViewKey {
+        ViewKey {
+            w,
+            h,
+            dyslexic: false,
         }
     }
-
+    fn legend(mode: LegendMode) -> LegendDraw {
+        LegendDraw {
+            mode,
+            cycle_line: "cycle".into(),
+            cycle_stale: false,
+            age_line: "checked".into(),
+            fetch_stale: false,
+            ofcl_state: adeck_style::OfficialLegendState::Drawn,
+        }
+    }
     #[test]
-    fn legend_mode_compact_below_the_height_trigger() {
-        let trigger = compact_height_trigger_px(36.0, 54.0);
+    fn decisions_reject_stale_or_invalid_metrics_and_honor_edges() {
+        let k = key(1200.0, 960.0);
+        let slot = |h| Some(SlotMetrics { key: k, y: 40.0, h });
+        assert_eq!(decide(None, k, false), None);
+        for other in [
+            key(1199.0, 960.0),
+            key(1200.0, 959.0),
+            ViewKey {
+                dyslexic: true,
+                ..k
+            },
+        ] {
+            assert_eq!(decide(slot(900.0), other, false), None);
+        }
+        for h in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(decide(slot(h), k, false), None);
+        }
         assert_eq!(
-            legend_mode(trigger - 1.0, false, 36.0, 54.0),
-            LegendMode::Compact
+            decide(
+                Some(SlotMetrics {
+                    key: k,
+                    y: f32::NAN,
+                    h: 900.0
+                }),
+                k,
+                false
+            ),
+            None
         );
-    }
-
-    #[test]
-    fn legend_mode_full_right_at_the_height_trigger() {
-        // The trigger is a strict "under", so the boundary itself is still
-        // Full — matches `is_stale`/`is_stale_cycle`'s own boundary
-        // convention elsewhere in this overlay (`adeck_style.rs`).
-        let trigger = compact_height_trigger_px(36.0, 54.0);
-        assert_eq!(legend_mode(trigger, false, 36.0, 54.0), LegendMode::Full);
-    }
-
-    #[test]
-    fn legend_mode_trigger_matches_where_legend_y_would_clamp() {
-        // Review S10 fix-round follow-up: the mode decision and the y-clamp
-        // must agree on whether Full actually fits, so a window just above
-        // the trigger must NOT need clamping, and just below it must.
-        // At the trigger itself `from_bottom` lands exactly on `top_bar_px`
-        // (clamped or not, the value's identical), so "just above" needs a
-        // height strictly greater than the trigger to prove no clamping.
-        let trigger = compact_height_trigger_px(36.0, 54.0);
-        let y_above = legend_y(trigger + 1.0, 36.0, 54.0, FULL_HEIGHT_ESTIMATE);
-        assert!(
-            y_above > 36.0,
-            "just above the trigger, Full must not clamp"
+        assert_eq!(
+            decide(slot(FULL_HEIGHT_BOUND + 16.0), k, false),
+            Some(LegendMode::Full)
         );
-        let y_below = legend_y(trigger - 1.0, 36.0, 54.0, FULL_HEIGHT_ESTIMATE);
-        assert_eq!(y_below, 36.0, "just below the trigger, Full would clamp");
+        assert_eq!(
+            decide(slot(FULL_HEIGHT_BOUND + 15.0), k, false),
+            Some(LegendMode::Compact)
+        );
+        assert_eq!(
+            decide(slot(COMPACT_HEIGHT_BOUND + 16.0), k, false),
+            Some(LegendMode::Compact)
+        );
+        assert_eq!(decide(slot(COMPACT_HEIGHT_BOUND + 15.0), k, false), None);
+        assert_eq!(decide(slot(900.0), k, true), Some(LegendMode::Compact));
     }
 
-    #[test]
-    fn legend_mode_compact_on_mobile_even_with_a_tall_window() {
-        // Review S10: mobile triggers compact regardless of height — a
-        // tall phone in portrait is still the cramped mobile layout, not a
-        // roomy desktop one.
-        assert_eq!(legend_mode(1200.0, true, 36.0, 54.0), LegendMode::Compact);
-    }
-
-    #[test]
-    fn legend_mode_compact_when_both_signals_say_compact() {
-        assert_eq!(legend_mode(200.0, true, 36.0, 54.0), LegendMode::Compact);
-    }
-
-    // ── S10: y-position clamping ─────────────────────────────────────────
-
-    #[test]
-    fn legend_y_anchors_above_the_bottom_bar_on_a_tall_window() {
-        let y = legend_y(1080.0, 36.0, 54.0, FULL_HEIGHT_ESTIMATE);
-        assert_eq!(y, 1080.0 - 54.0 - FULL_HEIGHT_ESTIMATE);
-        assert!(y > 36.0, "plenty of room above the top bar too");
-    }
-
-    #[test]
-    fn legend_y_clamps_to_the_top_bar_on_a_short_window() {
-        // A window short enough that bottom-anchoring would put the panel
-        // above the top bar (or off-screen entirely) must instead sit right
-        // at the top bar's margin (review S10's "under ~320-400px tall").
-        let y = legend_y(300.0, 36.0, 54.0, FULL_HEIGHT_ESTIMATE);
-        assert_eq!(y, 36.0);
-    }
-
-    #[test]
-    fn legend_y_never_goes_negative_or_above_the_top_bar() {
-        for screen_h in [0.0, 50.0, 150.0, 320.0, 400.0] {
-            let y = legend_y(screen_h, 36.0, 54.0, FULL_HEIGHT_ESTIMATE);
-            assert!(y >= 36.0, "y={y} for screen_h={screen_h}");
+    fn frame(
+        ply: &mut Ply<ChartWidget>,
+        k: ViewKey,
+        prev: Option<SlotMetrics>,
+        controls: f32,
+        loading: bool,
+        oversized: bool,
+    ) -> (
+        Option<SlotMetrics>,
+        Option<ply_engine::math::BoundingBox>,
+        Vec<RenderCommand<ChartWidget>>,
+        Option<ply_engine::math::BoundingBox>,
+    ) {
+        let mode = decide(prev, k, k.w < 900.0);
+        let data = mode.map(legend);
+        let mut ui = ply.begin();
+        ui.element()
+            .width(grow!())
+            .height(grow!())
+            .layout(|l| l.direction(TopToBottom))
+            .children(|ui| {
+                ui.element()
+                    .id("controls-bar")
+                    .width(grow!())
+                    .height(fixed!(controls))
+                    .background_color(0x111111)
+                    .empty();
+                if oversized {
+                    ui.element()
+                        .id("map-area")
+                        .width(grow!())
+                        .height(grow!())
+                        .overflow(|o| o.clip())
+                        .layout(|l| l.direction(TopToBottom).align(Left, Bottom))
+                        .children(|ui| {
+                            ui.element().width(grow!()).height(grow!()).empty();
+                            ui.element()
+                                .id("model-legend-slot")
+                                .width(fit!())
+                                .height(fit!())
+                                .overflow(|o| o.clip())
+                                .layout(|l| l.padding((8, 0, 8, 8)))
+                                .children(|ui| {
+                                    ui.element()
+                                        .id("model-legend")
+                                        .width(fixed!(196.0))
+                                        .height(fixed!(1000.0))
+                                        .background_color(0x333333)
+                                        .empty();
+                                });
+                        });
+                } else {
+                    map_slot(ui, loading, 0xFFFFFF, &SYMBOL_FONT, data.as_ref());
+                }
+                ui.element()
+                    .id("bottom-bar")
+                    .width(grow!())
+                    .height(fixed!(46.0))
+                    .background_color(0x222222)
+                    .empty();
+            });
+        let mut cmds = ui.eval();
+        let original = cmds.clone();
+        let panel = ui.bounding_box("model-legend");
+        let skeleton = ui.bounding_box("radar-loading");
+        let next = finish(&ui, &mut cmds, k, prev, mode);
+        if !oversized && has_legend(&cmds) {
+            let panel = panel.unwrap();
+            let map = ui.bounding_box("map-area").unwrap();
+            assert_eq!(panel.x - map.x, 8.0, "legend left inset");
+            assert_eq!(
+                map.y + map.height - (panel.y + panel.height),
+                8.0,
+                "legend bottom gap"
+            );
         }
+        if oversized {
+            let start = original
+                .iter()
+                .position(|c| {
+                    c.id == Id::new("model-legend-slot").id
+                        && matches!(c.config, RenderCommandConfig::ScissorStart())
+                })
+                .unwrap();
+            let mut depth = 0;
+            let end = (start..original.len())
+                .find(|&i| {
+                    match original[i].config {
+                        RenderCommandConfig::ScissorStart() => depth += 1,
+                        RenderCommandConfig::ScissorEnd() => depth -= 1,
+                        _ => {}
+                    }
+                    depth == 0
+                })
+                .unwrap();
+            let expected: Vec<_> = original[..start]
+                .iter()
+                .chain(&original[end + 1..])
+                .map(|c| format!("{c:?}"))
+                .collect();
+            let actual: Vec<_> = cmds.iter().map(|c| format!("{c:?}")).collect();
+            assert_eq!(actual, expected);
+        }
+        assert_eq!(ui.bounding_box("bottom-bar").unwrap().y, k.h - 46.0);
+        (next, panel, cmds, skeleton)
     }
-
+    fn has_legend(cmds: &[RenderCommand<ChartWidget>]) -> bool {
+        cmds.iter().any(|c| {
+            c.id == Id::new("model-legend-slot").id
+                && matches!(c.config, RenderCommandConfig::ScissorStart())
+        })
+    }
     #[test]
-    fn legend_y_compact_estimate_fits_more_screens_before_clamping() {
-        // At a height where the full estimate would already clamp, the
-        // much shorter compact estimate should still have room to
-        // bottom-anchor normally.
-        let full_y = legend_y(420.0, 36.0, 54.0, FULL_HEIGHT_ESTIMATE);
-        let compact_y = legend_y(420.0, 36.0, 54.0, COMPACT_HEIGHT_ESTIMATE);
-        assert_eq!(full_y, 36.0, "full estimate clamps here");
-        assert!(
-            compact_y > 36.0,
-            "compact estimate has room to bottom-anchor at the same height"
-        );
+    fn measured_layout_tracks_wrap_resize_and_suppression() {
+        for loading in [false, true] {
+            let mut ply = Ply::<ChartWidget>::new_headless(Dimensions::new(1200.0, 960.0));
+            ply.set_measure_text_function(|text, config| {
+                Dimensions::new(
+                    text.chars().count() as f32 * config.font_size as f32 * 0.5,
+                    config.font_size as f32 * 1.5,
+                )
+            });
+            let k = key(1200.0, 960.0);
+            let (prev, _, cmds, skel1) = frame(&mut ply, k, None, 40.0, loading, false);
+            assert!(!has_legend(&cmds));
+            let (prev, panel, cmds, skel2) = frame(&mut ply, k, prev, 40.0, loading, false);
+            assert!(has_legend(&cmds));
+            let panel = panel.unwrap();
+            assert!(panel.y >= 48.0 && panel.y + panel.height <= 906.0);
+            if loading {
+                let (a, b) = (skel1.unwrap(), skel2.unwrap());
+                assert_eq!((a.x, a.y, a.width, a.height), (b.x, b.y, b.width, b.height));
+            }
+            let (prev, _, cmds, _) = frame(&mut ply, k, prev, 70.0, loading, false);
+            assert!(!has_legend(&cmds));
+            let (prev, panel, cmds, _) = frame(&mut ply, k, prev, 70.0, loading, false);
+            assert!(has_legend(&cmds));
+            assert!(panel.unwrap().y >= 78.0);
+            let short = key(1200.0, 480.0);
+            ply.set_layout_dimensions(Dimensions::new(short.w, short.h));
+            let (prev, _, cmds, _) = frame(&mut ply, short, prev, 40.0, loading, false);
+            assert!(!has_legend(&cmds));
+            assert_eq!(decide(prev, short, false), Some(LegendMode::Compact));
+            let (prev, _, cmds, _) = frame(&mut ply, short, prev, 40.0, loading, false);
+            assert!(has_legend(&cmds));
+            let (_, _, cmds, _) = frame(&mut ply, short, prev, 40.0, loading, true);
+            assert!(!has_legend(&cmds));
+            assert!(cmds.iter().any(|c| c.id == Id::new("controls-bar").id));
+            assert!(cmds.iter().any(|c| c.id == Id::new("bottom-bar").id));
+            let tiny = key(1200.0, 300.0);
+            ply.set_layout_dimensions(Dimensions::new(tiny.w, tiny.h));
+            let (prev, _, _, _) = frame(&mut ply, tiny, None, 210.0, loading, false);
+            assert_eq!(decide(prev, tiny, false), None);
+            let (_, _, cmds, _) = frame(&mut ply, tiny, prev, 210.0, loading, false);
+            assert!(!has_legend(&cmds));
+        }
     }
 }
