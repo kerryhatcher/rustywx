@@ -24,7 +24,7 @@ existing workflow's runtime behavior until workflow wiring is changed.
 Signature verification reconstructs the bytes signed by appimagetool 1.9.1 by
 zeroing the embedded signature and public-key ELF sections, hashes the image,
 and verifies the detached signature with the caller's keyring and expected
-fingerprint. It does not trust the key embedded in the AppImage.
+primary fingerprint. The signing key may be that primary key or a valid signing subkey. The embedded key is imported only into a temporary keyring and its canonical public export must match the trusted primary key, including subkeys and bindings. Authentication failures stop before any AppImage command runs. The checksum alone in unsigned mode does not authenticate the artifact.
 
 ## Local reproduction, 2026-11-28
 
@@ -55,3 +55,22 @@ Ubuntu's minimal container needed `file`, `gpg-agent`, `xauth`, `python3`, and
 `libxkbcommon0` in addition to the workflow's listed packages. The Fedora host
 could not launch its own newer-glibc build inside Ubuntu 22.04. ARM64, macOS,
 and Windows were not tested locally.
+
+### Review-fix rerun, 2026-11-29
+
+The same pinned tools (linuxdeploy `1-alpha-20240109-1`, appimagetool `1.9.1`,
+runtime `20251108`, each checked against its SHA-256 pin) were rerun in a
+disposable Ubuntu 22.04 x86_64 container with an ephemeral signing key. Current
+unsigned and signed artifacts passed. These negatives failed at the expected
+check, and an `strace -f -e execve` log showed that the candidate was never
+executed: unsigned artifact checked as signed, wrong fingerprint, missing
+fingerprint, bad checksum, an embedded key replaced by a different valid key
+(detached signature still valid), a flipped byte in the embedded key, a payload
+byte changed with a refreshed checksum, an `aarch64` claim for an x86_64 image,
+a wrong `e_machine`, and a truncated ELF header. Dependency-closure negatives
+covered a missing dependency, a wrong-architecture library or executable, absolute,
+relative, dangling, directory and nested symlinks, and a dependency satisfied by an
+escaping link. The run also found that the temporary keyring's `gpg-agent` outlived
+the verifier; the exit trap now stops it. An unsigned image still carries
+zero-filled signature sections, so `signature-exit` alone does not reject it;
+`signature-grep` and `signature-verify` do.
