@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Local, platform-independent fixture for the unsigned bundle stager."""
 from pathlib import Path
+import os
 import plistlib
 import subprocess
 import tempfile
@@ -23,10 +24,11 @@ class StageAppTest(unittest.TestCase):
             self.assertEqual(run(first).returncode, 0)
             self.assertEqual(run(second).returncode, 0)
             expected = {'Contents', 'Contents/MacOS', 'Contents/MacOS/rustywx', 'Contents/Info.plist'}
-            self.assertEqual({str(p.relative_to(first)) for p in first.rglob('*')}, expected)
+            self.assertEqual({p.relative_to(first).as_posix() for p in first.rglob('*')}, expected)
             exe = first / 'Contents/MacOS/rustywx'
             self.assertEqual(exe.read_bytes(), binary.read_bytes())
-            self.assertEqual(exe.stat().st_mode & 0o777, 0o755)
+            if os.name == "posix":
+                self.assertEqual(exe.stat().st_mode & 0o777, 0o755)
             plist = (first / 'Contents/Info.plist').read_bytes()
             self.assertEqual(plist, (second / 'Contents/Info.plist').read_bytes())
             info = plistlib.loads(plist)
