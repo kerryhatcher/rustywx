@@ -329,8 +329,8 @@ pub struct ImageDecodeResult {
     pub elapsed: Duration,
 }
 
-type ParseFn = Arc<dyn Fn(ParsePayload) -> Result<ParsedData, String> + Send + Sync>;
-type ParseSink = Arc<Mutex<Box<dyn Write + Send>>>;
+pub(crate) type ParseFn = Arc<dyn Fn(ParsePayload) -> Result<ParsedData, String> + Send + Sync>;
+pub(crate) type ParseSink = Arc<Mutex<Box<dyn Write + Send>>>;
 
 struct ParseWorkerParts {
     tx: mpsc::Sender<ParseRequest>,
@@ -345,6 +345,8 @@ pub struct BackgroundWorkers {
     parse_join: JoinHandle<()>,
     parse_tx: mpsc::Sender<ParseRequest>,
     parse_rx: mpsc::Receiver<ParseResult>,
+    #[cfg(test)]
+    pre_submit_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     raster_tx: mpsc::Sender<RasterRequest>,
     raster_rx: mpsc::Receiver<RasterResult>,
     image_tx: mpsc::Sender<ImageDecodeRequest>,
@@ -397,7 +399,7 @@ impl BackgroundWorkers {
         )
     }
 
-    fn with_parse_fn(handle: &Handle, parse_fn: ParseFn, parse_sink: ParseSink) -> Self {
+    pub(crate) fn with_parse_fn(handle: &Handle, parse_fn: ParseFn, parse_sink: ParseSink) -> Self {
         let ParseWorkerParts {
             tx: parse_tx,
             rx: parse_rx,
@@ -475,6 +477,8 @@ impl BackgroundWorkers {
             parse_join,
             parse_tx,
             parse_rx,
+            #[cfg(test)]
+            pre_submit_hook: Mutex::new(None),
             raster_tx,
             raster_rx,
             image_tx,
@@ -493,8 +497,21 @@ impl BackgroundWorkers {
         self.parse_join = parts.join;
     }
 
+    /// Run `hook` once, right before the next `try_send` (after callers'
+    /// availability checks have passed).
     #[cfg(test)]
-    fn kill_parse_worker_for_test(&mut self) {
+    pub(crate) fn set_pre_submit_hook(&self, hook: Box<dyn FnOnce() + Send>) {
+        *self.pre_submit_hook.lock().unwrap() = Some(hook);
+    }
+
+    /// Take the parse loop's join handle so a hook can abort and await it.
+    #[cfg(test)]
+    pub(crate) fn take_parse_join_for_test(&mut self) -> JoinHandle<()> {
+        std::mem::replace(&mut self.parse_join, self.handle.spawn(async {}))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn kill_parse_worker_for_test(&mut self) {
         self.parse_join.abort();
         let join = std::mem::replace(&mut self.parse_join, self.handle.spawn(async {}));
         assert!(self.handle.block_on(join).unwrap_err().is_cancelled());
@@ -502,6 +519,10 @@ impl BackgroundWorkers {
 
     /// Next-stage admission API; returns the original request on failure.
     pub fn try_submit_parse(&self, request: ParseRequest) -> Result<(), ParseSubmitError> {
+        #[cfg(test)]
+        if let Some(hook) = self.pre_submit_hook.lock().unwrap().take() {
+            hook();
+        }
         self.parse_tx.try_send(request).map_err(|e| match e {
             mpsc::error::TrySendError::Full(r) => ParseSubmitError::Full(r),
             mpsc::error::TrySendError::Closed(r) => ParseSubmitError::Closed(r),

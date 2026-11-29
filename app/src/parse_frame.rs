@@ -558,3 +558,440 @@ fn take_if(slot: &mut Option<u64>, generation: u64) -> bool {
         false
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::background_work::{ParseFn, ParseSink, ParsedData};
+    use crate::net_port::{FakeNet, NetPoll};
+    use crate::nhc;
+    use std::io::Write;
+    use std::sync::{Arc, Mutex, mpsc};
+
+    struct Signal(mpsc::Sender<()>);
+    impl Write for Signal {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            let _ = self.0.send(());
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct Rig {
+        bg: BackgroundWorkers,
+        frame: ParseFrame,
+        net: FakeNet,
+        adeck: AdeckFetcher,
+        nhc: NhcFetchState,
+        borders_loaded: bool,
+        bf: bool,
+        af: bool,
+        nf: bool,
+        last_alert: f64,
+        last_nhc: f64,
+        t0: Instant,
+        /// Release borders/alerts parse jobs (when gated).
+        gate_b: mpsc::Sender<()>,
+        gate_a: mpsc::Sender<()>,
+        sig: Option<mpsc::Receiver<()>>,
+        /// Last field: senders above drop first so gated jobs unblock.
+        rt: tokio::runtime::Runtime,
+    }
+
+    fn rig(gated: bool) -> Rig {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .build()
+            .unwrap();
+        let (gate_b, rx_b) = mpsc::channel::<()>();
+        let (gate_a, rx_a) = mpsc::channel::<()>();
+        let (rx_b, rx_a) = (Mutex::new(rx_b), Mutex::new(rx_a));
+        let parse_fn: ParseFn = Arc::new(move |p| {
+            if gated {
+                match p {
+                    ParsePayload::Borders { .. } => {
+                        let _ = rx_b.lock().unwrap().recv();
+                        return Ok(ParsedData::Borders(Vec::new()));
+                    }
+                    ParsePayload::Alerts(_) => {
+                        let _ = rx_a.lock().unwrap().recv();
+                    }
+                    _ => {}
+                }
+            }
+            Ok(ParsedData::Alerts(Vec::new()))
+        });
+        let (sig_tx, sig_rx) = mpsc::channel();
+        let sink: ParseSink = Arc::new(Mutex::new(Box::new(Signal(sig_tx))));
+        let bg = BackgroundWorkers::with_parse_fn(rt.handle(), parse_fn, sink);
+        Rig {
+            rt,
+            bg,
+            frame: ParseFrame::new(),
+            net: FakeNet::default(),
+            adeck: AdeckFetcher::new(),
+            nhc: NhcFetchState::new(),
+            borders_loaded: false,
+            bf: false,
+            af: false,
+            nf: false,
+            last_alert: 0.0,
+            last_nhc: 0.0,
+            t0: Instant::now(),
+            gate_b,
+            gate_a,
+            sig: Some(sig_rx),
+        }
+    }
+
+    impl Rig {
+        fn avail(&self) -> ParseAvailability {
+            self.frame.availability(&self.bg)
+        }
+        fn borders(&mut self, now: Instant) -> Vec<FrameEffect> {
+            let a = self.avail();
+            self.frame.borders_step(
+                &self.bg,
+                &mut self.net,
+                self.borders_loaded,
+                &mut self.bf,
+                a,
+                now,
+            )
+        }
+        fn alerts(&mut self, now: Instant, mono: f64) -> Vec<FrameEffect> {
+            let a = self.avail();
+            self.frame.alerts_step(
+                &self.bg,
+                &mut self.net,
+                false,
+                &mut self.af,
+                &mut self.last_alert,
+                a,
+                now,
+                mono,
+            )
+        }
+        fn nhc(
+            &mut self,
+            now: Instant,
+            mono: f64,
+        ) -> (Vec<FrameEffect>, Option<anyhow::Result<NhcPoll>>) {
+            let a = self.avail();
+            self.frame.nhc_step(
+                &self.bg,
+                &mut self.nhc,
+                &mut self.net,
+                false,
+                &mut self.nf,
+                &mut self.last_nhc,
+                300.0,
+                a,
+                now,
+                mono,
+            )
+        }
+        fn respond_borders(&mut self) {
+            for id in [
+                borders::NET_ID_STATES,
+                borders::NET_ID_COAST,
+                borders::NET_ID_COUNTRY,
+            ] {
+                self.net.respond(id, NetPoll::Done(Ok(b"{}".to_vec())));
+            }
+        }
+        /// Drain, then supervise (the production order for steps 2-3).
+        fn supervise(&mut self, now: Instant, mono: f64) -> (Drained, Vec<FrameEffect>) {
+            self.supervise_apply(now, mono, |_, _| {})
+        }
+        /// Production order: drain, apply every result, then recover.
+        fn supervise_apply(
+            &mut self,
+            now: Instant,
+            mono: f64,
+            apply: impl FnOnce(&mut ParseFrame, &Drained),
+        ) -> (Drained, Vec<FrameEffect>) {
+            let d = self.frame.drain(&mut self.bg);
+            apply(&mut self.frame, &d);
+            let fx = self.frame.supervise(
+                d.disconnected,
+                &mut self.bg,
+                &mut self.adeck,
+                &mut self.net,
+                &mut self.nhc,
+                &mut self.bf,
+                &mut self.af,
+                &mut self.nf,
+                now,
+                mono,
+            );
+            (d, fx)
+        }
+        fn kill_and_supervise(&mut self, now: Instant) -> Vec<FrameEffect> {
+            self.bg.kill_parse_worker_for_test();
+            self.supervise(now, 0.0).1
+        }
+        fn fired(&self) -> usize {
+            self.net.fired.len()
+        }
+    }
+
+    fn logs(fx: &[FrameEffect]) -> String {
+        fx.iter()
+            .filter_map(|e| match e {
+                FrameEffect::Log(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("|")
+    }
+
+    #[test]
+    fn close_race_applies_last_reply_then_recovers_only_lost_owner() {
+        let mut r = rig(true);
+        let now = r.t0;
+        r.borders(now);
+        r.respond_borders();
+        r.borders(now);
+        assert_eq!(r.frame.borders_owner, Some(1));
+        r.alerts(now, 100.0);
+        r.net
+            .respond(alerts::NET_ID, NetPoll::Done(Ok(b"{}".to_vec())));
+        r.alerts(now, 100.0);
+        assert_eq!(r.frame.alerts_owner, Some(2));
+        // NHC is the third eligible consumer: real phase-one transport.
+        r.nhc(now, 100.0);
+        r.net.respond(
+            nhc::NET_ID_CURRENT_STORMS,
+            NetPoll::Done(Ok(b"{}".to_vec())),
+        );
+        // Frame F: drain sees Empty.
+        let (d, _) = r.supervise(now, 100.0);
+        assert!(d.results.is_empty() && !d.disconnected);
+        // Gate after the open check: release N, await publication, kill.
+        let join = r.bg.take_parse_join_for_test();
+        let handle = r.rt.handle().clone();
+        let gate = r.gate_b.clone();
+        let sig = r.sig.take().unwrap();
+        r.bg.set_pre_submit_hook(Box::new(move || {
+            gate.send(()).unwrap();
+            sig.recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+            join.abort();
+            assert!(handle.block_on(join).unwrap_err().is_cancelled());
+        }));
+        let fired_before = r.fired();
+        let (fx, out) = r.nhc(now, 100.0);
+        assert!(out.is_none());
+        assert!(fx.is_empty(), "Closed must park silently: {fx:?}");
+        assert!(r.frame.pending_nhc.is_some());
+        assert_eq!(r.frame.nhc_owner, None);
+        assert_eq!(
+            r.frame.next_generation(),
+            3,
+            "failed submit burns no number"
+        );
+        assert_eq!(r.frame.health(), ParseWorkerHealth::Healthy);
+        // Frame F+1: N is applied before recovery; only N+1 (alerts) is lost.
+        let (d, fx) = r.supervise_apply(now, 100.0, |frame, d| {
+            assert_eq!(d.results.len(), 1);
+            assert_eq!(d.results[0].generation, 1);
+            assert!(matches!(d.results[0].result, Ok(ParsedData::Borders(_))));
+            assert!(frame.claim_borders(1), "N applied before recovery");
+            assert_eq!(frame.alerts_owner, Some(2), "N+1 still owned");
+        });
+        assert!(d.disconnected);
+        assert_eq!(r.frame.borders_owner, None);
+        r.borders_loaded = true; // N applied: borders are loaded
+        assert!(logs(&fx).contains("outstanding=alerts"), "{}", logs(&fx));
+        assert!(logs(&fx).contains("parse_worker_restarted"));
+        assert!(!r.frame.borders_lost_refetch);
+        assert!(r.frame.alerts_retry_at > 100.0);
+        // Parked NHC payload is admitted on the restarted worker, no refetch.
+        r.nhc(now, 101.0);
+        assert_eq!(r.frame.nhc_owner, Some(3));
+        r.borders(now);
+        r.alerts(now, 101.0);
+        assert_eq!(r.fired(), fired_before, "no network re-fire");
+    }
+
+    #[test]
+    fn lost_borders_generation_refetches_once_cancel_first() {
+        let mut r = rig(false);
+        let now = r.t0;
+        r.borders(now);
+        r.respond_borders();
+        r.borders(now);
+        assert_eq!(r.frame.borders_owner, Some(1));
+        assert_eq!(r.fired(), 3);
+        let fx = r.kill_and_supervise(now);
+        assert!(logs(&fx).contains("outstanding=borders"));
+        assert!(r.frame.borders_lost_refetch);
+        let fx = r.borders(now);
+        assert!(logs(&fx).contains("borders_refetch_lost"));
+        assert_eq!(
+            r.net.cancelled,
+            [
+                borders::NET_ID_STATES,
+                borders::NET_ID_COAST,
+                borders::NET_ID_COUNTRY
+            ]
+        );
+        assert!(r.net.ignored.is_empty());
+        assert_eq!(r.fired(), 6);
+        // The fresh entries do not serve the lost generation's cached reply.
+        assert!(r.bf);
+        r.borders(now);
+        assert!(r.frame.pending_borders.is_none());
+        assert_eq!(r.frame.borders_owner, None);
+        assert_eq!(r.fired(), 6);
+    }
+
+    #[test]
+    fn waiting_parks_in_flight_reply_without_refetch_then_admits() {
+        let mut r = rig(false);
+        let t0 = r.t0;
+        r.kill_and_supervise(t0); // first closure restarts at once
+        assert_eq!(r.avail(), ParseAvailability::Accepting);
+        r.borders(t0);
+        assert_eq!(r.fired(), 3);
+        r.bg.kill_parse_worker_for_test();
+        let t5 = t0 + std::time::Duration::from_secs(5);
+        r.supervise(t5, 0.0); // within cooldown: Waiting
+        assert_eq!(r.avail(), ParseAvailability::Unavailable);
+        r.respond_borders();
+        for _ in 0..1000 {
+            r.borders(t5);
+            r.alerts(t5, 1.0);
+            r.nhc(t5, 1.0);
+            r.supervise(t5, 0.0);
+        }
+        assert_eq!(r.fired(), 3, "no fire while waiting");
+        assert!(r.frame.pending_borders.is_some());
+        assert_eq!(r.frame.next_generation(), 1);
+        let t31 = t0 + std::time::Duration::from_secs(31);
+        let (_, fx) = r.supervise(t31, 0.0);
+        assert!(logs(&fx).contains("restarted"));
+        r.borders(t31);
+        assert_eq!(r.frame.borders_owner, Some(1));
+        assert_eq!(r.fired(), 3, "parked bytes admitted; no second fetch");
+    }
+
+    fn exhaust(r: &mut Rig) -> Vec<FrameEffect> {
+        let mut t = r.t0;
+        for _ in 0..3 {
+            let fx = r.kill_and_supervise(t);
+            assert!(logs(&fx).contains("restarted"));
+            t += std::time::Duration::from_secs(31);
+        }
+        r.nhc(t, 1.0); // phase one starts on the last good worker
+        assert!(r.nf);
+        r.net.respond(
+            nhc::NET_ID_CURRENT_STORMS,
+            NetPoll::Done(Ok(b"{}".to_vec())),
+        );
+        r.kill_and_supervise(t)
+    }
+
+    #[test]
+    fn exhaustion_in_phase_one_resets_quietly_and_stays_terminal() {
+        let mut r = rig(false);
+        let mut t = r.t0;
+        for _ in 0..3 {
+            r.kill_and_supervise(t);
+            t += std::time::Duration::from_secs(31);
+        }
+        r.nhc(t, 1.0);
+        assert!(r.nf);
+        r.net.respond(
+            nhc::NET_ID_CURRENT_STORMS,
+            NetPoll::Done(Ok(b"{}".to_vec())),
+        );
+        let fx = r.kill_and_supervise(t);
+        assert_eq!(fx.iter().filter(|e| **e == FrameEffect::Toast).count(), 1);
+        assert!(logs(&fx).contains("parse_worker_failed"));
+        assert_eq!(r.avail(), ParseAvailability::Terminal);
+        assert!(!r.nf && !r.nhc.is_fetching());
+        for id in nhc::phase_one_net_ids() {
+            assert!(r.net.cancelled.contains(&id), "{id}");
+        }
+        let fired = r.fired();
+        for i in 0..1000 {
+            let (fx, out) = r.nhc(t, 1000.0 + i as f64);
+            assert!(fx.is_empty() && out.is_none());
+            assert!(r.borders(t).is_empty() && r.alerts(t, 9e9).is_empty());
+            let (_, fx) = r.supervise(t, 0.0);
+            assert!(fx.is_empty(), "failed/toast fire once only");
+        }
+        assert_eq!(r.fired(), fired);
+        assert!(!r.nhc.is_fetching());
+    }
+
+    #[test]
+    fn exhaustion_leaves_phase_two_to_finish_on_real_transport() {
+        let mut r = rig(false);
+        let t = r.t0;
+        let fx = {
+            let mut tt = t;
+            for _ in 0..3 {
+                r.kill_and_supervise(tt);
+                tt += std::time::Duration::from_secs(31);
+            }
+            // Real phase one -> parked Metadata -> admitted on the worker.
+            r.nhc(tt, 1.0);
+            r.net.respond(
+                nhc::NET_ID_CURRENT_STORMS,
+                NetPoll::Done(Ok(b"{}".to_vec())),
+            );
+            r.nhc(tt, 1.0);
+            assert_eq!(r.frame.nhc_owner, Some(1));
+            // The parse result arrives: the real state machine enters Phase2.
+            assert!(r.frame.claim_nhc(1));
+            r.nhc.accept_metadata_with(
+                &mut r.net,
+                vec![],
+                None, // layer 7 still in flight keeps Phase2 running
+                Some(serde_json::Value::Null),
+                Some(serde_json::Value::Null),
+                Some(serde_json::Value::Null),
+            );
+            assert!(r.nhc.is_fetching());
+            let cancelled_before = r.net.cancelled.len();
+            let fx = r.kill_and_supervise(tt);
+            assert_eq!(
+                r.net.cancelled.len(),
+                cancelled_before,
+                "phase two keeps its ids"
+            );
+            fx
+        };
+        assert!(logs(&fx).contains("parse_worker_failed"));
+        assert_eq!(r.avail(), ParseAvailability::Terminal);
+        assert!(r.nf, "cycle still owns fired until Complete");
+        r.net
+            .respond("nhc-gis-7", NetPoll::Done(Ok(b"{}".to_vec())));
+        let mut done = None;
+        for _ in 0..5 {
+            if let (_, Some(out)) = r.nhc(t, 1.0) {
+                done = Some(out);
+                break;
+            }
+        }
+        assert!(matches!(done, Some(Ok(NhcPoll::Complete(_)))));
+        assert!(!r.nf);
+        let fired = r.fired();
+        for i in 0..1000 {
+            assert!(r.nhc(t, 1e6 + i as f64).1.is_none());
+        }
+        assert_eq!(r.fired(), fired, "no refresh after terminal");
+    }
+
+    #[test]
+    fn exhaust_helper_is_consistent() {
+        let mut r = rig(false);
+        let fx = exhaust(&mut r);
+        assert!(logs(&fx).contains("parse_worker_failed"));
+    }
+}
