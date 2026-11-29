@@ -88,6 +88,76 @@ pub struct StormMeta {
     pub wind_probs_50kt_kmz: String,
     /// KMZ URL for 64-kt wind speed probabilities.
     pub wind_probs_64kt_kmz: String,
+    /// Product-level advisory and issuance of the earliest-arrival product, as
+    /// the provider documents them on `earliestArrivalTimeTSWindsGIS`.
+    #[serde(default)]
+    pub earliest_arrival_stamp: ProductStamp,
+    /// Same for `mostLikelyTimeTSWindsGIS`.
+    #[serde(default)]
+    pub most_likely_arrival_stamp: ProductStamp,
+}
+
+/// Provenance a product object carries about itself. Both fields are optional
+/// in practice (legacy and partial feeds omit them) and are `None` unless they
+/// match the documented schema: `advNum` is a three-digit zero-padded string
+/// with an optional trailing letter, `issuance` is `YYYY-MM-DDTHH:MM:SS[.fff]Z`.
+/// Storm-level `lastUpdate` and graphics times are never substituted.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProductStamp {
+    pub adv_num: Option<String>,
+    pub issuance: Option<String>,
+}
+
+impl ProductStamp {
+    fn from_ref(r: Option<&KmzRef>) -> Self {
+        let Some(r) = r else { return Self::default() };
+        Self {
+            adv_num: r.adv_num.as_deref().and_then(valid_adv_num),
+            issuance: r.issuance.as_deref().and_then(valid_issuance),
+        }
+    }
+}
+
+/// `advNum`: exactly three ASCII digits plus an optional ASCII letter (NHC JSON
+/// file reference, e.g. "042", "024A").
+fn valid_adv_num(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let ok = (b.len() == 3 || b.len() == 4)
+        && b[..3].iter().all(u8::is_ascii_digit)
+        && b.get(3).is_none_or(u8::is_ascii_alphabetic);
+    ok.then(|| s.to_owned())
+}
+
+/// `issuance`: `YYYY-MM-DDTHH:MM:SS` with optional fraction, then `Z`.
+fn valid_issuance(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let digits =
+        |r: std::ops::Range<usize>| b.get(r).is_some_and(|d| d.iter().all(u8::is_ascii_digit));
+    let shape = b.len() >= 20
+        && digits(0..4)
+        && b[4] == b'-'
+        && digits(5..7)
+        && b[7] == b'-'
+        && digits(8..10)
+        && b[10] == b'T'
+        && digits(11..13)
+        && b[13] == b':'
+        && digits(14..16)
+        && b[16] == b':'
+        && digits(17..19)
+        && b[b.len() - 1] == b'Z';
+    let frac = if shape { &b[19..b.len() - 1] } else { &b[..0] };
+    let frac_ok = frac.is_empty()
+        || (frac[0] == b'.' && frac.len() > 1 && frac[1..].iter().all(u8::is_ascii_digit));
+    let range = shape && {
+        let n = |r: std::ops::Range<usize>| s[r].parse::<u32>().unwrap_or(99);
+        (1..=12).contains(&n(5..7))
+            && (1..=31).contains(&n(8..10))
+            && n(11..13) <= 23
+            && n(14..16) <= 59
+            && n(17..19) <= 60
+    };
+    (range && frac_ok).then(|| s.to_owned())
 }
 
 /// A text product (advisory, discussion, etc.) with its content.
@@ -230,8 +300,8 @@ struct CurrentStorm {
     movement_dir: Option<u32>,
     #[serde(rename = "movementSpeed")]
     movement_speed: Option<u32>,
-    #[serde(rename = "lastUpdate")]
-    last_update: String,
+    #[serde(rename = "lastUpdate", default)]
+    last_update: Option<String>,
     #[serde(rename = "publicAdvisory")]
     public_advisory: Option<ProductRef>,
     #[serde(rename = "forecastAdvisory")]
@@ -252,8 +322,12 @@ struct CurrentStorm {
 
 #[derive(Deserialize)]
 struct KmzRef {
-    #[serde(rename = "kmzFile")]
-    kmz_file: String,
+    #[serde(rename = "kmzFile", default)]
+    kmz_file: Option<String>,
+    #[serde(rename = "advNum", default)]
+    adv_num: Option<String>,
+    #[serde(default)]
+    issuance: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -268,10 +342,11 @@ struct WindProbGisRef {
 
 #[derive(Deserialize)]
 struct ProductRef {
-    #[serde(rename = "advNum")]
-    adv_num: String,
-    url: String,
-    #[serde(rename = "fileUpdateTime")]
+    #[serde(rename = "advNum", default)]
+    adv_num: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(rename = "fileUpdateTime", default)]
     file_update_time: Option<String>,
 }
 
@@ -287,12 +362,12 @@ pub fn parse_current_storms(body: &str) -> Result<Vec<StormMeta>> {
             let adv_num = s
                 .public_advisory
                 .as_ref()
-                .map(|p| p.adv_num.clone())
+                .and_then(|p| p.adv_num.clone())
                 .unwrap_or_default();
             let graphics_url = s
                 .forecast_graphics
                 .as_ref()
-                .map(|p| p.url.clone())
+                .and_then(|p| p.url.clone())
                 .unwrap_or_default();
             let graphics_issuance = s
                 .forecast_graphics
@@ -303,13 +378,16 @@ pub fn parse_current_storms(body: &str) -> Result<Vec<StormMeta>> {
             let earliest_arrival_kmz = s
                 .earliest_arrival_gis
                 .as_ref()
-                .map(|a| a.kmz_file.clone())
+                .and_then(|a| a.kmz_file.clone())
                 .unwrap_or_default();
             let most_likely_arrival_kmz = s
                 .most_likely_arrival_gis
                 .as_ref()
-                .map(|a| a.kmz_file.clone())
+                .and_then(|a| a.kmz_file.clone())
                 .unwrap_or_default();
+            let earliest_arrival_stamp = ProductStamp::from_ref(s.earliest_arrival_gis.as_ref());
+            let most_likely_arrival_stamp =
+                ProductStamp::from_ref(s.most_likely_arrival_gis.as_ref());
             let wind_probs = s.wind_speed_probs_gis.as_ref();
             let wind_probs_34kt_kmz = wind_probs
                 .and_then(|w| w.kmz_file_34kt.clone())
@@ -330,7 +408,7 @@ pub fn parse_current_storms(body: &str) -> Result<Vec<StormMeta>> {
                 lon: s.longitude_numeric,
                 movement_dir_deg: s.movement_dir,
                 movement_speed_kt: s.movement_speed,
-                last_update: s.last_update,
+                last_update: s.last_update.unwrap_or_default(),
                 bin_number: s.bin_number,
                 advisory_num: adv_num,
                 graphics_url,
@@ -340,6 +418,8 @@ pub fn parse_current_storms(body: &str) -> Result<Vec<StormMeta>> {
                 wind_probs_34kt_kmz,
                 wind_probs_50kt_kmz,
                 wind_probs_64kt_kmz,
+                earliest_arrival_stamp,
+                most_likely_arrival_stamp,
             }
         })
         .collect();
@@ -619,6 +699,8 @@ pub(crate) fn parse_wind_prob_kml_checked(
     KmlParse {
         items,
         stop: parsed.stop,
+        paths_accepted: parsed.paths_accepted,
+        paths_rejected: parsed.paths_rejected,
     }
 }
 
@@ -662,6 +744,8 @@ pub(crate) fn parse_arrival_kml_checked(kml: &str) -> KmlParse<ArrivalTimeContou
     KmlParse {
         items,
         stop: parsed.stop,
+        paths_accepted: parsed.paths_accepted,
+        paths_rejected: parsed.paths_rejected,
     }
 }
 
@@ -675,6 +759,10 @@ pub(crate) enum KmlStop {
 pub(crate) struct KmlParse<T> {
     pub items: Vec<T>,
     pub stop: Option<KmlStop>,
+    /// Contour paths (`coordinates` under a line or ring in a placemark) kept.
+    pub paths_accepted: usize,
+    /// Recognized contour paths dropped for invalid geometry.
+    pub paths_rejected: usize,
 }
 
 #[derive(Default)]
@@ -713,6 +801,7 @@ fn parse_kml_placemarks_checked(kml: &str) -> KmlParse<KmlPlacemark> {
     let mut current: Option<KmlPlacemark> = None;
     let mut text = String::new();
     let mut coordinates_valid = true;
+    let (mut paths_accepted, mut paths_rejected) = (0usize, 0usize);
     for event in parser {
         match event {
             Ok(XmlEvent::StartElement { name, .. }) => {
@@ -797,9 +886,11 @@ fn parse_kml_placemarks_checked(kml: &str) -> KmlParse<KmlPlacemark> {
                                 pm.description = Some(text.clone());
                             }
                         }
-                        KmlFrame::Coordinates if coordinates_valid => {
+                        KmlFrame::Coordinates => {
                             let closed = stack.last() == Some(&KmlFrame::LinearRing);
-                            if let Some(points) = parse_kml_coordinates(&text) {
+                            let mut accepted = false;
+                            if coordinates_valid && let Some(points) = parse_kml_coordinates(&text)
+                            {
                                 let mut distinct = Vec::new();
                                 for point in &points {
                                     if !distinct.contains(&point) {
@@ -814,6 +905,14 @@ fn parse_kml_placemarks_checked(kml: &str) -> KmlParse<KmlPlacemark> {
                                     && let Some(pm) = &mut current
                                 {
                                     pm.paths.push(ContourPath { points, closed });
+                                    accepted = true;
+                                }
+                            }
+                            if current.is_some() {
+                                if accepted {
+                                    paths_accepted += 1;
+                                } else {
+                                    paths_rejected += 1;
                                 }
                             }
                         }
@@ -837,6 +936,8 @@ fn parse_kml_placemarks_checked(kml: &str) -> KmlParse<KmlPlacemark> {
     KmlParse {
         items: result,
         stop,
+        paths_accepted,
+        paths_rejected,
     }
 }
 
@@ -1451,9 +1552,9 @@ pub struct LayerSource {
     pub product: NhcProduct,
     pub scope: LayerScope,
     pub url: String,
-    /// Advisory number of the CurrentStorms entry that supplied the URL.
+    /// Product-level `advNum` of the provider object that supplied the URL.
     pub advisory: Option<String>,
-    /// Issuance of that entry (`last_update` or `graphics_issuance`), verbatim.
+    /// Product-level `issuance` of that same object, verbatim.
     pub issued: Option<String>,
 }
 
@@ -1656,6 +1757,14 @@ fn kmz_layer<T>(
     let parsed = parse(&kml);
     if let Some(stop) = parsed.stop {
         return failed(format!("KML parse stopped: {stop:?}"));
+    }
+    // Recognized contour paths that all failed geometry validation are bad
+    // data, not "nothing to draw". Valid siblings keep the layer fresh.
+    if parsed.paths_accepted == 0 && parsed.paths_rejected > 0 {
+        return failed(format!(
+            "all {} contour paths rejected for invalid geometry",
+            parsed.paths_rejected
+        ));
     }
     // An empty result is only authoritative ("nothing to draw") when the
     // document positively identifies itself as KML.
@@ -2551,7 +2660,6 @@ impl NhcFetchState {
 
 /// Request provenance of one KMZ layer, from the meta that supplied its URL.
 fn kmz_source(product: NhcProduct, meta: &StormMeta, url: &str) -> LayerSource {
-    let known = |v: &str| (!v.trim().is_empty()).then(|| v.to_owned());
     let basin_wide = matches!(
         product,
         NhcProduct::WindProb34 | NhcProduct::WindProb50 | NhcProduct::WindProb64
@@ -2567,14 +2675,20 @@ fn kmz_source(product: NhcProduct, meta: &StormMeta, url: &str) -> LayerSource {
             issued: None,
         };
     }
+    // Only the product's own `advNum` and `issuance` count. The storm-level
+    // advisory, `lastUpdate` and graphics clock describe other products.
+    let stamp = match product {
+        NhcProduct::EarliestArrival => &meta.earliest_arrival_stamp,
+        _ => &meta.most_likely_arrival_stamp,
+    };
     LayerSource {
         product,
         scope: LayerScope::Storm {
             id: meta.id.clone(),
         },
         url: url.to_owned(),
-        advisory: known(&meta.advisory_num),
-        issued: known(&meta.last_update).or_else(|| known(&meta.graphics_issuance)),
+        advisory: stamp.adv_num.clone(),
+        issued: stamp.issuance.clone(),
     }
 }
 
@@ -2919,6 +3033,8 @@ mod tests {
             wind_probs_34kt_kmz: String::new(),
             wind_probs_50kt_kmz: String::new(),
             wind_probs_64kt_kmz: String::new(),
+            earliest_arrival_stamp: Default::default(),
+            most_likely_arrival_stamp: Default::default(),
         };
         assert!(construct_image_products(&meta).is_empty());
     }
@@ -2945,6 +3061,8 @@ mod tests {
             wind_probs_34kt_kmz: String::new(),
             wind_probs_50kt_kmz: String::new(),
             wind_probs_64kt_kmz: String::new(),
+            earliest_arrival_stamp: Default::default(),
+            most_likely_arrival_stamp: Default::default(),
         };
         let products = construct_image_products(&meta);
         assert!(!products.is_empty());
@@ -3200,6 +3318,8 @@ mod tests {
             wind_probs_34kt_kmz: String::new(),
             wind_probs_50kt_kmz: String::new(),
             wind_probs_64kt_kmz: String::new(),
+            earliest_arrival_stamp: Default::default(),
+            most_likely_arrival_stamp: Default::default(),
         };
         let urls = text_product_urls(&meta);
         assert_eq!(urls.len(), 3);
@@ -3230,6 +3350,8 @@ mod tests {
             wind_probs_34kt_kmz: String::new(),
             wind_probs_50kt_kmz: String::new(),
             wind_probs_64kt_kmz: String::new(),
+            earliest_arrival_stamp: Default::default(),
+            most_likely_arrival_stamp: Default::default(),
         };
         assert!(text_product_urls(&meta).is_empty());
     }
@@ -4228,6 +4350,8 @@ mod phase2_tests {
             wind_probs_34kt_kmz: String::new(),
             wind_probs_50kt_kmz: String::new(),
             wind_probs_64kt_kmz: String::new(),
+            earliest_arrival_stamp: Default::default(),
+            most_likely_arrival_stamp: Default::default(),
         }
     }
 
@@ -4744,6 +4868,228 @@ mod phase2_tests {
         type Layer<'a> = Option<&'a Value>;
         let _: fn(Layer, Layer, Layer, Layer) -> Vec<StormGis> = parse_gis_storms;
     }
+
+    const NS: &str = "http://www.opengis.net/kml/2.2";
+
+    const ARRIVAL_BODY: &str = r#"{"activeStorms":[{"id":"al062023","binNumber":"AT1","name":"G","classification":"TD","intensity":"25","pressure":"1008","latitudeNumeric":1.0,"longitudeNumeric":2.0,"lastUpdate":"2023-08-22T02:00:00.000Z","publicAdvisory":{"advNum":"009","issuance":"2023-08-22T02:00:00.000Z","url":"u"},"forecastGraphics":{"advNum":"010","url":"g","fileUpdateTime":"2023-08-22T02:30:00.000Z"},"earliestArrivalTimeTSWindsGIS":ARR,"mostLikelyTimeTSWindsGIS":MOST}]}"#;
+
+    fn arrival_metas(arr: &str, most: &str) -> Vec<StormMeta> {
+        parse_current_storms(&ARRIVAL_BODY.replace("ARR", arr).replace("MOST", most)).unwrap()
+    }
+
+    #[test]
+    fn arrival_provenance_comes_only_from_the_product_object() {
+        let documented = r#"{"advNum":"011","issuance":"2023-08-22T03:00:00.000Z","fileUpdateTime":"2023-08-22T02:55:52.439Z","kmzFile":"https://x/e.kmz"}"#;
+        let metas = arrival_metas(documented, documented);
+        let m = &metas[0];
+        assert_eq!(m.earliest_arrival_kmz, "https://x/e.kmz");
+        let src = kmz_source(NhcProduct::EarliestArrival, m, &m.earliest_arrival_kmz);
+        assert_eq!(src.advisory.as_deref(), Some("011"));
+        assert_eq!(src.issued.as_deref(), Some("2023-08-22T03:00:00.000Z"));
+        assert!(src.has_verified_provenance());
+        let most = kmz_source(NhcProduct::MostLikelyArrival, m, "u");
+        assert!(most.has_verified_provenance());
+        // Storm advisory 009 / lastUpdate / graphics clock never leak in.
+        assert_ne!(src.advisory.as_deref(), Some("009"));
+        assert_ne!(src.issued.as_deref(), Some(m.last_update.as_str()));
+    }
+
+    #[test]
+    fn missing_or_malformed_arrival_metadata_is_parsed_but_unverified() {
+        let cases = [
+            r#"null"#,
+            r#"{"kmzFile":"https://x/e.kmz"}"#,
+            r#"{"advNum":"011","kmzFile":"https://x/e.kmz"}"#,
+            r#"{"issuance":"2023-08-22T03:00:00.000Z","kmzFile":"https://x/e.kmz"}"#,
+            r#"{"advNum":null,"issuance":null,"kmzFile":"https://x/e.kmz"}"#,
+            r#"{"advNum":"11","issuance":"2023-08-22T03:00:00.000Z","kmzFile":"https://x/e.kmz"}"#,
+            r#"{"advNum":"011","issuance":"2023-08-22 03:00","kmzFile":"https://x/e.kmz"}"#,
+            r#"{"advNum":"011","issuance":"2023-13-22T03:00:00Z","kmzFile":"https://x/e.kmz"}"#,
+            r#"{"advNum":"011","issuance":"","kmzFile":"https://x/e.kmz"}"#,
+            r#"{"advNum":"011","issuance":"2023-08-22T03:00:00.Z","kmzFile":"https://x/e.kmz"}"#,
+            r#"{"advNum":"011","issuance":"\u00e9","kmzFile":"https://x/e.kmz"}"#,
+        ];
+        for arr in cases {
+            let metas = arrival_metas(arr, "null");
+            assert_eq!(metas.len(), 1, "{arr}");
+            let src = kmz_source(NhcProduct::EarliestArrival, &metas[0], "u");
+            assert!(!src.has_verified_provenance(), "{arr}");
+            assert!(!src.same_provenance(&src.clone()), "{arr}");
+        }
+        // A reference with no kmzFile still parses and requests nothing.
+        let metas = arrival_metas(r#"{"advNum":"011"}"#, r#"{"kmzFile":null}"#);
+        assert!(metas[0].earliest_arrival_kmz.is_empty());
+        assert!(metas[0].most_likely_arrival_kmz.is_empty());
+        // Letter-suffixed advisories and whole-second issuances are valid.
+        let ok = r#"{"advNum":"024A","issuance":"2023-08-22T03:00:00Z","kmzFile":"k"}"#;
+        let m = &arrival_metas(ok, "null")[0];
+        assert_eq!(m.earliest_arrival_stamp.adv_num.as_deref(), Some("024A"));
+        assert!(m.earliest_arrival_stamp.issuance.is_some());
+    }
+
+    #[test]
+    fn legacy_product_refs_without_advnum_or_url_still_parse() {
+        let body = r#"{"activeStorms":[{"id":"al012026","binNumber":"AT1","name":"A","classification":"TS","intensity":"40","pressure":"1000","latitudeNumeric":1.0,"longitudeNumeric":2.0,"publicAdvisory":{"issuance":"2026-01-01T00:00:00.000Z"},"forecastGraphics":{}}]}"#;
+        let metas = parse_current_storms(body).unwrap();
+        assert_eq!(metas.len(), 1);
+        assert!(metas[0].advisory_num.is_empty() && metas[0].last_update.is_empty());
+        assert!(metas[0].graphics_url.is_empty() && metas[0].graphics_issuance.is_empty());
+    }
+
+    fn arrival_with(advisory: Option<&str>, issued: Option<&str>) -> LayerSource {
+        source(NhcProduct::EarliestArrival, "al062023", advisory, issued)
+    }
+
+    #[test]
+    fn arrival_is_retained_only_with_product_stamp_and_same_provenance() {
+        let stamped = || arrival_with(Some("011"), Some("2023-08-22T03:00:00.000Z"));
+        let fresh = || kmz_bundle(vec![(stamped(), Ok(good_kmz()))], no_gis(), Vec::new());
+        let mut slot = Some(fresh());
+        // Same advisory and issuance fails: retained.
+        let failing = kmz_bundle(vec![failed(stamped())], no_gis(), Vec::new());
+        install_bundle(&mut slot, failing);
+        let b = slot.as_ref().unwrap();
+        assert_eq!(b.layer_state.earliest_arrival.retained_cycles, 1);
+        assert_eq!(b.earliest_arrival.len(), 1);
+        // Unstamped (legacy) failing source: not retained.
+        let mut slot = Some(fresh());
+        let legacy = arrival_with(None, None);
+        install_bundle(
+            &mut slot,
+            kmz_bundle(vec![failed(legacy)], no_gis(), Vec::new()),
+        );
+        assert!(slot.as_ref().unwrap().earliest_arrival.is_empty());
+        // Newer advisory failing: not retained either.
+        let mut slot = Some(fresh());
+        let newer = arrival_with(Some("012"), Some("2023-08-22T09:00:00.000Z"));
+        install_bundle(
+            &mut slot,
+            kmz_bundle(vec![failed(newer)], no_gis(), Vec::new()),
+        );
+        assert!(slot.as_ref().unwrap().earliest_arrival.is_empty());
+        // Unstamped old data is never retained even against an equal source.
+        let mut slot = Some(kmz_bundle(
+            vec![(arrival_with(None, None), Ok(good_kmz()))],
+            no_gis(),
+            Vec::new(),
+        ));
+        install_bundle(
+            &mut slot,
+            kmz_bundle(vec![failed(arrival_with(None, None))], no_gis(), Vec::new()),
+        );
+        assert!(slot.as_ref().unwrap().earliest_arrival.is_empty());
+    }
+
+    fn arrival_kml_layer(inner: &str) -> (LayerOutcome, usize) {
+        let out = parse_phase2(&input(
+            no_gis(),
+            vec![(
+                known(NhcProduct::EarliestArrival, "al022026"),
+                Ok(kmz(format!(r#"<kml xmlns="{NS}">{inner}</kml>"#).as_bytes())),
+            )],
+        ));
+        (
+            out.state.earliest_arrival.outcome,
+            out.earliest_arrival.len(),
+        )
+    }
+
+    #[test]
+    fn all_rejected_contour_paths_fail_the_layer() {
+        let bad = [
+            "<Placemark><name>a</name><LineString><coordinates>-80,95 -81,26</coordinates></LineString></Placemark>",
+            "<Placemark><name>a</name><LineString><coordinates>-80,NaN -81,26</coordinates></LineString></Placemark>",
+            "<Placemark><name>a</name><LineString><coordinates>-80,25</coordinates></LineString></Placemark>",
+            "<Placemark><name>a</name><LineString><coordinates></coordinates></LineString></Placemark>",
+            "<Placemark><name>a</name><LinearRing><coordinates>-80,25 -81,26 -80,25</coordinates></LinearRing></Placemark>",
+            "<Placemark><name>a</name><LineString><coordinates>-80,<b>25</b> -81,26</coordinates></LineString></Placemark>",
+        ];
+        for pm in bad {
+            let (outcome, n) = arrival_kml_layer(pm);
+            match outcome {
+                LayerOutcome::Failed { why, .. } => assert!(why.contains("rejected"), "{why}"),
+                other => panic!("{pm}: {other:?}"),
+            }
+            assert_eq!(n, 0);
+        }
+        // Several rejected paths across placemarks are still all rejected.
+        let (outcome, _) = arrival_kml_layer(&bad.concat());
+        assert!(matches!(outcome, LayerOutcome::Failed { .. }));
+        // Same for wind probabilities.
+        let out = parse_phase2(&input(
+            no_gis(),
+            vec![(
+                known(NhcProduct::WindProb34, "al022026"),
+                Ok(kmz(
+                    format!(r#"<kml xmlns="{NS}">{}</kml>"#, bad[0]).as_bytes()
+                )),
+            )],
+        ));
+        assert!(matches!(
+            out.state.wind_probs_34kt.outcome,
+            LayerOutcome::Failed { .. }
+        ));
+    }
+
+    #[test]
+    fn valid_siblings_and_valid_empty_stay_fresh() {
+        let bad = "<Placemark><name>x</name><LineString><coordinates>-80,95 -81,26</coordinates></LineString></Placemark>";
+        let good = "<Placemark><name>y</name><LineString><coordinates>-80,25 -81,26</coordinates></LineString></Placemark>";
+        // Valid sibling in another placemark, or in the same one.
+        for inner in [
+            format!("{bad}{good}"),
+            format!("{good}{bad}"),
+            "<Placemark><name>z</name><MultiGeometry><LineString><coordinates>-80,95 -81,26</coordinates></LineString><LineString><coordinates>-80,25 -81,26</coordinates></LineString></MultiGeometry></Placemark>".to_string(),
+        ] {
+            let (outcome, n) = arrival_kml_layer(&inner);
+            assert!(matches!(outcome, LayerOutcome::Fresh(_)), "{inner}: {outcome:?}");
+            assert_eq!(n, 1, "{inner}");
+        }
+        // Accepted namespace with no recognized paths is authoritative empty.
+        for inner in [
+            "",
+            "<Document/>",
+            "<Placemark><name>none</name></Placemark>",
+            r#"<Placemark><name>f</name><Point><coordinates>-80,95</coordinates></Point></Placemark>"#,
+        ] {
+            let (outcome, n) = arrival_kml_layer(inner);
+            assert!(
+                matches!(outcome, LayerOutcome::Fresh(_)),
+                "{inner}: {outcome:?}"
+            );
+            assert_eq!(n, 0);
+        }
+        // Parser counts are exposed for the checked parsers only.
+        let p = parse_arrival_kml_checked(&format!("<kml>{bad}{good}</kml>"));
+        assert_eq!((p.paths_accepted, p.paths_rejected), (1, 1));
+        assert_eq!(
+            parse_arrival_kml(&format!("<kml>{bad}{good}</kml>")).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn rejected_only_layer_does_not_replace_or_retain_without_provenance() {
+        let bad = "<Placemark><name>x</name><LineString><coordinates>-80,95 -81,26</coordinates></LineString></Placemark>";
+        let src = || arrival_with(Some("011"), Some("2023-08-22T03:00:00.000Z"));
+        let mut slot = Some(kmz_bundle(
+            vec![(src(), Ok(good_kmz()))],
+            no_gis(),
+            Vec::new(),
+        ));
+        let bytes = kmz(format!(r#"<kml xmlns="{NS}">{bad}</kml>"#).as_bytes());
+        install_bundle(
+            &mut slot,
+            kmz_bundle(vec![(src(), Ok(bytes))], no_gis(), Vec::new()),
+        );
+        let b = slot.unwrap();
+        // Failed with matching verified provenance: bounded retention applies.
+        assert!(matches!(
+            b.layer_state.earliest_arrival.outcome,
+            LayerOutcome::Failed { .. }
+        ));
+        assert_eq!(b.layer_state.earliest_arrival.retained_cycles, 1);
+    }
 }
 
 #[cfg(test)]
@@ -4975,9 +5321,10 @@ mod settle_tests {
         let wind = kmz_source(NhcProduct::WindProb34, &metas[0], "u");
         assert_eq!(wind.scope, LayerScope::Basin);
         assert!(wind.advisory.is_none() && wind.issued.is_none());
+        // The storm's own advisory and lastUpdate are not the product's.
         let arrival = kmz_source(NhcProduct::EarliestArrival, &metas[0], "u");
-        assert_eq!(arrival.advisory.as_deref(), Some("5"));
-        assert!(arrival.has_verified_provenance());
+        assert!(arrival.advisory.is_none() && arrival.issued.is_none());
+        assert!(!arrival.has_verified_provenance());
     }
 
     fn arrival_layer(kml: &str) -> LayerState {

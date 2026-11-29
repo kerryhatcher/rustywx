@@ -1989,6 +1989,8 @@ mod tests {
             wind_probs_34kt_kmz: String::new(),
             wind_probs_50kt_kmz: String::new(),
             wind_probs_64kt_kmz: String::new(),
+            earliest_arrival_stamp: Default::default(),
+            most_likely_arrival_stamp: Default::default(),
         }
     }
 
