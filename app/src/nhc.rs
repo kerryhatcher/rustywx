@@ -2351,10 +2351,13 @@ mod tests {
         .unwrap();
         let storms = parse_gis_storms(Some(&cone_json), Some(&track_json), None, None);
         assert_eq!(storms.len(), 2);
+        let six = storms.iter().find(|s| s.bin_number == "AT2").unwrap();
+        let sixteen_e = storms.iter().find(|s| s.bin_number == "EP3").unwrap();
         assert!(
-            storms[0].track.is_empty(),
+            six.track.is_empty(),
             "Six must not inherit Sixteen-E's track just because its bin went unmatched"
         );
+        assert_eq!(sixteen_e.track, vec![vec![(15.0, -120.0), (16.0, -121.0)]]);
     }
 
     #[test]
@@ -2442,9 +2445,12 @@ mod tests {
         let storms = parse_gis_storms(Some(&cone), None, Some(&points), Some(&watches));
         assert_eq!(storms.len(), 2);
         let other = storms.iter().find(|s| s.bin_number == "EP3").unwrap();
-        assert_eq!(other.points.len(), 1);
-        assert_eq!(other.watches_warnings.len(), 1);
-        storms.into_iter().find(|s| s.name == "Six").unwrap()
+        assert_eq!(other.points, vec![(13.5, -116.4, "test".to_string())]);
+        assert_eq!(
+            other.watches_warnings,
+            vec![(vec![(15.0, -120.0), (16.0, -121.0)], "HW".to_string())]
+        );
+        storms.into_iter().find(|s| s.bin_number == "AT2").unwrap()
     }
 
     #[test]
