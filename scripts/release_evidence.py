@@ -13,13 +13,37 @@ No digest is circular. evidence.json never holds its own digest or the digest
 of SHA256SUMS, and SHA256SUMS never lists itself. Output is deterministic:
 sorted keys, LC_ALL=C file order, LF endings, no timestamps.
 
-SBOM contract (the future SBOM integration must stamp these): CycloneDX JSON
-whose metadata.component is rustywx@VERSION, and whose metadata.properties
-include rustywx:target (the target triple of the producing build job) and
-rustywx:subject (the exact file the SBOM describes). A swapped or mislabelled
-SBOM therefore fails even when its own bytes are well formed.
+SBOM contract (the future SBOM integration must stamp these): schema-valid
+CycloneDX JSON (known specVersion 1.4/1.5/1.6, known component types, tools
+with name and version) whose metadata.component is rustywx@VERSION, whose
+metadata.tools contains the producing job's facts.jobs.<job>.sbom_tool
+(name + version), and whose metadata.properties include rustywx:target (the
+target triple of the producing build job) and rustywx:subject (the exact file
+the SBOM describes). A swapped or mislabelled SBOM fails even when its own
+bytes are well formed.
 
-  release_evidence.py build  --version V --manifest M --facts F --payload DIR --out DIR
+Archives must hold only regular files and directories under <stem>/, with
+safe names, and exactly one non-empty regular executable <stem>/rustywx
+(rustywx.exe in zips). SHA256SUMS.subjects is optional in verify; when
+present it must be a regular file with exactly the derived bytes.
+
+Trusted inputs. `build` runs after the #41 gate and refuses to emit anything
+unless every payload's bytes (size + sha256) match the trusted gate inventory
+(gate.json: pass=true, same version/tag/source/helper/run, same per-job
+artifact id + digest, and one asset row per manifest file). The gate file and
+the facts are trusted inputs; this script does not authenticate them.
+
+Trust boundary of `verify`. verify proves LOCAL CONSISTENCY ONLY: the files in
+DIR agree with SHA256SUMS, evidence.json agrees with the payload bytes, and
+the payloads are well formed. SHA256SUMS is plain text: anyone who can replace
+the files can also replace SHA256SUMS and evidence.json, and both verify modes
+(full set and --file) will still pass. Release authenticity needs SHA256SUMS
+authenticated out of band (its attestation or a signature, checked by a
+separate tool, e.g. `gh attestation verify`) and the manifest, this script and
+the producer facts trusted. Without that, a passing verify says "these files
+match each other", not "these files came from the release workflow".
+
+  release_evidence.py build  --version V --manifest M --facts F --gate G --payload DIR --out DIR
   release_evidence.py verify --version V --manifest M --dir DIR [--file NAME]
 
 verify without --file checks the full set. verify --file NAME checks only that
@@ -33,8 +57,10 @@ import json
 import pathlib
 import re
 import sys
+import stat
 import tarfile
 import zipfile
+import zlib
 
 SUMS = "SHA256SUMS"
 SUBJECTS = "SHA256SUMS.subjects"
@@ -120,8 +146,12 @@ def load_manifest(path, version):
     need(VERSION_RE.match(version or ""), f"invalid version: {version!r}")
     raw = pathlib.Path(path).read_bytes()
     need(b"\r" not in raw, "manifest has CR characters")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Fail("manifest is not valid UTF-8") from None
     rows, seen = [], set()
-    for no, line in enumerate(raw.decode("utf-8").split("\n"), 1):
+    for no, line in enumerate(text.split("\n"), 1):
         if not line or line.startswith("#"):
             continue
         need(line == line.strip() and "  " not in line and "\t" not in line, f"manifest line {no}: bad whitespace")
@@ -171,7 +201,7 @@ def kind_of(name):
 
 
 # ── payload validation ─────────────────────────────────────────────────────
-def validate_payloads(rows, version, entries):
+def validate_payloads(rows, version, entries, jobs):
     """Check names, types and contents of the 16 payloads in {name: path}."""
     expected = {r["name"] for r in rows}
     missing = c_sorted(expected - set(entries))
@@ -190,55 +220,151 @@ def validate_payloads(rows, version, entries):
             check_archive(p, r, version)
         elif r["kind"] == "appimage-sha256":
             app = r["name"][: -len(".sha256")]
-            want = f"{sha256_file(paths[app])}  {app}\n"
-            need(p.read_text(encoding="utf-8", errors="replace") == want, f"{r['name']}: does not name and match {app}")
+            want = f"{sha256_file(paths[app])}  {app}\n".encode("ascii")
+            need(p.read_bytes() == want, f"{r['name']}: does not name and match {app} byte for byte")
         elif r["kind"] == "sbom":
-            check_sbom(p, r, version)
+            check_sbom(p, r, version, jobs[r["job"]]["sbom_tool"])
     return paths
 
 
+def safe_member(name, stem, what):
+    need(isinstance(name, str) and name, f"{what}: empty member name")
+    need(not any(ord(c) < 0x20 or ord(c) == 0x7F for c in name), f"{what}: control character in member name")
+    need("\\" not in name and ":" not in name and not name.startswith("/"), f"{what}: unsafe member name {name!r}")
+    parts = name[:-1].split("/") if name.endswith("/") else name.split("/")
+    need(all(p not in ("", ".", "..") for p in parts), f"{what}: unsafe member name {name!r}")
+    need(parts[0] == stem, f"{what}: archive member outside {stem}/: {name!r}")
+    return "/".join(parts)
+
+
 def check_archive(path, row, version):
-    stem = re.sub(r"\.(tar\.gz|zip)$", "", row["name"])
-    exe = "rustywx.exe" if row["name"].endswith(".zip") else "rustywx"
+    what = row["name"]
+    is_zip = what.endswith(".zip")
+    stem = re.sub(r"\.(tar\.gz|zip)$", "", what)
+    exe = "rustywx.exe" if is_zip else "rustywx"
     want = f"{stem}/{exe}"
+    seen, exe_ok = set(), False
     try:
-        if row["name"].endswith(".zip"):
+        if is_zip:
             with zipfile.ZipFile(path) as z:
-                names = z.namelist()
+                need(z.testzip() is None, f"{what}: corrupt zip member")
+                for i in z.infolist():
+                    key = safe_member(i.filename, stem, what)
+                    need(key not in seen, f"{what}: duplicate member {key}")
+                    seen.add(key)
+                    need(not i.flag_bits & 0x1, f"{what}: encrypted member {key}")
+                    unix = i.external_attr >> 16 if i.create_system == 3 else 0
+                    if unix:
+                        kind = stat.S_IFMT(unix)
+                        need(kind in ((stat.S_IFDIR,) if i.is_dir() else (stat.S_IFREG,)), f"{what}: non-regular member {key}")
+                    if key == want:
+                        need(not i.is_dir() and i.file_size > 0, f"{what}: {want} is not a non-empty regular file")
+                        exe_ok = True
         else:
             with tarfile.open(path, "r:gz") as t:
-                names = t.getnames()
-    except (tarfile.TarError, zipfile.BadZipFile, OSError, EOFError) as e:
-        raise Fail(f"{row['name']}: unreadable archive ({e})") from None
-    need(want in names, f"{row['name']}: archive lacks {want}")
-    need(all(n == stem or n.startswith(stem + "/") for n in names), f"{row['name']}: archive member outside {stem}/")
+                for m in t:
+                    key = safe_member(m.name, stem, what)
+                    need(key not in seen, f"{what}: duplicate member {key}")
+                    seen.add(key)
+                    need(m.isreg() or m.isdir(), f"{what}: non-regular member {key}")
+                    if key == want:
+                        need(m.isreg() and m.size > 0 and m.mode & 0o111, f"{what}: {want} is not a non-empty executable regular file")
+                        exe_ok = True
+    except (tarfile.TarError, zipfile.BadZipFile, OSError, EOFError, zlib.error) as e:
+        raise Fail(f"{what}: unreadable archive ({e})") from None
+    need(exe_ok, f"{what}: archive lacks {want}")
 
 
-def check_sbom(path, row, version):
+CDX_SPECS = {
+    "1.4": {"application", "framework", "library", "container", "operating-system", "device", "firmware", "file"},
+    "1.5": {"application", "framework", "library", "container", "platform", "operating-system", "device", "device-driver",
+            "firmware", "file", "machine-learning-model", "data"},
+    "1.6": {"application", "framework", "library", "container", "platform", "operating-system", "device", "device-driver",
+            "firmware", "file", "machine-learning-model", "data", "cryptographic-asset"},
+}
+CDX_ROOT_KEYS = {"$schema", "bomFormat", "specVersion", "serialNumber", "version", "metadata", "components", "services",
+                 "externalReferences", "dependencies", "compositions", "vulnerabilities", "annotations", "formulation",
+                 "properties", "signature", "declarations", "definitions"}
+CDX_META_KEYS = {"timestamp", "lifecycles", "tools", "authors", "component", "manufacture", "manufacturer", "supplier",
+                 "licenses", "properties"}
+SERIAL_RE = re.compile(r"^urn:uuid:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+
+def str_field(obj, key, what, required=True):
+    v = obj.get(key)
+    if v is None and not required:
+        return None
+    need(isinstance(v, str) and v.strip() == v and v, f"{what}: {key} must be a non-empty string")
+    return v
+
+
+def check_cdx_component(c, types, refs, what):
+    need(isinstance(c, dict), f"{what}: not an object")
+    need(c.get("type") in types, f"{what}: component type {c.get('type')!r} is not valid for this specVersion")
+    str_field(c, "name", what)
+    str_field(c, "version", what, required=False)
+    ref = c.get("bom-ref")
+    if ref is not None:
+        need(isinstance(ref, str) and ref, f"{what}: bom-ref must be a non-empty string")
+        need(ref not in refs, f"{what}: duplicate bom-ref {ref}")
+        refs.add(ref)
+
+
+def check_sbom(path, row, version, sbom_tool):
     name = row["name"]
     doc = strict_json(path, name)
     need(isinstance(doc, dict) and doc.get("bomFormat") == "CycloneDX", f"{name}: bomFormat is not CycloneDX")
-    need(isinstance(doc.get("specVersion"), str) and doc["specVersion"], f"{name}: missing specVersion")
+    spec = doc.get("specVersion")
+    need(spec in CDX_SPECS, f"{name}: specVersion {spec!r} is not one of {sorted(CDX_SPECS)}")
+    types = CDX_SPECS[spec]
+    need(set(doc) <= CDX_ROOT_KEYS, f"{name}: unknown top-level key {sorted(set(doc) - CDX_ROOT_KEYS)}")
+    if "serialNumber" in doc:
+        need(isinstance(doc["serialNumber"], str) and SERIAL_RE.match(doc["serialNumber"]), f"{name}: invalid serialNumber")
+    if "version" in doc:
+        need(type(doc["version"]) is int and doc["version"] >= 1, f"{name}: invalid BOM version")
     meta = doc.get("metadata")
     need(isinstance(meta, dict), f"{name}: missing metadata")
+    need(set(meta) <= CDX_META_KEYS, f"{name}: unknown metadata key {sorted(set(meta) - CDX_META_KEYS)}")
+    if "timestamp" in meta:
+        need(isinstance(meta["timestamp"], str) and re.match(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+(Z|[+-][0-9]{2}:[0-9]{2})$", meta["timestamp"]),
+             f"{name}: invalid metadata.timestamp")
+    refs = set()
     comp = meta.get("component")
     need(isinstance(comp, dict) and comp.get("name") == "rustywx", f"{name}: root component is not rustywx")
+    check_cdx_component(comp, types, refs, f"{name}: metadata.component")
     need(comp.get("version") == version, f"{name}: root version {comp.get('version')!r} is not {version}")
     tools = meta.get("tools")
-    tool_list = tools.get("components") if isinstance(tools, dict) else tools
-    need(isinstance(tool_list, list) and tool_list and all(isinstance(t, dict) and t.get("name") for t in tool_list),
-         f"{name}: missing SBOM tool name")
+    if isinstance(tools, dict):
+        need(spec != "1.4", f"{name}: metadata.tools object form needs specVersion >= 1.5")
+        need(set(tools) <= {"components", "services"}, f"{name}: unknown metadata.tools key")
+        tool_list = tools.get("components")
+        for t in tool_list if isinstance(tool_list, list) else []:
+            need(isinstance(t, dict) and t.get("type") in types, f"{name}: invalid tool component type")
+    else:
+        tool_list = tools
+    need(isinstance(tool_list, list) and tool_list, f"{name}: missing SBOM tools")
+    found = False
+    for t in tool_list:
+        need(isinstance(t, dict), f"{name}: tool is not an object")
+        str_field(t, "name", f"{name}: tool")
+        str_field(t, "version", f"{name}: tool")
+        found = found or (t["name"] == sbom_tool["name"] and t["version"] == sbom_tool["version"])
+    need(found, f"{name}: tools do not include the producer sbom_tool {sbom_tool['name']} {sbom_tool['version']}")
     props = meta.get("properties")
     need(isinstance(props, list), f"{name}: missing metadata.properties")
     got = {}
     for p in props:
-        if isinstance(p, dict) and isinstance(p.get("name"), str) and p["name"].startswith("rustywx:"):
+        need(isinstance(p, dict) and isinstance(p.get("name"), str) and isinstance(p.get("value", ""), str),
+             f"{name}: invalid metadata property")
+        if p["name"].startswith("rustywx:"):
             need(p["name"] not in got, f"{name}: duplicate property {p['name']}")
             got[p["name"]] = p.get("value")
     need(got.get("rustywx:target") == row["target"], f"{name}: SBOM target {got.get('rustywx:target')!r} is not {row['target']}")
     need(got.get("rustywx:subject") == row["sbom_of"], f"{name}: SBOM describes {got.get('rustywx:subject')!r}, not {row['sbom_of']}")
     comps = doc.get("components")
     need(isinstance(comps, list) and comps, f"{name}: no components")
+    for i, c in enumerate(comps):
+        check_cdx_component(c, types, refs, f"{name}: components[{i}]")
 
 
 # ── facts ──────────────────────────────────────────────────────────────────
@@ -298,16 +424,16 @@ def check_toolchain(job, j):
 
 
 # ── evidence + sums ────────────────────────────────────────────────────────
-def render_evidence(facts, rows, paths):
+def render_evidence(facts, rows, digests):
     sbom_for = {r["sbom_of"]: r["name"] for r in rows if r["sbom_of"]}
     files = []
     for r in rows:
-        e = {"name": r["name"], "sha256": sha256_file(paths[r["name"]]), "size": paths[r["name"]].stat().st_size,
+        e = {"name": r["name"], "sha256": digests[r["name"]][0], "size": digests[r["name"]][1],
              "kind": r["kind"], "build_job": r["job"], "target": r["target"]}
         if r["kind"] == "sbom":
             e["sbom_of"] = r["sbom_of"]
         elif r["name"] in sbom_for:
-            e["sbom"] = {"name": sbom_for[r["name"]], "sha256": sha256_file(paths[sbom_for[r["name"]]])}
+            e["sbom"] = {"name": sbom_for[r["name"]], "sha256": digests[sbom_for[r["name"]]][0]}
         files.append(e)
     files.sort(key=lambda e: e["name"].encode("utf-8"))
     ev = {
@@ -326,23 +452,57 @@ def sums_text(pairs):
     return "".join(f"{digest}  {name}\n" for name, digest in sorted(pairs, key=lambda p: p[0].encode("utf-8")))
 
 
+def check_gate(gate, facts, rows, data):
+    """Bind the payload bytes and facts to the trusted gate inventory."""
+    need(isinstance(gate, dict), "gate: not an object")
+    need(gate.get("pass") is True, "gate: inventory is not a passing gate")
+    prod = facts["producer"]
+    for key, want in (("version", facts["version"]), ("tag", facts["tag"]), ("source_sha", facts["source_sha"]),
+                      ("helper_sha", facts["helper_sha"]), ("run_id", prod["run_id"]), ("run_attempt", prod["run_attempt"])):
+        need(gate.get(key) == want, f"gate: {key} {gate.get(key)!r} does not match facts {want!r}")
+    arts = gate.get("artifacts")
+    need(isinstance(arts, dict) and set(arts) == set(JOB_TARGET), f"gate: artifacts must be exactly {sorted(JOB_TARGET)}")
+    for job, j in facts["jobs"].items():
+        need(isinstance(arts[job], dict) and arts[job].get("id") == j["artifact_id"] and arts[job].get("digest") == j["artifact_digest"],
+             f"gate: artifact id/digest for {job} does not match facts")
+    assets = gate.get("assets")
+    need(isinstance(assets, list), "gate: assets is not a list")
+    by_name = {}
+    for a in assets:
+        need(isinstance(a, dict) and isinstance(a.get("name"), str), "gate: malformed asset row")
+        need(a["name"] not in by_name, f"gate: duplicate asset {a['name']}")
+        by_name[a["name"]] = a
+    for r in rows:
+        a = by_name.get(r["name"])
+        need(a is not None, f"gate: no inventory row for {r['name']}")
+        digest, size = hashlib.sha256(data[r["name"]]).hexdigest(), len(data[r["name"]])
+        need(a.get("job") == r["job"], f"gate: {r['name']} is from job {a.get('job')!r}, not {r['job']}")
+        need(type(a.get("size")) is int and a["size"] == size, f"gate: {r['name']} size does not match the inventory")
+        need(a.get("sha256") == digest, f"gate: {r['name']} sha256 does not match the inventory")
+
+
 def cmd_build(a):
     rows = load_manifest(a.manifest, a.version)
     facts = check_facts(strict_json(pathlib.Path(a.facts), "facts"), a.version, rows)
-    paths = validate_payloads(rows, a.version, list_dir(pathlib.Path(a.payload)))
+    gate = strict_json(pathlib.Path(a.gate), "gate")
+    paths = validate_payloads(rows, a.version, list_dir(pathlib.Path(a.payload)), facts["jobs"])
+    # Read every payload once; the bytes checked against the gate are the bytes written.
+    data = {r["name"]: paths[r["name"]].read_bytes() for r in rows}
+    check_gate(gate, facts, rows, data)
     out = pathlib.Path(a.out)
     need(out.is_dir() and not out.is_symlink() and not any(out.iterdir()), "--out must be an existing empty directory")
-    ev = render_evidence(facts, rows, paths)
-    (out / EVIDENCE).write_bytes(ev)
-    pairs = [(r["name"], sha256_file(paths[r["name"]])) for r in rows] + [(EVIDENCE, hashlib.sha256(ev).hexdigest())]
+    digests = {n: (hashlib.sha256(b).hexdigest(), len(b)) for n, b in data.items()}
+    ev = render_evidence(facts, rows, digests)
+    pairs = [(n, d[0]) for n, d in digests.items()] + [(EVIDENCE, hashlib.sha256(ev).hexdigest())]
     need(len(pairs) == N_PAYLOADS + 1, "internal: SHA256SUMS must have 17 rows")
     sums = sums_text(pairs).encode("ascii")
-    (out / SUMS).write_bytes(sums)
     subj = sums_text(pairs + [(SUMS, hashlib.sha256(sums).hexdigest())]).encode("ascii")
     need(subj.count(b"\n") == N_PAYLOADS + 2, "internal: subjects must have 18 rows")
+    (out / EVIDENCE).write_bytes(ev)
+    (out / SUMS).write_bytes(sums)
     (out / SUBJECTS).write_bytes(subj)
-    for r in rows:
-        (out / r["name"]).write_bytes(paths[r["name"]].read_bytes())
+    for n, b in data.items():
+        (out / n).write_bytes(b)
     print(f"ok: wrote {EVIDENCE}, {SUMS} (17 rows), {SUBJECTS} (18 subjects) and {N_PAYLOADS} payloads")
 
 
@@ -388,7 +548,7 @@ def cmd_verify(a):
         need(name in entries, f"{name}: file is missing")
         regular(entries[name], name)
         need(sha256_file(entries[name]) == sums[name], f"{name}: sha256 mismatch")
-        print(f"ok: {name} matches {SUMS}")
+        print(f"ok: {name} matches {SUMS} (local consistency only; SHA256SUMS authenticity is not checked)")
         return
     extra = c_sorted(set(entries) - expected - {SUMS, SUBJECTS})
     need(not extra, f"unexpected file in release set: {', '.join(extra)}")
@@ -396,15 +556,19 @@ def cmd_verify(a):
         need(name in entries, f"{name}: file is missing")
         regular(entries[name], name)
         need(sha256_file(entries[name]) == sums[name], f"{name}: sha256 mismatch")
-    paths = validate_payloads(rows, a.version, {r["name"]: entries[r["name"]] for r in rows})
-    check_evidence(d / EVIDENCE, a.version, rows, paths)
+    facts = evidence_facts(d / EVIDENCE, a.version, rows)
+    paths = validate_payloads(rows, a.version, {r["name"]: entries[r["name"]] for r in rows}, facts["jobs"])
+    check_evidence(d / EVIDENCE, facts, rows, paths, sums)
     if SUBJECTS in entries:
+        regular(entries[SUBJECTS], SUBJECTS)
         want = sums_text(list(sums.items()) + [(SUMS, sha256_file(d / SUMS))]).encode("ascii")
         need((d / SUBJECTS).read_bytes() == want, f"{SUBJECTS}: does not equal SHA256SUMS rows + SHA256SUMS")
-    print(f"ok: full set verified ({len(sums)} files in {SUMS}, evidence.json consistent)")
+    print(f"ok: full set verified ({len(sums)} files in {SUMS}, evidence.json consistent); "
+          f"local consistency only, SHA256SUMS authenticity is not checked")
 
 
-def check_evidence(path, version, rows, paths):
+def evidence_facts(path, version, rows):
+    """Parse evidence.json and rebuild + validate the facts it claims."""
     raw = path.read_bytes()
     ev = strict_json(path, EVIDENCE)
     exact_keys(ev, ("schema", "release", "producer", "build", "jobs", "files"), EVIDENCE)
@@ -412,21 +576,24 @@ def check_evidence(path, version, rows, paths):
     need(canonical(ev) == raw, f"{EVIDENCE}: not in canonical form (sorted keys, 2-space indent, LF)")
     rel = ev["release"]
     exact_keys(rel, ("tag", "version", "source_sha", "helper_sha", "cargo_lock_sha256"), f"{EVIDENCE}.release")
+    exact_keys(ev["build"], ("profile", "features", "cargo_auditable"), f"{EVIDENCE}.build")
     facts = {"schema": FACTS_SCHEMA, "tag": rel["tag"], "version": rel["version"], "source_sha": rel["source_sha"],
              "helper_sha": rel["helper_sha"], "producer": ev["producer"], "cargo_lock_sha256": rel["cargo_lock_sha256"],
-             "cargo_auditable": ev["build"].get("cargo_auditable") if isinstance(ev["build"], dict) else None,
-             "profile": ev["build"].get("profile") if isinstance(ev["build"], dict) else None,
-             "features": ev["build"].get("features") if isinstance(ev["build"], dict) else None, "jobs": ev["jobs"]}
-    exact_keys(ev["build"], ("profile", "features", "cargo_auditable"), f"{EVIDENCE}.build")
-    check_facts(facts, version, rows)
-    need(raw == render_evidence(facts, rows, paths), f"{EVIDENCE}: file table does not match the payload bytes")
+             "cargo_auditable": ev["build"]["cargo_auditable"], "profile": ev["build"]["profile"],
+             "features": ev["build"]["features"], "jobs": ev["jobs"]}
+    return check_facts(facts, version, rows)
+
+
+def check_evidence(path, facts, rows, paths, sums):
+    digests = {n: (sums[n], paths[n].stat().st_size) for n in paths}
+    need(path.read_bytes() == render_evidence(facts, rows, digests), f"{EVIDENCE}: file table does not match the payload bytes")
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     b = sub.add_parser("build")
-    for k in ("version", "manifest", "facts", "payload", "out"):
+    for k in ("version", "manifest", "facts", "gate", "payload", "out"):
         b.add_argument(f"--{k}", required=True)
     v = sub.add_parser("verify")
     for k in ("version", "manifest", "dir"):
@@ -438,7 +605,7 @@ def main(argv=None):
     except Fail as e:
         print(f"FAIL: {e}", file=sys.stderr)
         return 1
-    except OSError as e:
+    except (OSError, UnicodeError) as e:
         print(f"FAIL: {e}", file=sys.stderr)
         return 1
     return 0

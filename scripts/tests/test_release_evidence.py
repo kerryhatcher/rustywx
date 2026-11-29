@@ -10,9 +10,11 @@ import io
 import json
 import pathlib
 import shutil
+import stat
 import tarfile
 import tempfile
 import unittest
+import warnings
 import zipfile
 
 SCRIPTS = pathlib.Path(__file__).resolve().parent.parent
@@ -44,26 +46,45 @@ def facts_doc():
             "features": [], "jobs": jobs}
 
 
-def sbom_bytes(row, version=VERSION, target=None, subject=None):
-    return json.dumps({"bomFormat": "CycloneDX", "specVersion": "1.5",
-                       "metadata": {"tools": {"components": [{"name": "cargo-cyclonedx", "version": "0.5.7"}]},
-                                    "component": {"name": "rustywx", "version": version},
-                                    "properties": [{"name": "rustywx:target", "value": target or row["target"]},
-                                                   {"name": "rustywx:subject", "value": subject or row["sbom_of"]}]},
-                       "components": [{"name": "serde", "version": "1.0.0"}]}).encode()
+def sbom_doc(row, version=VERSION, target=None, subject=None):
+    return {"bomFormat": "CycloneDX", "specVersion": "1.5",
+            "metadata": {"tools": {"components": [{"type": "application", "name": "cargo-cyclonedx", "version": "0.5.7"}]},
+                         "component": {"type": "application", "name": "rustywx", "version": version},
+                         "properties": [{"name": "rustywx:target", "value": target or row["target"]},
+                                        {"name": "rustywx:subject", "value": subject or row["sbom_of"]}]},
+            "components": [{"type": "library", "name": "serde", "version": "1.0.0"}]}
 
 
-def write_archive(path, name):
+def sbom_bytes(row, **kw):
+    return json.dumps(sbom_doc(row, **kw)).encode()
+
+
+def write_archive(path, name, members=None):
+    """members: optional list of (member name, TarInfo type, mode, payload) to replace the default."""
     stem = name.rsplit(".tar.gz", 1)[0] if name.endswith(".tar.gz") else name[:-4]
     exe = "rustywx.exe" if name.endswith(".zip") else "rustywx"
+    members = members if members is not None else [(f"{stem}/{exe}", tarfile.REGTYPE, 0o755, b"bin")]
     if name.endswith(".zip"):
         with zipfile.ZipFile(path, "w") as z:
-            z.writestr(f"{stem}/{exe}", b"bin")
+            for mname, typ, mode, payload in members:
+                zi = zipfile.ZipInfo(mname)
+                zi.create_system = 3
+                kind = {tarfile.SYMTYPE: stat.S_IFLNK, tarfile.DIRTYPE: stat.S_IFDIR}.get(typ, stat.S_IFREG)
+                zi.external_attr = (kind | mode) << 16
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")  # duplicate-name fixtures are intentional
+                    z.writestr(zi, payload)
     else:
         with tarfile.open(path, "w:gz") as t:
-            info = tarfile.TarInfo(f"{stem}/{exe}")
-            info.size = 3
-            t.addfile(info, io.BytesIO(b"bin"))
+            for mname, typ, mode, payload in members:
+                info = tarfile.TarInfo(mname)
+                info.type, info.mode = typ, mode
+                if typ in (tarfile.SYMTYPE, tarfile.LNKTYPE):
+                    info.linkname = "x"
+                    t.addfile(info)
+                else:
+                    info.size = len(payload) if typ == tarfile.REGTYPE else 0
+                    t.addfile(info, io.BytesIO(payload) if typ == tarfile.REGTYPE else None)
 
 
 def make_payloads(d):
@@ -79,8 +100,18 @@ def make_payloads(d):
     for r in rows:
         if r["kind"] == "appimage-sha256":
             app = r["name"][: -len(".sha256")]
-            (d / r["name"]).write_text(f"{hashlib.sha256((d / app).read_bytes()).hexdigest()}  {app}\n")
+            (d / r["name"]).write_bytes(f"{hashlib.sha256((d / app).read_bytes()).hexdigest()}  {app}\n".encode())
     return rows
+
+
+def gate_doc(d, rows, facts=None):
+    facts = facts or facts_doc()
+    return {"pass": True, "reason": "", "mode": "rehearsal", "version": VERSION, "tag": f"v{VERSION}", "source_sha": SHA,
+            "helper_sha": "c" * 40, "run_id": "42", "run_attempt": "1",
+            "artifacts": {j: {"id": v["artifact_id"], "digest": v["artifact_digest"]} for j, v in facts["jobs"].items()},
+            "assets": [{"job": r["job"], "name": r["name"], "size": (d / r["name"]).stat().st_size,
+                        "sha256": hashlib.sha256((d / r["name"]).read_bytes()).hexdigest()} for r in rows]
+            + [{"job": "build-linux-x86_64", "name": "rehearsal-pubkey-x.asc", "size": 1, "sha256": "0" * 64}]}
 
 
 def run(*argv):
@@ -100,12 +131,20 @@ class Base(unittest.TestCase):
         self.rows = make_payloads(self.payload)
         self.facts = self.root / "facts.json"
         self.facts.write_text(json.dumps(facts_doc()))
+        self.gate = self.root / "gate.json"
+        self.write_gate()
         self.out = self.root / "out"
         self.out.mkdir()
 
+    def write_gate(self, mutate=None):
+        doc = gate_doc(self.payload, self.rows)
+        if mutate:
+            mutate(doc)
+        self.gate.write_text(json.dumps(doc))
+
     def build(self, out=None):
         return run("build", "--version", VERSION, "--manifest", str(MANIFEST), "--facts", str(self.facts),
-                   "--payload", str(self.payload), "--out", str(out or self.out))
+                   "--gate", str(self.gate), "--payload", str(self.payload), "--out", str(out or self.out))
 
     def verify(self, *extra, d=None):
         return run("verify", "--version", VERSION, "--manifest", str(MANIFEST), "--dir", str(d or self.out), *extra)
@@ -113,6 +152,13 @@ class Base(unittest.TestCase):
     def built(self):
         code, err = self.build()
         self.assertEqual(code, 0, err)
+
+    def rewrite_sums(self):
+        pairs = [(p.name, hashlib.sha256(p.read_bytes()).hexdigest()) for p in self.out.iterdir()
+                 if p.name not in ("SHA256SUMS", "SHA256SUMS.subjects")]
+        (self.out / "SHA256SUMS").write_bytes(re_.sums_text(pairs).encode("ascii"))
+        sums = hashlib.sha256((self.out / "SHA256SUMS").read_bytes()).hexdigest()
+        (self.out / "SHA256SUMS.subjects").write_bytes(re_.sums_text(pairs + [("SHA256SUMS", sums)]).encode("ascii"))
 
     def assertFails(self, result, needle):
         code, err = result
@@ -130,11 +176,11 @@ class ManifestTests(unittest.TestCase):
     def load_text(self, text):
         with tempfile.TemporaryDirectory() as d:
             p = pathlib.Path(d) / "m.txt"
-            p.write_text(text)
+            p.write_bytes(text if isinstance(text, bytes) else text.encode("utf-8"))
             return re_.load_manifest(p, VERSION)
 
     def test_negatives(self):
-        good = MANIFEST.read_text()
+        good = MANIFEST.read_text(encoding="utf-8")
         first = next(l for l in good.splitlines() if l.startswith("build-linux-x86_64 "))
         sbom_x86 = next(l for l in good.splitlines() if l.endswith("x86_64-unknown-linux-gnu.tar.gz") and "sbom-of" in l)
         cases = {
@@ -147,6 +193,7 @@ class ManifestTests(unittest.TestCase):
             "sbom to other job": good.replace(sbom_x86, sbom_x86.replace("build-linux-x86_64", "build-linux-aarch64")),
             "sbom of sbom": good.replace(sbom_x86.split(" ")[2], "sbom-of=rustywx-@VERSION@-x86_64.AppImage.cdx.json"),
             "unknown column": good.replace(".cdx.json sbom-of=", ".cdx.json sbom-for=", 1),
+            "invalid utf-8": good.encode("utf-8") + b"\xff\xfe\n",
         }
         for label, text in cases.items():
             with self.subTest(label), self.assertRaises(re_.Fail):
@@ -156,8 +203,8 @@ class ManifestTests(unittest.TestCase):
 class BuildTests(Base):
     def test_build_outputs_17_and_18(self):
         self.built()
-        sums = (self.out / "SHA256SUMS").read_text().splitlines()
-        subjects = (self.out / "SHA256SUMS.subjects").read_text().splitlines()
+        sums = (self.out / "SHA256SUMS").read_text(encoding="ascii").splitlines()
+        subjects = (self.out / "SHA256SUMS.subjects").read_text(encoding="ascii").splitlines()
         self.assertEqual(len(sums), 17)
         self.assertEqual(len(subjects), 18)
         names = [l.split("  ")[1] for l in sums]
@@ -214,7 +261,10 @@ class BuildNegatives(Base):
     def test_symlink_payload(self):
         p = self.payload / f"rustywx-{VERSION}-x86_64.AppImage.zsync"
         p.unlink()
-        p.symlink_to(self.payload / f"rustywx-{VERSION}-x86_64.AppImage")
+        try:
+            p.symlink_to(self.payload / f"rustywx-{VERSION}-x86_64.AppImage")
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks unavailable (Windows without privilege)")
         self.assertFails(self.build(), "not a regular file")
 
     def test_wrong_sbom_association_subject(self):
@@ -259,11 +309,177 @@ class BuildNegatives(Base):
 
     def test_archive_wrong_content(self):
         write_archive(self.payload / f"rustywx-{VERSION}-aarch64-apple-darwin.tar.gz", f"rustywx-{VERSION}-x86_64-unknown-linux-gnu.tar.gz")
-        self.assertFails(self.build(), "archive lacks")
+        self.assertFails(self.build(), "outside")
+
+    def archive_case(self, name, members):
+        write_archive(self.payload / name, name, members)
+        self.write_gate()
+        shutil.rmtree(self.out)
+        self.out.mkdir()
+        return self.build()
+
+    def test_archive_strictness(self):
+        tar = f"rustywx-{VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+        zp = f"rustywx-{VERSION}-x86_64-pc-windows-msvc.zip"
+        R, D, S, H = tarfile.REGTYPE, tarfile.DIRTYPE, tarfile.SYMTYPE, tarfile.LNKTYPE
+        for name, ext in ((tar, "rustywx"), (zp, "rustywx.exe")):
+            stem = name.rsplit(".", 2)[0] if name.endswith(".tar.gz") else name[:-4]
+            exe = f"{stem}/{ext}"
+            cases = {
+                "parent traversal": ([(exe, R, 0o755, b"bin"), (f"{stem}/../evil", R, 0o644, b"x")], "unsafe member"),
+                "absolute": ([(exe, R, 0o755, b"bin"), ("/etc/evil", R, 0o644, b"x")], "unsafe member"),
+                "backslash": ([(exe, R, 0o755, b"bin"), (f"{stem}\\evil", R, 0o644, b"x")], "unsafe member"),
+                "drive": ([(exe, R, 0o755, b"bin"), ("C:evil", R, 0o644, b"x")], "unsafe member"),
+                "outside stem": ([(exe, R, 0o755, b"bin"), ("other/x", R, 0o644, b"x")], "outside"),
+                "duplicate": ([(exe, R, 0o755, b"bin"), (exe, R, 0o755, b"bin")], "duplicate member"),
+                "exe is symlink": ([(exe, S, 0o755, b"")], "non-regular"),
+                "other symlink": ([(exe, R, 0o755, b"bin"), (f"{stem}/l", S, 0o777, b"")], "non-regular"),
+                "exe is dir": ([(exe, D, 0o755, b"")], "non-regular" if name == zp else "not a non-empty"),
+                "empty exe": ([(exe, R, 0o755, b"")], "not a non-empty"),
+                "no exe": ([(f"{stem}/other", R, 0o755, b"bin")], "archive lacks"),
+            }
+            if name == tar:
+                cases["hardlink"] = ([(exe, R, 0o755, b"bin"), (f"{stem}/h", H, 0o644, b"")], "non-regular")
+                cases["not executable"] = ([(exe, R, 0o644, b"bin")], "not a non-empty executable")
+            for label, (members, needle) in cases.items():
+                with self.subTest(f"{name} {label}"):
+                    self.assertFails(self.archive_case(name, members), needle)
+            with self.subTest(f"{name} dirs ok"):
+                code, err = self.archive_case(name, [(f"{stem}/", D, 0o755, b""), (exe, R, 0o755, b"bin")])
+                self.assertEqual(code, 0, err)
+
+    def test_archive_corrupt(self):
+        name = f"rustywx-{VERSION}-x86_64-pc-windows-msvc.zip"
+        (self.payload / name).write_bytes(b"PK\x03\x04 not a zip")
+        self.write_gate()
+        self.assertFails(self.build(), "unreadable archive")
+
+    def test_appimage_sha256_sidecar_byte_exact(self):
+        app = f"rustywx-{VERSION}-x86_64.AppImage"
+        good = (self.payload / (app + ".sha256")).read_bytes()
+        for label, data in (("crlf", good.replace(b"\n", b"\r\n")), ("no newline", good[:-1]), ("single space", good.replace(b"  ", b" ")),
+                            ("non-utf8", good + b"\xff"), ("upper", good.upper())):
+            with self.subTest(label):
+                (self.payload / (app + ".sha256")).write_bytes(data)
+                self.write_gate()
+                self.assertFails(self.build(), "byte for byte")
 
     def test_empty_payload(self):
         (self.payload / f"rustywx-{VERSION}-x86_64.AppImage.zsync").write_bytes(b"")
         self.assertFails(self.build(), "empty payload")
+
+
+class GateBindingTests(Base):
+    def gate_fails(self, mutate, needle):
+        self.write_gate(mutate)
+        self.assertFails(self.build(), needle)
+        self.assertEqual(list(self.out.iterdir()), [], "nothing may be emitted on failure")
+
+    def test_payload_byte_flip_after_gate(self):
+        p = self.payload / f"rustywx-{VERSION}-x86_64.AppImage.zsync"
+        p.write_bytes(p.read_bytes() + b"x")
+        self.assertFails(self.build(), "size does not match")
+        self.assertEqual(list(self.out.iterdir()), [])
+
+    def test_same_size_substitution(self):
+        p = self.payload / f"rustywx-{VERSION}-x86_64.AppImage.zsync"
+        data = bytearray(p.read_bytes())
+        data[0] ^= 1
+        p.write_bytes(bytes(data))
+        self.assertFails(self.build(), "sha256 does not match")
+        self.assertEqual(list(self.out.iterdir()), [])
+
+    def test_gate_negatives(self):
+        def asset(d, name=None):
+            return next(a for a in d["assets"] if a["name"] == (name or f"rustywx-{VERSION}-aarch64-apple-darwin.tar.gz"))
+        cases = {
+            "not passing": (lambda d: d.update({"pass": False}), "not a passing gate"),
+            "pass string": (lambda d: d.update({"pass": "true"}), "not a passing gate"),
+            "source sha": (lambda d: d.update(source_sha="b" * 40), "source_sha"),
+            "helper sha": (lambda d: d.update(helper_sha="b" * 40), "helper_sha"),
+            "tag": (lambda d: d.update(tag="v9.9.9"), "tag"),
+            "run id": (lambda d: d.update(run_id="43"), "run_id"),
+            "artifact digest": (lambda d: d["artifacts"]["build-macos-aarch64"].update(digest="f" * 64), "artifact id/digest"),
+            "artifact id": (lambda d: d["artifacts"]["build-macos-aarch64"].update(id="999999"), "artifact id/digest"),
+            "missing artifact": (lambda d: d["artifacts"].pop("build-macos-aarch64"), "artifacts must be exactly"),
+            "missing asset": (lambda d: d["assets"].remove(asset(d)), "no inventory row"),
+            "dup asset": (lambda d: d["assets"].append(dict(asset(d))), "duplicate asset"),
+            "wrong job": (lambda d: asset(d).update(job="build-linux-x86_64"), "is from job"),
+            "bool size": (lambda d: asset(d).update(size=True), "size does not match"),
+            "wrong sha": (lambda d: asset(d).update(sha256="0" * 64), "sha256 does not match"),
+            "assets not list": (lambda d: d.update(assets={}), "not a list"),
+        }
+        for label, (fn, needle) in cases.items():
+            with self.subTest(label):
+                self.gate_fails(fn, needle)
+
+    def test_gate_extra_rows_ignored(self):
+        self.built()  # fixture gate carries an extra pubkey row
+
+
+class SbomShapeTests(Base):
+    def case(self, mutate, needle, name=None):
+        r = next(r for r in self.rows if r["name"] == (name or f"rustywx-{VERSION}-x86_64.AppImage.cdx.json"))
+        doc = sbom_doc(r)
+        mutate(doc)
+        (self.payload / r["name"]).write_text(json.dumps(doc), encoding="utf-8")
+        self.write_gate()
+        self.assertFails(self.build(), needle)
+
+    def test_negatives(self):
+        cases = {
+            "unknown spec": (lambda d: d.update(specVersion="9.9"), "specVersion"),
+            "missing spec": (lambda d: d.pop("specVersion"), "specVersion"),
+            "extra root key": (lambda d: d.update(bogus=1), "unknown top-level"),
+            "bad serial": (lambda d: d.update(serialNumber="abc"), "serialNumber"),
+            "bad bom version": (lambda d: d.update(version="1"), "BOM version"),
+            "unknown meta key": (lambda d: d["metadata"].update(bogus=1), "unknown metadata key"),
+            "root no type": (lambda d: d["metadata"]["component"].pop("type"), "component type"),
+            "root bad type": (lambda d: d["metadata"]["component"].update(type="widget"), "component type"),
+            "component no type": (lambda d: d["components"][0].pop("type"), "component type"),
+            "component no name": (lambda d: d["components"][0].pop("name"), "name must be"),
+            "component ml in 1.4": (lambda d: (d.update(specVersion="1.4"), d["metadata"].update(tools=[{"name": "cargo-cyclonedx", "version": "0.5.7"}]), d["components"][0].update(type="data")), "component type"),
+            "dup bom-ref": (lambda d: d["components"].append(dict(d["components"][0], **{"bom-ref": "a"})) or d["components"][0].update({"bom-ref": "a"}), "duplicate bom-ref"),
+            "no components": (lambda d: d.update(components=[]), "no components"),
+            "tool no version": (lambda d: d["metadata"]["tools"]["components"][0].pop("version"), "version must be"),
+            "tool no name": (lambda d: d["metadata"]["tools"]["components"][0].pop("name"), "name must be"),
+            "tool wrong version": (lambda d: d["metadata"]["tools"]["components"][0].update(version="9.9.9"), "producer sbom_tool"),
+            "tool wrong name": (lambda d: d["metadata"]["tools"]["components"][0].update(name="syft"), "producer sbom_tool"),
+            "tool object in 1.4": (lambda d: d.update(specVersion="1.4"), "needs specVersion >= 1.5"),
+            "no tools": (lambda d: d["metadata"].pop("tools"), "missing SBOM tools"),
+            "bad property": (lambda d: d["metadata"]["properties"].append({"name": 1}), "invalid metadata property"),
+            "bad timestamp": (lambda d: d["metadata"].update(timestamp="yesterday"), "timestamp"),
+        }
+        for label, (fn, needle) in cases.items():
+            with self.subTest(label):
+                self.case(fn, needle)
+
+    def test_legacy_tools_array_ok(self):
+        r = next(r for r in self.rows if r["name"] == f"rustywx-{VERSION}-x86_64.AppImage.cdx.json")
+        doc = sbom_doc(r)
+        doc["specVersion"] = "1.4"
+        doc["metadata"]["tools"] = [{"vendor": "CycloneDX", "name": "cargo-cyclonedx", "version": "0.5.7"}]
+        (self.payload / r["name"]).write_text(json.dumps(doc), encoding="utf-8")
+        self.write_gate()
+        self.built()
+
+    def test_tool_must_match_its_own_job_facts(self):
+        # macOS SBOM stamped with a different tool than facts.jobs.build-macos-aarch64.sbom_tool.
+        doc = facts_doc()
+        doc["jobs"]["build-macos-aarch64"]["sbom_tool"] = {"name": "cargo-cyclonedx", "version": "0.6.0"}
+        self.facts.write_text(json.dumps(doc))
+        self.write_gate()
+        self.assertFails(self.build(), "producer sbom_tool")
+
+    def test_verify_rejects_tool_mismatch_after_build(self):
+        self.built()
+        name = f"rustywx-{VERSION}-aarch64-apple-darwin.cdx.json"
+        r = next(r for r in self.rows if r["name"] == name)
+        doc = sbom_doc(r)
+        doc["metadata"]["tools"]["components"][0]["version"] = "0.0.1"
+        (self.out / name).write_text(json.dumps(doc), encoding="utf-8")
+        self.rewrite_sums()
+        self.assertFails(self.verify(), "producer sbom_tool")
 
 
 class FactsNegatives(Base):
@@ -400,7 +616,7 @@ class VerifyTests(Base):
     def test_evidence_noncanonical_rejected(self):
         self.built()
         ev = json.loads((self.out / "evidence.json").read_text())
-        (self.out / "evidence.json").write_text(json.dumps(ev))
+        (self.out / "evidence.json").write_bytes(json.dumps(ev).encode())
         self.rewrite_sums()
         self.assertFails(self.verify(), "not in canonical form")
 
@@ -429,15 +645,42 @@ class VerifyTests(Base):
 
     def test_subjects_mismatch(self):
         self.built()
-        (self.out / "SHA256SUMS.subjects").write_text("")
+        (self.out / "SHA256SUMS.subjects").write_bytes(b"")
         self.assertFails(self.verify(), "SHA256SUMS.subjects")
 
-    def rewrite_sums(self):
-        pairs = [(p.name, hashlib.sha256(p.read_bytes()).hexdigest()) for p in self.out.iterdir()
-                 if p.name not in ("SHA256SUMS", "SHA256SUMS.subjects")]
-        (self.out / "SHA256SUMS").write_text(re_.sums_text(pairs))
-        sums = hashlib.sha256((self.out / "SHA256SUMS").read_bytes()).hexdigest()
-        (self.out / "SHA256SUMS.subjects").write_text(re_.sums_text(pairs + [("SHA256SUMS", sums)]))
+    def test_subjects_must_be_regular_file(self):
+        self.built()
+        subj = self.out / "SHA256SUMS.subjects"
+        subj.unlink()
+        subj.mkdir()
+        self.assertFails(self.verify(), "not a regular file")
+        subj.rmdir()
+        try:
+            subj.symlink_to(self.out / "SHA256SUMS")
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks unavailable (Windows without privilege)")
+        self.assertFails(self.verify(), "not a regular file")
+
+    def test_subjects_optional(self):
+        self.built()
+        (self.out / "SHA256SUMS.subjects").unlink()
+        self.assertEqual(self.verify()[0], 0)
+
+    def test_pass_states_trust_boundary(self):
+        self.built()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(re_.main(["verify", "--version", VERSION, "--manifest", str(MANIFEST), "--dir", str(self.out)]), 0)
+        self.assertIn("authenticity is not checked", out.getvalue())
+
+    def test_consistent_replacement_passes_local_verify(self):
+        # Documents the trust boundary: a wholly regenerated, self-consistent set verifies locally.
+        # Only authenticating SHA256SUMS (attestation/signature) can tell it from the real release.
+        (self.payload / f"rustywx-{VERSION}-x86_64.AppImage.zsync").write_bytes(b"forged\n")
+        self.write_gate()
+        self.built()
+        self.assertEqual(self.verify()[0], 0)
+
 
 
 class CliTests(unittest.TestCase):
