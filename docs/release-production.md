@@ -1,6 +1,6 @@
 # Read-only release inspection (issue #41)
 
-Status: **read-only only. Nothing here can write to GitHub or a registry.**
+Status: **The inspection workflow and release scripts do not mutate the repository, releases, or registry.**
 There is no stage, promote, upload, delete, patch or publish code, no writer
 job, no environment binding, no secret and no write scope. The legacy
 production flow is **unchanged**.
@@ -8,7 +8,10 @@ production flow is **unchanged**.
 ## Legacy production is untouched
 
 `release-please.yml` and `release-please-config.json` are byte-identical to
-`main` (checked by `scripts/test-release-contract.sh`). Nothing in this change
+the merge base with the supplied commit (checked by `scripts/test-release-contract.sh`).
+CI supplies the PR base SHA, the previous commit for pushes, or the checked-out
+SHA for manual runs. The check fails if the commit or merge base is unavailable.
+Nothing in this change
 dispatches or reruns `release-please.yml`, including its `tag_name`
 `workflow_dispatch`, and nothing changes how a release is cut, uploaded or
 published today. Switching to a draft-first flow, removing the legacy
@@ -21,14 +24,14 @@ the owner decisions below.
 |---|---|---|
 | `release-rehearsal.yml`, `release-gate.sh`, `fetch-artifact.sh` | Native rehearsal build and the gate | no |
 | `release-inspect.yml` | Dispatch-only, main-only, `contents: read`: `guard`, `preflight`, `resolve` | no |
-| `release-preflight.sh` | Reads environments, reviewers, branch policy and the `APPIMAGE_GPG_FPR` variable; fails closed; optional gate record check | no (GET only) |
+| `release-preflight.sh` | Reads environments, reviewers, branch policy and the `APPIMAGE_GPG_FINGERPRINT` variable; fails closed; optional gate record check | no (GET only) |
 | `release-resolve.sh` | Binds one immutable draft candidate (release ID, lightweight tag, SHAs, versions) | no (GET only) |
 | `crates-index-check.sh` | Exact-version sparse-index check; only `skip`/`publish`, never publishes | no |
 | `.github/release/manifest.production.txt` | The strict 10-asset production set | n/a |
 
 `scripts/test-release-readonly.sh` (fixtures, stub `gh`/`curl` that fails the run
 on any non-GET request) and `scripts/test-release-contract.sh` (static checks
-that no write path exists and legacy files are unchanged) run in `ci.yml`.
+for selected mutation paths and legacy files against the merge base) run in `ci.yml`.
 
 Note: `release-inspect.yml` `preflight` is expected to **fail** until the owner
 creates the environments and variable it reads. That is the safe outcome, not a
@@ -42,7 +45,7 @@ bug. Whether `GITHUB_TOKEN` can read the environment endpoints is unconfirmed.
 | Exact-tag rehearsal `v0.11.0` (run 46230818912) | Passed gate; same macOS and Windows launch smoke failures. |
 | Deliberately failed gate (fault injection) | Gate failed as intended and the assert job was green (run 46230783469): the gate fails closed. |
 | macOS and Windows native launch smoke | **Failing**: GL context (pixel format) creation fails on the hosted runners. Not waived. |
-| AppImage signing key and approvals | **Pending** owner: committed public key `.github/release/appimage-signing.pub.asc`, `APPIMAGE_GPG_FPR`, environments and reviewers. |
+| AppImage signing key and approvals | **Pending** owner: committed public key `.github/release/appimage-signing.pub.asc`, `APPIMAGE_GPG_FINGERPRINT`, environments and reviewers. |
 
 ## Pending owner decisions (nothing below is implemented)
 

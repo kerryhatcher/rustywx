@@ -20,7 +20,7 @@ command -v cc >/dev/null && command -v gpg >/dev/null && command -v objcopy >/de
 # appimage-signature-digest.py reconstructs. They are never executed; the gate
 # authenticates them statically. $work/proto/other.asc is an unrelated key.
 make_signed_image() { # $1 = arch, $2 = output file, $3 = home dir of the signing key, $4 = fingerprint
-  local arch=$1 out=$2 home=$3 fpr=$4 d="$work/proto/build-$1"
+  local arch=$1 out=$2 home=$3 fingerprint=$4 d="$work/proto/build-$1"
   mkdir -p "$d"
   head -c 4096 /dev/zero >"$d/sig0"; head -c 8192 /dev/zero >"$d/key0"
   printf 'gh-releases-zsync|kerryhatcher|rustywx|latest|rustywx-%s-%s.AppImage' "$version" "$arch" >"$d/upd"
@@ -31,8 +31,8 @@ make_signed_image() { # $1 = arch, $2 = output file, $3 = home dir of the signin
   objcopy --add-section .sha256_sig="$d/sig0" --add-section .sig_key="$d/key0" --add-section .upd_info="$d/upd" "$d/elf" "$out" || return 1
   if [[ $arch == aarch64 ]]; then printf '\xb7\x00' | dd of="$out" bs=1 seek=18 conv=notrunc 2>/dev/null; fi
   python3 -I "$here/appimage-signature-digest.py" "$out" >"$d/digest" || return 1
-  GNUPGHOME=$home gpg --batch --yes --armor --detach-sign --local-user "$fpr" -o "$d/sig" "$d/digest" 2>/dev/null || return 1
-  GNUPGHOME=$home gpg --batch --armor --export "$fpr" >"$d/key" || return 1
+  GNUPGHOME=$home gpg --batch --yes --armor --detach-sign --local-user "$fingerprint" -o "$d/sig" "$d/digest" 2>/dev/null || return 1
+  GNUPGHOME=$home gpg --batch --armor --export "$fingerprint" >"$d/key" || return 1
   truncate -s 4096 "$d/sig" && truncate -s 8192 "$d/key" || return 1
   python3 -I -c '
 import struct, sys
@@ -61,9 +61,9 @@ printf 'int main(void){return 0;}\n' >"$work/proto/base.c"
 cc -o "$work/proto/base" "$work/proto/base.c" || { echo 'FAILED: compile fixture' >&2; exit 1; }
 make_key "$work/proto/home" "$work/proto/pubkey.asc" && make_key "$work/proto/home2" "$work/proto/other.asc" \
   || { echo 'FAILED: create fixture keys' >&2; exit 1; }
-fpr=$(GNUPGHOME=$work/proto/home gpg --batch --with-colons --list-secret-keys 2>/dev/null | awk -F: '/^fpr:/ {print $10; exit}')
+fingerprint=$(GNUPGHOME=$work/proto/home gpg --batch --with-colons --list-secret-keys 2>/dev/null | awk -F: '/^fpr:/ {print $10; exit}')
 for arch in x86_64 aarch64; do
-  make_signed_image "$arch" "$work/proto/rustywx-$version-$arch.AppImage" "$work/proto/home" "$fpr" \
+  make_signed_image "$arch" "$work/proto/rustywx-$version-$arch.AppImage" "$work/proto/home" "$fingerprint" \
     || { echo "FAILED: sign fixture image $arch" >&2; exit 1; }
 done
 trap 'for h in home home2; do GNUPGHOME="$work/proto/$h" gpgconf --kill gpg-agent >/dev/null 2>&1; done; rm -rf "$work"' EXIT

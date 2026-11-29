@@ -31,6 +31,9 @@ extend-ignore-re = [
     "the obsolete `unparseable` allowance",
     'unparseable volume name: \{\}',
     'Empty string if unparseable\.',
+    # GnuPG --with-colons fingerprint record type.
+    '/\^fpr:/',
+    '\$1 == "fpr"',
     # Crate names
     "nexrad",
     "ureq",

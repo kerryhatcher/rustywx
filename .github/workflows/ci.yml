@@ -217,9 +217,14 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+        with:
+          fetch-depth: 0
       - run: scripts/test-release-gate.sh
       - run: scripts/test-fetch-artifact.sh
       - run: scripts/test-verify-appimage.sh
       - run: scripts/test-release-readonly.sh
       - run: sudo apt-get install -y --no-install-recommends python3-yaml
+      - run: scripts/test-release-contract-checkout.sh
       - run: scripts/test-release-contract.sh
+        env:
+          RELEASE_CONTRACT_BASE: ${{ github.event.pull_request.base.sha || github.event.before || github.sha }}

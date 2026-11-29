@@ -59,7 +59,7 @@ check_var() {
   fi
   if jq -e "$2" >/dev/null 2>&1 <<<"$v"; then ok "variable $1"; else bad "variable $1" "value not accepted"; fi
 }
-check_var APPIMAGE_GPG_FPR '.value | test("^[0-9A-F]{40}$")'
+check_var APPIMAGE_GPG_FINGERPRINT '.value | test("^[0-9A-F]{40}$")'
 
 if [[ -n $gate ]]; then
   if [[ -r $gate ]] && jq -e '.pass == true and (.launch_smoke_failures // null) == []' "$gate" >/dev/null 2>&1; then

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Static contract checks for the #41 read-only release inspection. They keep the
-# inspect workflow and scripts unable to write, and the legacy release-please
-# flow and config untouched until the owner decisions are made.
+# inspect workflow and scripts free of repository, release, and registry
+# mutation paths, and compare legacy files against an explicit base commit.
 set -uo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$root" || exit 2
@@ -20,8 +20,8 @@ t "live config keeps rust release-type, v-tags and the app package" \
   "$(rc jq -e '."release-type" == "rust" and ."include-v-in-tag" == true and ."include-component-in-tag" == false and .packages.app."package-name" == "rustywx"' "$live")"
 t "live config is not draft while the legacy upload path exists" "$(rc jq -e '(.draft // false) == false' "$live")"
 t "legacy release-please workflow still drives release-please" "$(rc grep -q 'googleapis/release-please-action@' "$legacy")"
-t "legacy workflow and live config are unchanged from main" \
-  "$(base=$(git merge-base HEAD main 2>/dev/null) && rc git diff --quiet "$base" -- "$legacy" "$live" || echo 1)"
+t "legacy workflow and live config are unchanged from the verified base" \
+  "$(base=${RELEASE_CONTRACT_BASE:-} && [[ $base =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$base^{commit}" 2>/dev/null && ancestor=$(git merge-base HEAD "$base" 2>/dev/null) && rc git diff --quiet "$ancestor" -- "$legacy" "$live" || echo 1)"
 t "release-please manifest and Cargo version agree" \
   "$(rc test "$(jq -r .app .release-please-manifest.json)" = "$(awk -F '"' '/^version = / { print $2; exit }' app/Cargo.toml)")"
 t "nothing dispatches or reruns the legacy workflow" \
@@ -61,7 +61,7 @@ for j in jobs.values():
         if str(s.get("uses", "")).startswith("actions/checkout@"):
             assert re.fullmatch(r"actions/checkout@[0-9a-f]{40}", s["uses"]) and s["with"]["persist-credentials"] is False')"
 
-# Scripts: no write path at all
+# Scripts: no repository, release, or registry mutation path
 t "no stage or promote script exists" "$(ls scripts/release-stage.sh scripts/release-promote.sh >/dev/null 2>&1 && echo 1 || echo 0)"
 t "release scripts have no write, delete, upload, publish or --apply path" \
   "$(code scripts/release-preflight.sh scripts/release-resolve.sh scripts/release-common.sh scripts/crates-index-check.sh | none 'release upload|-X|--method|--input|gh release|git (tag|push)|cargo publish|--clobber|--apply|gh api[^|]*[[:space:]]-[fF][[:space:]]')"

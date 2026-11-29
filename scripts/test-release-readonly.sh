@@ -94,7 +94,7 @@ pf_world() {
     jq -n --arg n "$e" '{name: $n, protection_rules: [{type: "required_reviewers", reviewers: [{type: "User"}]}], deployment_branch_policy: {protected_branches: false, custom_branch_policies: true}}' >"$S/api/repos_o_r_environments_$e.json"
     jq -n '{total_count: 1, branch_policies: [{name: "main", type: "branch"}]}' >"$S/api/repos_o_r_environments_$e""_deployment-branch-policies.json"
   done
-  jq -n '{name: "APPIMAGE_GPG_FPR", value: ("A" * 40)}' >"$S/api/repos_o_r_actions_variables_APPIMAGE_GPG_FPR.json"
+  jq -n '{name: "APPIMAGE_GPG_FINGERPRINT", value: ("A" * 40)}' >"$S/api/repos_o_r_actions_variables_APPIMAGE_GPG_FINGERPRINT.json"
 }
 pf() { "$here/release-preflight.sh" --repo "$repo" --out "$work/pf.json" "$@" 2>&1; }
 pf_world; run pf --gate "$work/gate.json"; check "preflight: correct live settings pass" OK "$R_STATUS" "$R_OUT"
@@ -107,9 +107,9 @@ run pf; check "preflight: extra branch allowed fails" "not exactly main" "$R_STA
 pf_world; jq -c '.deployment_branch_policy = null' "$S/api/repos_o_r_environments_release-publish.json" >"$S/x" && mv "$S/x" "$S/api/repos_o_r_environments_release-publish.json"
 run pf; check "preflight: no branch policy fails" "not a custom branch policy" "$R_STATUS" "$R_OUT"
 pf_world; rm "$S/api/repos_o_r_environments_release-signing_deployment-branch-policies.json"; run pf; check "preflight: unreadable branch policies fail closed" "unreadable" "$R_STATUS" "$R_OUT"
-pf_world; rm "$S/api/repos_o_r_actions_variables_APPIMAGE_GPG_FPR.json"; run pf; check "preflight: missing fingerprint variable fails" "variable APPIMAGE_GPG_FPR" "$R_STATUS" "$R_OUT"
-pf_world; jq -c '.value = "short"' "$S/api/repos_o_r_actions_variables_APPIMAGE_GPG_FPR.json" >"$S/x" && mv "$S/x" "$S/api/repos_o_r_actions_variables_APPIMAGE_GPG_FPR.json"
-run pf; check "preflight: malformed fingerprint fails" "variable APPIMAGE_GPG_FPR" "$R_STATUS" "$R_OUT"
+pf_world; rm "$S/api/repos_o_r_actions_variables_APPIMAGE_GPG_FINGERPRINT.json"; run pf; check "preflight: missing fingerprint variable fails" "variable APPIMAGE_GPG_FINGERPRINT" "$R_STATUS" "$R_OUT"
+pf_world; jq -c '.value = "short"' "$S/api/repos_o_r_actions_variables_APPIMAGE_GPG_FINGERPRINT.json" >"$S/x" && mv "$S/x" "$S/api/repos_o_r_actions_variables_APPIMAGE_GPG_FINGERPRINT.json"
+run pf; check "preflight: malformed fingerprint fails" "variable APPIMAGE_GPG_FINGERPRINT" "$R_STATUS" "$R_OUT"
 pf_world; jq -c '.name = "other"' "$S/api/repos_o_r_environments_release-signing.json" >"$S/x" && mv "$S/x" "$S/api/repos_o_r_environments_release-signing.json"
 run pf; check "preflight: environment answering with another name fails" "environment release-signing" "$R_STATUS" "$R_OUT"
 pf_world; jq -c '.launch_smoke_failures = ["build-windows-x86_64"]' "$work/gate.json" >"$work/g.tmp" && mv "$work/g.tmp" "$work/gate.json"
@@ -132,7 +132,7 @@ run idx 200 "$(line 0.10.2; line 0.11.1)"; check "crates: present version says s
 check "crates: present version prints skip" OK "$([[ $R_OUT == skip ]] && echo 0 || echo 1)" "$R_OUT"
 run idx 404 ""; check "crates: 404 fails (never absent)" "HTTP 404" "$R_STATUS" "$R_OUT"
 run idx 503 ""; check "crates: 5xx fails" "HTTP 503" "$R_STATUS" "$R_OUT"
-run idx 200 "not json"; check "crates: parse error fails" "unparseable" "$R_STATUS" "$R_OUT"
+run idx 200 "not json"; check "crates: parse error fails" "unparsable" "$R_STATUS" "$R_OUT"
 STUB_CURL_FAIL=1 run idx 200 ""; check "crates: network error fails" "network error" "$R_STATUS" "$R_OUT"
 run idx 200 "$(line 0.10.2)" --expect-present; check "crates: --expect-present fails when absent" "not in the index" "$R_STATUS" "$R_OUT"
 run idx 200 "$(line 0.11.1)" --expect-present; check "crates: --expect-present passes when present" OK "$R_STATUS" "$R_OUT"

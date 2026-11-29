@@ -24,7 +24,7 @@ body=$(mktemp) || die "cannot create scratch file"
 trap 'rm -f "$body"' EXIT
 code=$(curl --proto '=https' --tlsv1.2 -sS --max-time 30 -o "$body" -w '%{http_code}' "https://index.crates.io/$p") || die "network error reading the index"
 [[ $code == 200 ]] || die "index returned HTTP $code (404 means the crate is missing, which is an error)"
-jq -es --arg c "$crate" 'length > 0 and all(.[]; .name == $c and (.vers | type == "string"))' "$body" >/dev/null 2>&1 || die "index is empty, unparseable or names another crate"
+jq -es --arg c "$crate" 'length > 0 and all(.[]; .name == $c and (.vers | type == "string"))' "$body" >/dev/null 2>&1 || die "index is empty, unparsable or names another crate"
 found=$(jq -rs --arg v "$version" '[.[] | select(.vers == $v)] | length' "$body") || die "cannot parse the index"
 [[ $found =~ ^[0-9]+$ ]] || die "cannot parse the index"
 if ((found > 0)); then echo skip; exit 0; fi
