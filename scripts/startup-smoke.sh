@@ -18,6 +18,14 @@
 #   --expect-log REGEX         also require REGEX in stderr (ERE)
 #   --log-dir DIR              keep stdout/stderr copies and a result file here
 #
+# Process contract: the probe owns exactly one process, the app PID it launched.
+# It terminates that PID (SIGTERM, then SIGKILL) on every exit path and fails if
+# it survives. It does not signal a process tree; tree cleanup is not portable.
+#
+# Advisory contract: exit 77 only when the app exited before both startup phases
+# and its stderr shows a known terminal graphics diagnostic (see graphics_re).
+# A timeout, an unrelated panic or any other early exit is a failure.
+#
 # Exit status: 0 pass, 77 graphics advisory (only with the flag), 1 failure,
 # 2 usage error. A result line `startup result=<pass|advisory|fail> reason=...`
 # is always printed last.
@@ -42,9 +50,12 @@ done
 [[ "$deadline" =~ ^[0-9]+$ && "$deadline" -ge 1 ]] || { echo "startup-smoke: --deadline must be a positive integer" >&2; exit 2; }
 [[ -x "$1" ]] || { echo "startup-smoke: executable not found: $1" >&2; exit 2; }
 
-# Signatures of a host that cannot provide a window or GL context. Matched only
-# on a failure path, and only honoured with --allow-graphics-advisory.
-graphics_re='(wgl|nsopengl|opengl|pixel ?format|egl|glx|no suitable (device|adapter)|cannot open display|can.t open display|failed to open (x )?display|failed to create (a )?(window|gl|opengl|context)|failed to (initiali[sz]e|load) (gl|opengl|graphics)|no (display|screen)s? (found|available)|window creation failed)'
+# Known terminal graphics diagnostics: the fatal message of a host that cannot
+# provide a window or GL context (miniquad's `WGL:` panics, a failed
+# opengl32.dll load, an unreachable X display). Only honoured with
+# --allow-graphics-advisory, only after an early exit, and only when it is the
+# failure itself. Informational lines such as "OpenGL initialized" never match.
+graphics_re='(WGL: |Failed to load opengl32[.]dll|[Cc]annot open display|[Cc]an.t open display|Failed to open (X )?display|[Nn]o suitable (device|adapter)|[Ff]ailed to create (a )?(window|GL|OpenGL) ?context)'
 
 root="$(mktemp -d "${TMPDIR:-/tmp}/rustywx-smoke.XXXXXX")"
 out="$root/stdout.log"
@@ -117,7 +128,7 @@ finish() {
   exit "$code"
 }
 trap 'terminate_app >/dev/null 2>&1; rm -rf "$root"' EXIT
-trap 'finish 1 fail "interrupted"' INT TERM
+trap 'finish 1 fail "interrupted"' INT TERM HUP
 
 "$@" >"$out" 2>"$err" &
 app_pid=$!
@@ -126,8 +137,24 @@ echo "startup launch pid=$app_pid deadline=${deadline}s storage_root=$storage_ro
 has_phases() {
   grep -q 'startup phase=storage_ready' "$err" && grep -q 'startup phase=settings_ready' "$err"
 }
-is_graphics_failure() {
-  grep -Eiq "$graphics_re" "$err" "$out" 2>/dev/null
+# Prints the diagnostic and returns 0 only when the stderr failure is a known
+# terminal graphics diagnostic: every panic message matches, and at least one
+# panic matches or (with no panics) the last non-empty line matches.
+graphics_diagnostic() {
+  GFX_RE="$graphics_re" awk '
+    /panicked/ {
+      sub(/^.*panicked/, ""); msg = $0
+      if (msg ~ /:[[:space:]]*$/ && (getline nxt) > 0) msg = nxt
+      if (msg ~ ENVIRON["GFX_RE"]) { g++; if (diag == "") diag = msg } else u++
+      next
+    }
+    NF { last = $0 }
+    END {
+      if (u > 0) exit 1
+      if (g > 0) { print diag; exit 0 }
+      if (last ~ ENVIRON["GFX_RE"]) { print last; exit 0 }
+      exit 1
+    }' "$err" 2>/dev/null
 }
 
 end=$((SECONDS + deadline))
@@ -150,15 +177,13 @@ if has_phases; then
   finish 0 pass "both startup phases reached"
 fi
 
-# Not ready: decide between an environment advisory and a genuine failure.
+# Not ready. A timeout is never waived.
 if kill -0 "$app_pid" 2>/dev/null; then
-  state="still running at the ${deadline}s deadline"
-else
-  wait "$app_pid" 2>/dev/null; rc=$?
-  app_pid=""
-  state="exited early with status $rc"
+  finish 1 fail "startup phases not reached: still running at the ${deadline}s deadline"
 fi
-if [[ $allow_graphics -eq 1 ]] && is_graphics_failure; then
-  finish 77 advisory "no usable graphics session ($state)"
+wait "$app_pid" 2>/dev/null; rc=$?
+app_pid=""
+if [[ $allow_graphics -eq 1 ]] && diag="$(graphics_diagnostic)"; then
+  finish 77 advisory "known graphics diagnostic: $(printf '%s' "$diag" | tr -s '[:space:]' ' ' | cut -c1-160) (exited with status $rc)"
 fi
-finish 1 fail "startup phases not reached: $state"
+finish 1 fail "startup phases not reached: exited early with status $rc"

@@ -61,6 +61,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config \
+            iproute2 \
+            util-linux \
             libx11-dev \
             libxi-dev \
             libxcursor-dev \
@@ -106,6 +108,10 @@ jobs:
         if: runner.os != 'Windows'
         run: scripts/tests/startup-smoke-selftest.sh
 
+      - name: Namespace verifier self-test
+        if: runner.os == 'Linux'
+        run: scripts/tests/netns-selftest.sh
+
       - name: Build the app binary
         run: cargo build --locked --all-features --target ${{ matrix.target }}
 
@@ -132,7 +138,7 @@ jobs:
           scripts/startup-smoke.sh --allow-graphics-advisory --log-dir artifacts/startup \
             -- target/${{ matrix.target }}/debug/rustywx || rc=$?
           if [ "$rc" -eq 77 ]; then
-            echo "::warning title=startup advisory (${{ matrix.slug }})::graphics session unavailable on this runner; see the startup log"
+            echo "::warning title=startup advisory (${{ matrix.slug }})::known graphics diagnostic on this runner; see the startup log"
           elif [ "$rc" -ne 0 ]; then
             exit "$rc"
           fi
@@ -147,10 +153,13 @@ jobs:
             -AllowGraphicsAdvisory -LogDir artifacts/startup
           $rc = $LASTEXITCODE
           if ($rc -eq 77) {
-            Write-Host "::warning title=startup advisory (${{ matrix.slug }})::graphics session unavailable on this runner; see the startup log"
+            Write-Host "::warning title=startup advisory (${{ matrix.slug }})::known graphics diagnostic on this runner; see the startup log"
+            # pwsh exits with the last native exit code; clear the advisory 77.
+            exit 0
           } elseif ($rc -ne 0) {
             exit $rc
           }
+          exit 0
 
       - name: Upload startup logs
         if: always()

@@ -3,6 +3,14 @@ Bounded startup probe for Windows. Same contract as scripts/startup-smoke.sh:
 isolated storage (APPDATA), fixed readiness deadline, stderr capture, exact
 process termination, and a final `startup result=...` line.
 
+Process contract: the probe owns exactly one process, the app PID it launched.
+It force-stops that PID on every exit path and fails if it survives. It does not
+stop a process tree; tree cleanup is not portable.
+
+Advisory contract: exit 77 only when the app exited before both startup phases
+and its stderr shows a known terminal graphics diagnostic. A timeout, an
+unrelated panic or any other early exit is a failure.
+
 Exit status: 0 pass, 77 graphics advisory (only with -AllowGraphicsAdvisory),
 1 failure, 2 usage error.
 #>
@@ -21,7 +29,9 @@ if (-not (Test-Path -LiteralPath $Binary -PathType Leaf)) {
 }
 if ($Deadline -lt 1) { Write-Error 'startup-smoke: -Deadline must be >= 1'; exit 2 }
 
-$graphicsRe = '(?i)(wgl|opengl|pixel ?format|egl|no suitable (device|adapter)|failed to create (a )?(window|gl|opengl|context)|failed to (initiali[sz]e|load) (gl|opengl|graphics)|window creation failed)'
+# Known terminal graphics diagnostics (case-sensitive where the source is). Only
+# the fatal message counts; informational lines such as "OpenGL initialized" do not.
+$graphicsRe = '(WGL: |Failed to load opengl32\.dll|[Cc]annot open display|[Cc]an.t open display|Failed to open (X )?display|[Nn]o suitable (device|adapter)|[Ff]ailed to create (a )?(window|GL|OpenGL) ?context)'
 
 $root = Join-Path ([IO.Path]::GetTempPath()) ("rustywx-smoke-" + [Guid]::NewGuid().ToString('N'))
 $appdata = Join-Path $root 'appdata'
@@ -50,19 +60,44 @@ function Test-Phases {
   return ($e -match 'startup phase=storage_ready') -and ($e -match 'startup phase=settings_ready')
 }
 
-function Finish([int]$code, [string]$kind, [string]$reason) {
-  $cleanup = 'already-exited'
-  $exitStatus = 'n/a'
+# Returns the diagnostic text when the stderr failure is a known terminal
+# graphics diagnostic, otherwise $null. Every panic message must match, and at
+# least one panic matches or (with no panics) the last non-empty line matches.
+function Get-GraphicsDiagnostic {
+  $lines = @((Read-Err) -split "`r?`n")
+  $good = @(); $unrelated = 0; $last = ''
+  for ($i = 0; $i -lt $lines.Count; $i++) {
+    $l = $lines[$i]
+    if ($l -match 'panicked(.*)$') {
+      $msg = $Matches[1]
+      if ($msg -match ':\s*$' -and ($i + 1) -lt $lines.Count) { $i++; $msg = $lines[$i] }
+      if ($msg -cmatch $graphicsRe) { $good += $msg } else { $unrelated++ }
+    } elseif ($l.Trim()) { $last = $l }
+  }
+  if ($unrelated -gt 0) { return $null }
+  if ($good.Count -gt 0) { return $good[0] }
+  if ($last -cmatch $graphicsRe) { return $last }
+  return $null
+}
+
+$script:cleanup = 'already-exited'
+$script:exitStatus = 'n/a'
+function Stop-App {
+  # Exact PID only; idempotent so every path (result, error, finally) can call it.
   if (-not $proc.HasExited) {
-    # Exact process only; the tree is killed so no child can outlive the probe.
     Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
     [void]$proc.WaitForExit(5000)
-    $cleanup = 'killed'
+    $script:cleanup = 'killed'
   }
-  if ($proc.HasExited) { $exitStatus = $proc.ExitCode } else {
-    $code = 1; $kind = 'fail'; $reason = 'process survived cleanup'
-  }
-  Write-Host "startup process pid=$($proc.Id) cleanup=$cleanup exit_status=$exitStatus"
+  if ($proc.HasExited) { $script:exitStatus = $proc.ExitCode }
+  return $proc.HasExited
+}
+
+$script:finished = $false
+function Finish([int]$code, [string]$kind, [string]$reason) {
+  $script:finished = $true
+  if (-not (Stop-App)) { $code = 1; $kind = 'fail'; $reason = 'process survived cleanup' }
+  Write-Host "startup process pid=$($proc.Id) cleanup=$($script:cleanup) exit_status=$($script:exitStatus)"
   if ($LogDir) {
     New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
     Copy-Item -LiteralPath $errFile -Destination (Join-Path $LogDir 'startup-stderr.log') -ErrorAction SilentlyContinue
@@ -76,10 +111,10 @@ function Finish([int]$code, [string]$kind, [string]$reason) {
   $line = "startup result=$kind reason=$reason storage_root=$appdata"
   Write-Host $line
   if ($LogDir) { Set-Content -LiteralPath (Join-Path $LogDir 'startup-result.txt') -Value $line }
-  Remove-Item -Recurse -Force -LiteralPath $root -ErrorAction SilentlyContinue
-  exit $code
+  $script:exitCode = $code
 }
 
+$script:exitCode = 1
 try {
   $sw = [Diagnostics.Stopwatch]::StartNew()
   while ($sw.Elapsed.TotalSeconds -lt $Deadline) {
@@ -90,17 +125,33 @@ try {
 
   if (Test-Phases) {
     if ($proc.HasExited) { Finish 1 'fail' 'process exited after readiness (no longer alive)' }
-    if ((Read-Err) -match 'panicked') { Finish 1 'fail' "stderr contains 'panicked'" }
-    Finish 0 'pass' 'both startup phases reached'
+    elseif ((Read-Err) -match 'panicked') { Finish 1 'fail' "stderr contains 'panicked'" }
+    else { Finish 0 'pass' 'both startup phases reached' }
   }
-
-  if ($proc.HasExited) { $state = "exited early with status $($proc.ExitCode)" }
-  else { $state = "still running at the ${Deadline}s deadline" }
-  if ($AllowGraphicsAdvisory -and (((Read-Err) + (Read-Out)) -match $graphicsRe)) {
-    Finish 77 'advisory' "no usable graphics session ($state)"
+  elseif (-not $proc.HasExited) {
+    # A timeout is never waived.
+    Finish 1 'fail' "startup phases not reached: still running at the ${Deadline}s deadline"
   }
-  Finish 1 'fail' "startup phases not reached: $state"
+  else {
+    $rc = $proc.ExitCode
+    $diag = $null
+    if ($AllowGraphicsAdvisory) { $diag = Get-GraphicsDiagnostic }
+    if ($diag) {
+      $short = ($diag -replace '\s+', ' ').Trim()
+      if ($short.Length -gt 160) { $short = $short.Substring(0, 160) }
+      Finish 77 'advisory' "known graphics diagnostic: $short (exited with status $rc)"
+    } else {
+      Finish 1 'fail' "startup phases not reached: exited early with status $rc"
+    }
+  }
+}
+catch {
+  Write-Host "startup-smoke: unexpected error: $_"
+  if (-not $script:finished) { Finish 1 'fail' "probe error: $($_.Exception.Message)" }
 }
 finally {
-  if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
+  # Runs on every path, including errors thrown before Finish.
+  [void](Stop-App)
+  Remove-Item -Recurse -Force -LiteralPath $root -ErrorAction SilentlyContinue
 }
+exit $script:exitCode

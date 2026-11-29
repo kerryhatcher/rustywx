@@ -26,9 +26,19 @@ mkstub panic         "$ready"$'\necho "thread main panicked at x" >&2\nexec slee
 mkstub exit_after    "$ready"$'\nexit 0'
 mkstub only_storage  'echo "startup phase=storage_ready" >&2; exec sleep 61'
 mkstub app_error     'echo "Ply storage initialisation: permission denied" >&2; exit 101'
-mkstub gfx_exit      'echo "thread main panicked: wglCreateContext failed" >&2; exit 101'
+mkstub gfx_exit      'echo "thread main panicked: WGL: Didn'"'"'t find matching pixel format." >&2; exit 101'
+mkstub gfx_exit_new  'printf "thread '"'"'main'"'"' (1) panicked at wgl.rs:385:13:\nWGL: Failed to create OpenGL context\n" >&2; exit 101'
 mkstub gfx_x11       'echo "Failed to open display" >&2; exit 1'
+# Must never be waived: a graphics-looking line that is not the failure, an
+# unrelated panic, a hang that mentions graphics, and a graphics panic mixed
+# with an unrelated one.
+mkstub gfx_info_panic 'echo "OpenGL initialized: Mesa" >&2; echo "thread main panicked: settings: bad json" >&2; exit 101'
+mkstub gfx_info_exit  'echo "WGL: OpenGL initialized" >&2; echo "Ply storage initialisation: permission denied" >&2; exit 1'
+mkstub gfx_timeout    'echo "WGL: Failed to create OpenGL context" >&2; exec sleep 61'
+mkstub gfx_mixed      'echo "thread main panicked: WGL: pixel format" >&2; echo "thread main panicked: index out of bounds" >&2; exit 101'
+mkstub gfx_then_ready "$ready"$'\n''echo "WGL: OpenGL initialized" >&2; exec sleep 61'
 mkstub x11_log       "$ready"$'\necho "rustywx: Linux window backend: X11Only" >&2\nexec sleep 61'
+mkstub pass_hang     'exec sleep 61'
 mkstub storage_env   "$ready"$'\n[[ -n "${XDG_DATA_HOME:-}${HOME:-}" ]] || exit 3\nexec sleep 61'
 
 expect pass             0  pass
@@ -38,10 +48,30 @@ expect only_storage     1  only_storage
 expect app_error        1  app_error --allow-graphics-advisory
 expect gfx_exit_strict  1  gfx_exit
 expect gfx_exit_advice  77 gfx_exit --allow-graphics-advisory
+expect gfx_exit_new     77 gfx_exit_new --allow-graphics-advisory
+expect gfx_info_panic   1  gfx_info_panic --allow-graphics-advisory
+expect gfx_info_exit    1  gfx_info_exit  --allow-graphics-advisory
+expect gfx_timeout_flag 1  gfx_timeout    --allow-graphics-advisory
+expect gfx_mixed        1  gfx_mixed      --allow-graphics-advisory
+expect gfx_then_ready   0  gfx_then_ready --allow-graphics-advisory
 expect gfx_x11_advice   77 gfx_x11  --allow-graphics-advisory
 expect expect_log_ok    0  x11_log   --expect-log 'window backend: X11Only'
 expect expect_log_miss  1  pass      --expect-log 'window backend: X11Only'
 expect storage_env      0  storage_env
+
+# The advisory result must name the diagnostic; a timeout must say so.
+grep -q 'result=advisory reason=known graphics diagnostic: .*WGL:' "$work/gfx_exit_advice.out" \
+  && echo "ok   advisory names the diagnostic" || { echo "FAIL advisory reason"; fails=$((fails+1)); }
+grep -q 'still running at the 3s deadline' "$work/gfx_timeout_flag.out" \
+  && echo "ok   timeout reported as timeout" || { echo "FAIL timeout reason"; fails=$((fails+1)); }
+
+# Cleanup on a fatal signal: the probe must stop the exact app PID and remove storage.
+"$probe" --deadline 30 -- "$work/pass_hang" >"$work/sig.out" 2>&1 &
+probe_pid=$!
+for _ in $(seq 1 50); do grep -q 'startup launch pid=' "$work/sig.out" 2>/dev/null && break; sleep 0.1; done
+kill -TERM "$probe_pid" 2>/dev/null; wait "$probe_pid" 2>/dev/null; sig_rc=$?
+[[ $sig_rc -eq 1 ]] && echo "ok   signal exit (rc=1)" || { echo "FAIL signal rc=$sig_rc"; fails=$((fails+1)); }
+grep -q 'cleanup=' "$work/sig.out" && echo "ok   signal cleanup reported" || { echo "FAIL signal cleanup"; fails=$((fails+1)); }
 
 # The probe must leave no stub process behind and no storage directory.
 if pgrep -f "[s]leep 61" >/dev/null 2>&1; then echo "FAIL leaked process"; fails=$((fails+1)); else echo "ok   no leaked process"; fi

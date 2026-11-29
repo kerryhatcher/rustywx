@@ -30,8 +30,8 @@ noticeably slow. Always use `--release` when running the app interactively.
 ```
 cd app
 cargo test                                         # unit tests — no network required
-cargo test -p rustywx --test network -- --ignored  # live NEXRAD fetch/decode
-just test-live                                      # opt-in live NEXRAD and Natural Earth tests
+cargo test --test network -- --ignored             # live NEXRAD fetch/decode
+cargo test --test borders_network -- --ignored     # live TIGERweb state-border fetch
 ```
 
 The unit test suite (`src/*.rs`, inline `#[cfg(test)]` modules) covers
@@ -43,6 +43,8 @@ network access needed, and they run in milliseconds.
 downloads and decodes a real volume from S3. Run it explicitly when you
 change anything in [`src/data.rs`](app/src/data.rs)'s fetch path, or after
 bumping the `nexrad-data`/`nexrad-model` dependency versions.
+
+Offline integration fixtures are documented in [`app/tests/fixtures/README.md`](app/tests/fixtures/README.md). Keep them small and deterministic, and record the source and capture date for captured data. Live tests are ignored by default, opt-in only, and never required. `cargo --offline` prevents dependency downloads but does not isolate test sockets; verified network namespaces can enforce that isolation on Linux. Other platforms run the same deterministic fixtures without that Linux enforcement. `just test-live` runs both live tests from the repository root.
 
 ### Platform workflow and startup probes
 
@@ -56,11 +58,13 @@ offline selection, builds the app and runs a startup probe. Doctests stay in
 required checks.
 
 - **Network isolation is Linux x86_64 only.** `scripts/netns-exec.sh` runs the
-  tests in a fresh network namespace and first verifies that only loopback
-  exists and no route is present. It fails closed (no un-isolated fallback).
-  Other legs run the same deterministic fixtures without a namespace. Setup
-  downloads happen before the namespace and are outside the guarantee. Locally:
-  `just test-offline`.
+  tests in a fresh network namespace. Before the command starts it requires
+  `ip` to enumerate successfully and show loopback as the only interface and
+  empty IPv4 and IPv6 route tables. Any failed or ambiguous check stops the
+  run, and there is no un-isolated fallback. The runner needs `iproute2` and
+  `util-linux` (the workflow installs both). Other legs run the same
+  deterministic fixtures without a namespace. Setup downloads happen before
+  the namespace and are outside the guarantee. Locally: `just test-offline`.
 - **Startup probes** (`scripts/startup-smoke.sh`, `scripts/startup-smoke.ps1`)
   start the binary with a fresh storage root (`XDG_*` on Linux, `HOME` on macOS,
   `APPDATA` on Windows), wait up to 10 s for `startup phase=storage_ready` and
@@ -68,16 +72,24 @@ required checks.
   have no `panicked`, then terminate that exact process and delete the storage.
   A pass means the app entered the frame loop and loaded settings. It does not
   mean a frame rendered, and it does not depend on any feed endpoint.
-  Exit codes: `0` pass, `77` graphics advisory, `1` failure. Self-test:
-  `just startup-smoke-selftest`.
+  Exit codes: `0` pass, `77` graphics advisory, `1` failure. Self-tests:
+  `just startup-smoke-selftest` and `just netns-selftest`.
+- **Process contract.** The probe owns one process: the app PID it launched.
+  It sends that PID SIGTERM then SIGKILL (POSIX) or `Stop-Process -Force`
+  (Windows) on every exit path, and reports a failure if that PID survives.
+  It does not kill a process tree, because tree cleanup is not portable. An app
+  that spawns long-lived children must clean them up itself.
 - **Linux** runs the probe under `xvfb-run` with `RUSTYWX_LINUX_BACKEND=x11` and
   asserts the log says `X11Only`. Wayland stays in `native Wayland smoke test`.
-- **macOS and Windows** launch the real binary. Only a missing display or GL
-  stack (matched by an explicit signature list) is reported as a visible
-  `startup advisory` warning (exit 77). Any other startup error, panic or
-  early exit fails the job. The native link and offline tests stay required on
-  every leg. If a runner proves to support graphics, drop
-  `--allow-graphics-advisory` / `-AllowGraphicsAdvisory` for that leg.
+- **macOS and Windows** launch the real binary. The advisory (exit 77, shown
+  as a `startup advisory` warning) applies only when the process exited before
+  both startup phases and its stderr ends in a known terminal graphics
+  diagnostic (for example a `WGL:` panic or a failure to open a display). A
+  timeout, an unrelated panic, a graphics-looking line that is not the
+  terminal error, or any other early exit fails the job. The native link and
+  offline tests stay required on every leg. If a runner proves to support
+  graphics, drop `--allow-graphics-advisory` / `-AllowGraphicsAdvisory` for
+  that leg.
 
 ## Linting and formatting
 
@@ -209,5 +221,3 @@ Change `SITE` in `app/src/data.rs` and `KJGX_LAT`/`KJGX_LON` in `app/src/geo.rs`
   plan this project was built from) lives under
   [`docs/superpowers/`](docs/superpowers/) if you want background on why
   certain choices were made.
-
-Offline integration fixtures are documented in [`app/tests/fixtures/README.md`](app/tests/fixtures/README.md). Keep them small and deterministic, and record the source and capture date for captured data. Live tests are ignored by default, opt-in only, and never required. `cargo --offline` prevents dependency downloads but does not isolate test sockets; verified network namespaces can enforce that isolation on Linux. Other platforms run the same deterministic fixtures without that Linux enforcement.

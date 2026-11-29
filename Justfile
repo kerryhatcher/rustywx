@@ -43,12 +43,15 @@ test-offline:
     scripts/netns-exec.sh cargo test --locked --offline --all-features --lib --bins --tests
 
 # Bounded startup probe against a debug build (needs a display or xvfb-run)
-startup-smoke: 
+startup-smoke:
     cargo build --locked --all-features
     scripts/startup-smoke.sh -- target/debug/rustywx
 
 startup-smoke-selftest:
     scripts/tests/startup-smoke-selftest.sh
+
+netns-selftest:
+    scripts/tests/netns-selftest.sh
 
 # ── Security ────────────────────────────────────────────────────
 audit:
