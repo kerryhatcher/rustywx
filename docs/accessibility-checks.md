@@ -42,7 +42,10 @@ Only use this procedure on a disposable test environment with the required
 namespace and graphics support. The original scripts and captures were scratch
 artifacts and were not retained; this checklist specifies the harness to
 recreate, not a ready-to-run script. Do not send input until every isolation
-and control check passes. Abort if any host socket or session is visible.
+and control check passes. Abort if the display, session bus, or accessibility
+bus points outside the private harness. The mounts below mask desktop socket
+paths. Other host sockets under `/run`, such as the system journal, may
+remain visible and are outside the desktop isolation check.
 
 1. Build `cargo build --release` and copy `target/release/rustywx` to scratch.
    Record versions and the commit. Capture the real session's
