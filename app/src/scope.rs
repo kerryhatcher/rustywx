@@ -1605,13 +1605,9 @@ pub fn draw_scope_to_texture(
 
     // ── NHC overlays (Stage 5) + model tracks (spaghetti) ───────
     if let Some((bundle, overlays)) = nhc {
-        // Models first so the official cone/track sit on top. `bundle` and
-        // `overlays.show_track` are passed through so a storm with a live,
-        // currently-drawn GIS advisory track can have its a-deck OFCL track
-        // suppressed (review S4 "two official tracks") — the toggle and
-        // `StormGis::track` emptiness are both checked by
-        // `adeck_style::gis_track_shown_for` so suppression never fires for
-        // a track that isn't actually being drawn (fix-round Important 2).
+        // Models first so the official cone/track sit on top. Suppression
+        // requires the track toggle, parsed geometry, matching track identity,
+        // and freshness; viewport culling can still hide every segment.
         if let Some(tracks) = model_tracks {
             draw_model_tracks(
                 tracks,
@@ -2061,16 +2057,10 @@ fn draw_nhc_overlays(
 /// nothing bumps the guidance store's revision and the caller's projection
 /// cache never rebuilds (review S1 fix-round critical fix).
 ///
-/// `bundle` and `show_gis_track` are used only to suppress a storm's OFCL
-/// track when that same storm already has a live, currently-drawn NHC
-/// advisory GIS track (review S4 "two official tracks") — see
-/// `adeck_style::gis_track_shown_for`, which also checks `StormGis::track`
-/// emptiness so this can't suppress OFCL for a track that isn't actually on
-/// screen (fix-round Important 2). Doing this here, at draw time, means the
-/// decision is always as fresh as `bundle` itself: it doesn't wait on the
-/// `(site_index, revision)` projection cache (`main.rs`), which only
-/// rebuilds when the a-deck guidance store changes, not when the
-/// independently-polled NHC bundle does.
+/// Suppression checks the enabled GIS track toggle, parsed geometry, matching
+/// track identity and freshness. Viewport culling can still hide every segment.
+/// This decision uses the current bundle at draw time rather than the cached
+/// guidance projection.
 fn draw_model_tracks(
     tracks: &[ProjectedTrack],
     bundle: &NhcBundle,
