@@ -10,6 +10,8 @@
 //! All requests are polled each frame; the bundle is assembled when every
 //! pending request has completed.
 
+use crate::net_port::{NetPoll, NetPort, PlyNet};
+
 use crate::borders::Ring;
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
@@ -25,15 +27,25 @@ const MAPSERVER: &str = "https://mapservices.weather.noaa.gov/tropical/rest/serv
 /// NHC active storms JSON API.
 const CURRENT_STORMS_URL: &str = "https://www.nhc.noaa.gov/CurrentStorms.json";
 
+/// IDs owned by phase one, including GIS requests reused by phase two.
+pub fn phase_one_net_ids() -> [String; 5] {
+    [
+        NET_ID_CURRENT_STORMS.to_owned(),
+        format!("{NET_ID_GIS_PREFIX}5"),
+        format!("{NET_ID_GIS_PREFIX}6"),
+        format!("{NET_ID_GIS_PREFIX}7"),
+        format!("{NET_ID_GIS_PREFIX}8"),
+    ]
+}
+
 /// Net request IDs for phase-1 requests.
 pub const NET_ID_CURRENT_STORMS: &str = "nhc-current-storms";
 pub const NET_ID_GIS_PREFIX: &str = "nhc-gis-"; // + layer number
 
-fn fire_gis_layer(layer: u32) {
-    use ply_engine::prelude::net;
+fn fire_gis_layer(net: &mut impl NetPort, layer: u32) {
     let id = format!("{NET_ID_GIS_PREFIX}{layer}");
     let url = format!("{MAPSERVER}/{layer}/query?where=1%3D1&outFields=*&f=geojson");
-    net::get(&id, &url, |c| c);
+    net.get(&id, &url, &[]);
 }
 
 // ── Data types ──────────────────────────────────────────────────────────
@@ -1078,15 +1090,20 @@ impl NhcFetchState {
 
     /// Start a new fetch cycle (phase 1).  No-op if already fetching.
     pub fn start(&mut self) {
+        self.start_with(&mut PlyNet);
+    }
+
+    pub fn start_with(&mut self, net: &mut impl NetPort) {
         if self.is_fetching() {
             return;
         }
-        use ply_engine::prelude::net;
-        net::get(NET_ID_CURRENT_STORMS, CURRENT_STORMS_URL, |c| {
-            c.header("User-Agent", "rustywx/0.3")
-        });
+        net.get(
+            NET_ID_CURRENT_STORMS,
+            CURRENT_STORMS_URL,
+            &[("User-Agent", "rustywx/0.3")],
+        );
         for layer in [5, 6, 7, 8] {
-            fire_gis_layer(layer);
+            fire_gis_layer(net, layer);
         }
         self.phase = NhcFetchPhase::Phase1;
     }
@@ -1095,11 +1112,15 @@ impl NhcFetchState {
     /// for background parsing, a final bundle when complete, or `None` while
     /// network/background work is still in progress.
     pub fn poll(&mut self) -> Option<Result<NhcPoll>> {
+        self.poll_with(&mut PlyNet)
+    }
+
+    pub fn poll_with(&mut self, net: &mut impl NetPort) -> Option<Result<NhcPoll>> {
         let phase = std::mem::replace(&mut self.phase, NhcFetchPhase::Idle);
         match phase {
             NhcFetchPhase::Idle => None,
 
-            NhcFetchPhase::Phase1 => self.poll_phase1(),
+            NhcFetchPhase::Phase1 => self.poll_phase1(net),
 
             NhcFetchPhase::AwaitingMetadata => {
                 self.phase = NhcFetchPhase::AwaitingMetadata;
@@ -1116,7 +1137,7 @@ impl NhcFetchState {
                 gis_ww,
             } => {
                 self.poll_phase2(
-                    metas, pending, results, gis_cone, gis_track, gis_points, gis_ww,
+                    net, metas, pending, results, gis_cone, gis_track, gis_points, gis_ww,
                 );
                 None
             }
@@ -1126,44 +1147,48 @@ impl NhcFetchState {
         }
     }
 
-    fn poll_phase1(&mut self) -> Option<Result<NhcPoll>> {
-        use ply_engine::prelude::net;
-
-        // Check CurrentStorms.json.
-        let storms_resp = net::request(NET_ID_CURRENT_STORMS).and_then(|r| r.response());
-        let gis_cone = net::request(&format!("{NET_ID_GIS_PREFIX}7")).and_then(|r| r.response());
-        let gis_track = net::request(&format!("{NET_ID_GIS_PREFIX}6")).and_then(|r| r.response());
-        let gis_points = net::request(&format!("{NET_ID_GIS_PREFIX}5")).and_then(|r| r.response());
-        let gis_ww = net::request(&format!("{NET_ID_GIS_PREFIX}8")).and_then(|r| r.response());
-
-        // CurrentStorms.json must arrive before we can proceed to phase 2.
-        let storms_body = match storms_resp {
-            None => {
-                // Still pending — put the phase back and wait.
+    fn poll_phase1(&mut self, net: &mut impl NetPort) -> Option<Result<NhcPoll>> {
+        let storms = net.poll(NET_ID_CURRENT_STORMS);
+        let cone = net.poll(&format!("{NET_ID_GIS_PREFIX}7"));
+        let track = net.poll(&format!("{NET_ID_GIS_PREFIX}6"));
+        let points = net.poll(&format!("{NET_ID_GIS_PREFIX}5"));
+        let ww = net.poll(&format!("{NET_ID_GIS_PREFIX}8"));
+        let storms = match storms {
+            NetPoll::Pending | NetPoll::Missing => {
                 self.phase = NhcFetchPhase::Phase1;
                 return None;
             }
-            Some(Ok(resp)) => resp.text().to_string(),
-            Some(Err(e)) => {
+            NetPoll::Done(Ok(body)) => String::from_utf8_lossy(&body).into_owned(),
+            NetPoll::Done(Err(e)) => {
                 self.phase = NhcFetchPhase::Error(format!("CurrentStorms.json: {e}"));
                 return None;
             }
         };
-
-        let response_body =
-            |response: Option<Result<std::sync::Arc<ply_engine::net::Response>, String>>| {
-                response
-                    .and_then(Result::ok)
-                    .map(|response| response.text().to_owned())
-            };
+        let body = |poll| match poll {
+            NetPoll::Done(Ok(bytes)) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+            _ => None,
+        };
         self.phase = NhcFetchPhase::AwaitingMetadata;
         Some(Ok(NhcPoll::Metadata(NhcMetadataBodies {
-            storms: storms_body,
-            gis_cone: response_body(gis_cone),
-            gis_track: response_body(gis_track),
-            gis_points: response_body(gis_points),
-            gis_ww: response_body(gis_ww),
+            storms,
+            gis_cone: body(cone),
+            gis_track: body(track),
+            gis_points: body(points),
+            gis_ww: body(ww),
         })))
+    }
+
+    /// Quietly abandon only cycles that depend on metadata parsing.
+    pub fn abandon_cycle_quietly(&mut self) -> bool {
+        if matches!(
+            self.phase,
+            NhcFetchPhase::Phase1 | NhcFetchPhase::AwaitingMetadata
+        ) {
+            self.phase = NhcFetchPhase::Idle;
+            true
+        } else {
+            false
+        }
     }
 
     /// Continue phase 2 after the background parser completes phase 1.
@@ -1175,10 +1200,28 @@ impl NhcFetchState {
         gis_points_val: Option<Value>,
         gis_ww_val: Option<Value>,
     ) {
+        self.accept_metadata_with(
+            &mut PlyNet,
+            metas,
+            gis_cone_val,
+            gis_track_val,
+            gis_points_val,
+            gis_ww_val,
+        );
+    }
+
+    pub fn accept_metadata_with(
+        &mut self,
+        net: &mut impl NetPort,
+        metas: Vec<StormMeta>,
+        gis_cone_val: Option<Value>,
+        gis_track_val: Option<Value>,
+        gis_points_val: Option<Value>,
+        gis_ww_val: Option<Value>,
+    ) {
         if !matches!(self.phase, NhcFetchPhase::AwaitingMetadata) {
             return;
         }
-        use ply_engine::prelude::net;
 
         // Build phase-2 pending requests.
         let mut pending: Vec<PendingRequest> = Vec::new();
@@ -1195,7 +1238,7 @@ impl NhcFetchState {
             if !arrived {
                 // Refresh the request registration in case Ply evicted it
                 // while phase-1 metadata was being parsed off-thread.
-                fire_gis_layer(layer);
+                fire_gis_layer(net, layer);
                 let net_id = format!("{NET_ID_GIS_PREFIX}{layer}");
                 pending.push(PendingRequest {
                     net_id,
@@ -1208,7 +1251,7 @@ impl NhcFetchState {
             // Text products.
             for (title, url) in text_product_urls(meta) {
                 let net_id = format!("nhc-text-{}-{title}", meta.id);
-                net::get(&net_id, &url, |c| c.header("User-Agent", "rustywx/0.3"));
+                net.get(&net_id, &url, &[("User-Agent", "rustywx/0.3")]);
                 pending.push(PendingRequest {
                     net_id,
                     kind: PendingKind::TextProduct {
@@ -1223,7 +1266,7 @@ impl NhcFetchState {
             let images = construct_image_products(meta);
             for (i, img) in images.iter().enumerate() {
                 let net_id = format!("nhc-img-{}-{i}", meta.id);
-                net::get(&net_id, &img.url, |c| c);
+                net.get(&net_id, &img.url, &[]);
                 pending.push(PendingRequest {
                     net_id,
                     kind: PendingKind::Image {
@@ -1242,7 +1285,7 @@ impl NhcFetchState {
             // Earliest arrival (per storm).
             if !meta.earliest_arrival_kmz.is_empty() {
                 let net_id = "nhc-kmz-earliest".to_string();
-                net::get(&net_id, &meta.earliest_arrival_kmz, |c| c);
+                net.get(&net_id, &meta.earliest_arrival_kmz, &[]);
                 pending.push(PendingRequest {
                     net_id,
                     kind: PendingKind::KmzEarliestArrival,
@@ -1250,7 +1293,7 @@ impl NhcFetchState {
             }
             if !meta.most_likely_arrival_kmz.is_empty() {
                 let net_id = "nhc-kmz-mostlikely".to_string();
-                net::get(&net_id, &meta.most_likely_arrival_kmz, |c| c);
+                net.get(&net_id, &meta.most_likely_arrival_kmz, &[]);
                 pending.push(PendingRequest {
                     net_id,
                     kind: PendingKind::KmzMostLikelyArrival,
@@ -1273,7 +1316,7 @@ impl NhcFetchState {
 
             if let Some(url) = kmz_url {
                 let net_id = format!("nhc-kmz-windprob-{threshold_kt}");
-                net::get(&net_id, url, |c| c);
+                net.get(&net_id, url, &[]);
                 pending.push(PendingRequest {
                     net_id,
                     kind: PendingKind::KmzWindProb { threshold_kt },
@@ -1316,6 +1359,7 @@ impl NhcFetchState {
     #[allow(clippy::too_many_arguments)]
     fn poll_phase2(
         &mut self,
+        net: &mut impl NetPort,
         _metas: Vec<StormMeta>,
         mut pending: Vec<PendingRequest>,
         mut results: NhcBundle,
@@ -1324,18 +1368,16 @@ impl NhcFetchState {
         mut gis_points: Option<Value>,
         mut gis_ww: Option<Value>,
     ) {
-        use ply_engine::prelude::net;
-
         // Poll all pending requests.
         let mut still_pending = Vec::new();
         for req in pending.drain(..) {
-            let resp = net::request(&req.net_id).and_then(|r| r.response());
+            let resp = net.poll(&req.net_id);
             match resp {
-                None => {
+                NetPoll::Pending | NetPoll::Missing => {
                     // Still pending.
                     still_pending.push(req);
                 }
-                Some(Ok(r)) => {
+                NetPoll::Done(Ok(r)) => {
                     // Completed — process based on kind.
                     match req.kind {
                         PendingKind::TextProduct {
@@ -1343,7 +1385,11 @@ impl NhcFetchState {
                             title,
                             url,
                         } => {
-                            let product = parse_text_product(&title, &url, r.text());
+                            let product = parse_text_product(
+                                &title,
+                                &url,
+                                String::from_utf8_lossy(&r).as_ref(),
+                            );
                             if let Some(entry) = results
                                 .text_products
                                 .iter_mut()
@@ -1355,7 +1401,7 @@ impl NhcFetchState {
                             }
                         }
                         PendingKind::Image { storm_id, index } => {
-                            let bytes = r.bytes().to_vec();
+                            let bytes = r.clone();
                             if !bytes.is_empty()
                                 && let Some(entry) = results
                                     .image_products
@@ -1367,7 +1413,7 @@ impl NhcFetchState {
                             }
                         }
                         PendingKind::KmzWindProb { threshold_kt } => {
-                            match extract_kml_from_kmz(r.bytes()) {
+                            match extract_kml_from_kmz(&r) {
                                 Ok(kml) => {
                                     let contours = parse_wind_prob_kml(&kml, threshold_kt);
                                     match threshold_kt {
@@ -1382,7 +1428,7 @@ impl NhcFetchState {
                                 }
                             }
                         }
-                        PendingKind::KmzEarliestArrival => match extract_kml_from_kmz(r.bytes()) {
+                        PendingKind::KmzEarliestArrival => match extract_kml_from_kmz(&r) {
                             Ok(kml) => {
                                 results.earliest_arrival = parse_arrival_kml(&kml);
                             }
@@ -1390,18 +1436,16 @@ impl NhcFetchState {
                                 eprintln!("nhc: earliest arrival KMZ error: {e:#}");
                             }
                         },
-                        PendingKind::KmzMostLikelyArrival => {
-                            match extract_kml_from_kmz(r.bytes()) {
-                                Ok(kml) => {
-                                    results.most_likely_arrival = parse_arrival_kml(&kml);
-                                }
-                                Err(e) => {
-                                    eprintln!("nhc: most likely arrival KMZ error: {e:#}");
-                                }
+                        PendingKind::KmzMostLikelyArrival => match extract_kml_from_kmz(&r) {
+                            Ok(kml) => {
+                                results.most_likely_arrival = parse_arrival_kml(&kml);
                             }
-                        }
+                            Err(e) => {
+                                eprintln!("nhc: most likely arrival KMZ error: {e:#}");
+                            }
+                        },
                         PendingKind::GisLayer { layer } => {
-                            let parsed = parse_gis_layer(r.text()).ok();
+                            let parsed = parse_gis_layer(String::from_utf8_lossy(&r).as_ref()).ok();
                             match layer {
                                 7 => gis_cone = parsed,
                                 6 => gis_track = parsed,
@@ -1412,7 +1456,7 @@ impl NhcFetchState {
                         }
                     }
                 }
-                Some(Err(e)) => {
+                NetPoll::Done(Err(e)) => {
                     // 404s are expected — not all products exist for every storm
                     // (e.g. Key Messages and Peak Surge are only for certain storms,
                     // Rainfall/WPC QPF is only for storms near the US coast).
@@ -2224,5 +2268,60 @@ mod tests {
     #[test]
     fn unmatched_bin_does_not_attach_watches_by_name() {
         assert!(unmatched_bin_storm().watches_warnings.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+    use crate::net_port::FakeNet;
+
+    fn metadata(state: &mut NhcFetchState, net: &mut FakeNet) {
+        state.start_with(net);
+        net.respond(NET_ID_CURRENT_STORMS, NetPoll::Done(Ok(b"{}".to_vec())));
+        assert!(matches!(
+            state.poll_with(net),
+            Some(Ok(NhcPoll::Metadata(_)))
+        ));
+    }
+
+    #[test]
+    fn abandon_phase_one_and_awaiting_metadata_quietly() {
+        let mut net = FakeNet::default();
+        let mut state = NhcFetchState::new();
+        state.start_with(&mut net);
+        assert_eq!(net.fired.len(), 5);
+        assert!(state.poll_with(&mut net).is_none());
+        assert!(state.abandon_cycle_quietly());
+        for id in phase_one_net_ids() {
+            net.cancel(&id);
+        }
+        assert!(!state.is_fetching());
+        assert!(state.poll_with(&mut net).is_none());
+        assert_eq!(net.cancelled.len(), 5);
+        metadata(&mut state, &mut net);
+        assert!(state.abandon_cycle_quietly());
+        assert!(state.poll_with(&mut net).is_none());
+        assert!(!state.abandon_cycle_quietly());
+    }
+
+    #[test]
+    fn phase_two_survives_terminal_abandon_and_completes() {
+        let mut net = FakeNet::default();
+        let mut state = NhcFetchState::new();
+        metadata(&mut state, &mut net);
+        state.accept_metadata_with(&mut net, vec![], None, None, None, None);
+        assert!(state.is_fetching());
+        assert!(!state.abandon_cycle_quietly());
+        assert!(state.poll_with(&mut net).is_none());
+        for id in phase_one_net_ids().iter().skip(1) {
+            net.respond(id, NetPoll::Done(Ok(br#"{"features":[]}"#.to_vec())));
+        }
+        assert!(state.poll_with(&mut net).is_none());
+        assert!(!state.abandon_cycle_quietly());
+        assert!(matches!(
+            state.poll_with(&mut net),
+            Some(Ok(NhcPoll::Complete(_)))
+        ));
     }
 }

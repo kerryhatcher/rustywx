@@ -108,58 +108,7 @@ fn is_not_found(error: &str) -> bool {
     error == "http status: 404"
 }
 
-/// Result of polling one request id.
-pub enum NetPoll {
-    Pending,
-    Done(Result<Vec<u8>, String>),
-    /// No such id: Ply evicted it or it was never fired.
-    Missing,
-}
-
-/// Transport boundary for a-deck downloads. `PlyNet` implements it today; the
-/// planned app-owned HTTP module replaces it later. Contract: after `cancel`,
-/// the id is free and a new `get` with it starts a fresh request.
-pub trait NetPort {
-    fn get(&mut self, id: &str, url: &str);
-    fn poll(&mut self, id: &str) -> NetPoll;
-    fn cancel(&mut self, id: &str);
-}
-
-/// `NetPort` over Ply 1.1 `net`. The only Ply-specific code in the feature.
-pub struct PlyNet;
-
-impl NetPort for PlyNet {
-    fn get(&mut self, id: &str, url: &str) {
-        use ply_engine::prelude::net;
-        // The scheduler only fires from Idle, so any entry still under this id
-        // is stale; free it, or Ply would silently ignore this `get`.
-        if let Some(req) = net::request(id) {
-            req.cancel();
-        }
-        net::get(id, url, |c| c.header("User-Agent", "rustywx/0.3"));
-    }
-
-    fn poll(&mut self, id: &str) -> NetPoll {
-        use ply_engine::prelude::net;
-        match net::request(id) {
-            None => NetPoll::Missing,
-            Some(req) => match req.response() {
-                None => NetPoll::Pending,
-                Some(Ok(resp)) => NetPoll::Done(Ok(resp.bytes().to_vec())),
-                Some(Err(e)) => NetPoll::Done(Err(e)),
-            },
-        }
-    }
-
-    /// Removes Ply's entry and frees the id. A hung ureq thread keeps running
-    /// until the socket dies, but its result goes to a dropped channel.
-    fn cancel(&mut self, id: &str) {
-        use ply_engine::prelude::net;
-        if let Some(req) = net::request(id) {
-            req.cancel();
-        }
-    }
-}
+pub use crate::net_port::{NetPoll, NetPort, PlyNet};
 
 /// Monotonic time source for every timing decision this scheduler makes
 /// (review S6): the attempt deadline, backoff/`next_due` scheduling, and the
@@ -407,7 +356,7 @@ impl AdeckFetcher {
                 Phase::Idle
                     if availability == ParseAvailability::Accepting && now >= slot.next_due =>
                 {
-                    net.get(&slot.net_id, &slot.url);
+                    net.get(&slot.net_id, &slot.url, &[("User-Agent", "rustywx/0.3")]);
                     slot.phase = Phase::InFlight { started_at: now };
                 }
                 Phase::InFlight { started_at } => {
@@ -655,49 +604,9 @@ pub fn apply_parse_result(
 mod tests {
     use super::*;
     use std::cell::Cell;
-    use std::collections::{HashMap, HashSet};
     use std::rc::Rc;
 
-    /// Scripted stand-in for Ply net with its real id semantics.
-    #[derive(Default)]
-    struct FakeNet {
-        /// Ids with an entry (pending or finished, not yet cancelled).
-        live: HashSet<String>,
-        fired: Vec<(String, String)>,
-        /// `get` calls Ply would have silently ignored. Must stay empty.
-        ignored: Vec<String>,
-        responses: HashMap<String, NetPoll>,
-        cancelled: Vec<String>,
-    }
-
-    impl FakeNet {
-        fn evict(&mut self, id: &str) {
-            self.live.remove(id);
-        }
-        fn respond(&mut self, id: &str, poll: NetPoll) {
-            self.responses.insert(id.to_owned(), poll);
-        }
-    }
-
-    impl NetPort for FakeNet {
-        fn get(&mut self, id: &str, url: &str) {
-            if !self.live.insert(id.to_owned()) {
-                self.ignored.push(id.to_owned());
-                return;
-            }
-            self.fired.push((id.to_owned(), url.to_owned()));
-        }
-        fn poll(&mut self, id: &str) -> NetPoll {
-            if !self.live.contains(id) {
-                return NetPoll::Missing;
-            }
-            self.responses.remove(id).unwrap_or(NetPoll::Pending)
-        }
-        fn cancel(&mut self, id: &str) {
-            self.live.remove(id);
-            self.cancelled.push(id.to_owned());
-        }
-    }
+    use crate::net_port::FakeNet;
 
     /// Fake monotonic clock (review S6): shares one `Instant` cell with the
     /// test via `Rc`, so the test can advance it directly to make elapsed
