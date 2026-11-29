@@ -499,6 +499,19 @@ fn draw_radar_sweep(pan_km: (f32, f32), zoom: f32, angle_deg: f32, fade: f32) {
     }
 }
 
+/// Checked-state marker for toolbar toggles: a fixed 12px slot so the button
+/// width does not shift when the symbol-font glyph appears.
+fn toolbar_check_mark(ui: &mut Ui<'_, ChartWidget>) {
+    ui.element()
+        .width(fixed!(12.0))
+        .height(fit!())
+        .children(|ui| {
+            ui.text(nf::CHECK, |t| {
+                t.font_size(10).font(&SYMBOL_FONT).color(0xE8E0DC)
+            });
+        });
+}
+
 /// Linearly blend two hex colours (i32/u32) by factor t in [0,1].
 fn blend_hex(a: i32, b: i32, t: f32) -> i32 {
     let ar = ((a >> 16) & 0xff) as f32;
@@ -1952,7 +1965,16 @@ async fn main() {
                 // Height fits content so the bar can grow to multiple rows at
                 // narrow widths (layout.wrap) instead of squeezing controls to
                 // slivers / spilling text. Wide desktop stays a single row.
-                glass_panel::glass(ui.element().id("controls-bar").width(grow!()).height(fit!()))
+                // Width is pinned to the logical screen width: with grow!() the
+                // bar inherits the root's min content width (the unwrapped row
+                // width), so the declared wrap never triggers and trailing
+                // toggles (Location) fall off-screen.
+                glass_panel::glass(
+                    ui.element()
+                        .id("controls-bar")
+                        .width(fixed!(screen_width()))
+                        .height(fit!()),
+                )
                     .layout(|layout| {
                         layout
                             .direction(LeftToRight)
@@ -2058,7 +2080,7 @@ async fn main() {
                             .children(|ui| {
                                 ui.text(forecast_label, |text| text.font_size(12).color(0xE8E0DC));
                                     if forecast_active {
-                                        ui.text(nf::CHECK, |t| t.font_size(10).font(&SYMBOL_FONT).color(0xE8E0DC));
+                                        toolbar_check_mark(ui);
                                     }
                             });
 
@@ -2102,7 +2124,7 @@ async fn main() {
                                         text.font_size(12).color(0xE8E0DC)
                                     });
                                     if state.show_radar_data {
-                                        ui.text(nf::CHECK, |t| t.font_size(10).font(&SYMBOL_FONT).color(0xE8E0DC));
+                                        toolbar_check_mark(ui);
                                     }
                                 });
 
@@ -2147,7 +2169,7 @@ async fn main() {
                                         text.font_size(12).color(0xE8E0DC)
                                     });
                                     if state.show_nhc_data {
-                                        ui.text(nf::CHECK, |t| t.font_size(10).font(&SYMBOL_FONT).color(0xE8E0DC));
+                                        toolbar_check_mark(ui);
                                     }
                                 });
 
@@ -2172,7 +2194,7 @@ async fn main() {
                                         text.font_size(12).color(0xE8E0DC)
                                     });
                                     if borders_active {
-                                        ui.text(nf::CHECK, |t| t.font_size(10).font(&SYMBOL_FONT).color(0xE8E0DC));
+                                        toolbar_check_mark(ui);
                                     }
                                 });
 
@@ -2224,7 +2246,7 @@ async fn main() {
                                         |text| text.font_size(12).color(0xE8E0DC),
                                     );
                                     if state.show_watches {
-                                        ui.text(nf::CHECK, |t| t.font_size(10).font(&SYMBOL_FONT).color(0xE8E0DC));
+                                        toolbar_check_mark(ui);
                                     }
                                 });
 
@@ -2257,7 +2279,7 @@ async fn main() {
                                         |text| text.font_size(12).color(0xE8E0DC),
                                     );
                                     if state.show_warnings {
-                                        ui.text(nf::CHECK, |t| t.font_size(10).font(&SYMBOL_FONT).color(0xE8E0DC));
+                                        toolbar_check_mark(ui);
                                     }
                                 });
 
@@ -2286,7 +2308,7 @@ async fn main() {
                                 .children(|ui| {
                                     ui.text(loc_label, |text| text.font_size(12).color(0xE8E0DC));
                                     if state.show_location {
-                                        ui.text(nf::CHECK, |t| t.font_size(10).font(&SYMBOL_FONT).color(0xE8E0DC));
+                                        toolbar_check_mark(ui);
                                     }
                                 });
                         }
