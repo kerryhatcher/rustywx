@@ -254,12 +254,11 @@ jobs:
 
   # ── Workflow security lint (zizmor, advisory) ───────────────
   # The pinned scan runs offline without a GitHub token; setup may use the network.
-  # Advisory for now (continue-on-error); see docs/ci-security.md.
+  # Findings are advisory; scan errors still fail the job. See docs/ci-security.md.
   # Run through uvx so no new action is needed under the selected-actions policy.
   zizmor:
     name: zizmor
     runs-on: ubuntu-latest
-    continue-on-error: true
     permissions:
       contents: read
     steps:
@@ -267,4 +266,16 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6
-      - run: uvx zizmor==1.32.0 --offline --min-severity medium --format plain .
+      - name: Scan workflows
+        run: |
+          scan_exit=0
+          uvx zizmor==1.32.0 --offline --min-severity medium --format plain . || scan_exit=$?
+          case "$scan_exit" in
+            0) ;;
+            11|12|13|14)
+              echo "::warning::zizmor reported advisory findings; see the scan log."
+              echo "### zizmor advisory findings" >> "$GITHUB_STEP_SUMMARY"
+              echo "Findings were reported; see the scan log for details." >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            *) exit "$scan_exit" ;;
+          esac

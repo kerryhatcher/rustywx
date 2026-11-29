@@ -17,7 +17,7 @@ The `zizmor` job in `ci.yml` scans the tree with a pinned release. The scan runs
 uvx zizmor==1.32.0 --offline --min-severity medium --format plain .
 ```
 
-- Advisory only: the job has `continue-on-error: true`. Required-check settings are managed separately.
+- Advisory only: the scan step accepts zizmor finding exit codes (11–14), emits a warning and adds a job summary; the full findings remain in the log. Checkout, setup, installation and scan errors still fail the job. Required-check settings are managed separately.
 - No ignore file exists. The command filters out findings below medium severity; the default persona also filters by confidence. Use `--persona auditor` and adjust the severity filter to inspect more findings.
 - The configured scan reports six findings in `release-please.yml`: 3 × `artipacked`, 2 × `excessive-permissions`, and `cache-poisoning`. #41 owns release workflow changes.
-- Make the job blocking after #41 lands and the scan is clean: remove `continue-on-error`.
+- Make the job blocking after #41 lands and the scan is clean: remove the scan step's exit-code handling and run the command directly.
