@@ -34,6 +34,10 @@ test:
 test-doc:
     cargo test --doc
 
+# Offline release-evidence stage (#47): SHA256SUMS + evidence.json tests
+release-evidence-test:
+    python3 -I -m unittest discover -s scripts/tests -p 'test_release_evidence.py'
+
 # ── Security ────────────────────────────────────────────────────
 audit:
     # RUSTSEC-2026-0192: ttf-parser 0.21.1 unmaintained, transitive via

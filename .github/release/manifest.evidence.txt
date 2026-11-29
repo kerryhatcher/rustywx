@@ -1,0 +1,27 @@
+# Exact payload set for the offline release-evidence stage (#47).
+# Row format: "<build job> <file> [sbom-of=<file>]". @VERSION@ is replaced by
+# the release version. No globs: a missing or extra file fails the stage.
+#
+# 16 payloads (10 assets + 6 SBOMs). SHA256SUMS lists these 16 plus
+# evidence.json (17 files). The internal SHA256SUMS.subjects list adds
+# SHA256SUMS itself (18 subjects). No digest is circular: evidence.json holds
+# neither its own digest nor the digest of SHA256SUMS.
+#
+# An sbom-of= column names the one subject file the SBOM describes. The SBOM
+# must be in the same build job as its subject.
+build-linux-x86_64 rustywx-@VERSION@-x86_64-unknown-linux-gnu.tar.gz
+build-linux-x86_64 rustywx-@VERSION@-x86_64.AppImage
+build-linux-x86_64 rustywx-@VERSION@-x86_64.AppImage.zsync
+build-linux-x86_64 rustywx-@VERSION@-x86_64.AppImage.sha256
+build-linux-x86_64 rustywx-@VERSION@-x86_64-unknown-linux-gnu.cdx.json sbom-of=rustywx-@VERSION@-x86_64-unknown-linux-gnu.tar.gz
+build-linux-x86_64 rustywx-@VERSION@-x86_64.AppImage.cdx.json sbom-of=rustywx-@VERSION@-x86_64.AppImage
+build-linux-aarch64 rustywx-@VERSION@-aarch64-unknown-linux-gnu.tar.gz
+build-linux-aarch64 rustywx-@VERSION@-aarch64.AppImage
+build-linux-aarch64 rustywx-@VERSION@-aarch64.AppImage.zsync
+build-linux-aarch64 rustywx-@VERSION@-aarch64.AppImage.sha256
+build-linux-aarch64 rustywx-@VERSION@-aarch64-unknown-linux-gnu.cdx.json sbom-of=rustywx-@VERSION@-aarch64-unknown-linux-gnu.tar.gz
+build-linux-aarch64 rustywx-@VERSION@-aarch64.AppImage.cdx.json sbom-of=rustywx-@VERSION@-aarch64.AppImage
+build-macos-aarch64 rustywx-@VERSION@-aarch64-apple-darwin.tar.gz
+build-macos-aarch64 rustywx-@VERSION@-aarch64-apple-darwin.cdx.json sbom-of=rustywx-@VERSION@-aarch64-apple-darwin.tar.gz
+build-windows-x86_64 rustywx-@VERSION@-x86_64-pc-windows-msvc.zip
+build-windows-x86_64 rustywx-@VERSION@-x86_64-pc-windows-msvc.cdx.json sbom-of=rustywx-@VERSION@-x86_64-pc-windows-msvc.zip
