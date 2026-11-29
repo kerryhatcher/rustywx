@@ -67,8 +67,8 @@ const PARSE_RESTART_MIN_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Deterministic supervisor; call `on_disconnected` only after draining.
 pub struct ParseSupervisor {
-    pub health: ParseWorkerHealth,
-    pub restarts: u32,
+    health: ParseWorkerHealth,
+    restarts: u32,
     last_restart_at: Option<Instant>,
     episode_open: bool,
 }
@@ -681,26 +681,77 @@ mod tests {
         }
     }
 
+    fn test_workers(
+        runtime: &tokio::runtime::Runtime,
+        parse_fn: ParseFn,
+        sink: impl Write + Send + 'static,
+    ) -> BackgroundWorkers {
+        BackgroundWorkers::with_parse_fn(
+            runtime.handle(),
+            parse_fn,
+            Arc::new(Mutex::new(Box::new(sink))),
+        )
+    }
+
+    fn receive(
+        runtime: &tokio::runtime::Runtime,
+        workers: &mut BackgroundWorkers,
+    ) -> Option<ParseResult> {
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), workers.parse_rx.recv())
+                .await
+                .expect("worker timed out")
+        })
+    }
+
+    fn assert_request(request: ParseRequest, generation: u64, submitted_at: Instant) {
+        assert_eq!(request.generation, generation);
+        assert_eq!(request.submitted_at, submitted_at);
+        assert!(matches!(request.payload, ParsePayload::Alerts(body) if body == "body"));
+    }
+
     #[test]
     fn parse_admission_distinguishes_full_and_closed_and_returns_request() {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
+            .enable_time()
             .build()
             .unwrap();
-        let mut workers = BackgroundWorkers::new(runtime.handle());
-        let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
-        workers.parse_tx = tx;
-        for n in 0..QUEUE_CAPACITY {
-            assert!(workers.try_submit_parse(request(n as u64)).is_ok());
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        let parse_fn: ParseFn = Arc::new(move |_| {
+            if let Ok(tx) = entered_tx.try_send(()) {
+                let _ = tx;
+                let _ = release_rx.lock().unwrap().recv();
+            }
+            Ok(ParsedData::Alerts(Vec::new()))
+        });
+        let mut workers = test_workers(&runtime, parse_fn, std::io::sink());
+        workers.try_submit_parse(request(0)).ok().unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        for n in 1..=QUEUE_CAPACITY {
+            workers.try_submit_parse(request(n as u64)).ok().unwrap();
         }
-        assert!(
-            matches!(workers.try_submit_parse(request(42)), Err(ParseSubmitError::Full(r)) if r.generation == 42)
-        );
-        drop(rx);
-        assert!(!workers.parse_queue_has_capacity());
-        assert!(
-            matches!(workers.try_submit_parse(request(43)), Err(ParseSubmitError::Closed(r)) if r.generation == 43)
-        );
+        let rejected = request(42);
+        let submitted_at = rejected.submitted_at;
+        match workers.try_submit_parse(rejected) {
+            Err(ParseSubmitError::Full(r)) => assert_request(r, 42, submitted_at),
+            _ => panic!("expected full"),
+        }
+        drop(release_tx);
+        for generation in 0..=QUEUE_CAPACITY {
+            let result = receive(&runtime, &mut workers).unwrap();
+            assert_eq!(result.generation, generation as u64);
+            assert!(result.result.is_ok());
+        }
+        workers.kill_parse_worker_for_test();
+        let rejected = request(43);
+        let submitted_at = rejected.submitted_at;
+        match workers.try_submit_parse(rejected) {
+            Err(ParseSubmitError::Closed(r)) => assert_request(r, 43, submitted_at),
+            _ => panic!("expected closed"),
+        }
     }
 
     #[test]
@@ -729,7 +780,7 @@ mod tests {
     }
 
     #[test]
-    fn telemetry_ignores_write_failure() {
+    fn parse_worker_survives_failing_telemetry() {
         struct Broken;
         impl Write for Broken {
             fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
@@ -739,7 +790,70 @@ mod tests {
                 Ok(())
             }
         }
-        log_background(&mut Broken, "parse", 1, Duration::ZERO, None);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_time()
+            .build()
+            .unwrap();
+        let parse_fn: ParseFn = Arc::new(|_| Ok(ParsedData::Alerts(Vec::new())));
+        let mut workers = test_workers(&runtime, parse_fn, Broken);
+        for generation in 0..2 {
+            workers.try_submit_parse(request(generation)).ok().unwrap();
+            let result = receive(&runtime, &mut workers).unwrap();
+            assert_eq!(result.generation, generation);
+            assert!(result.result.is_ok());
+        }
+    }
+
+    #[test]
+    fn panicking_telemetry_delivers_result_before_disconnect_and_replacement_works() {
+        struct PanicOnce(bool);
+        impl Write for PanicOnce {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.0 {
+                    self.0 = false;
+                    panic!("sink panic");
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_time()
+            .build()
+            .unwrap();
+        let parse_fn: ParseFn = Arc::new(parse);
+        let mut workers = test_workers(&runtime, parse_fn, PanicOnce(true));
+        let valid_request = |generation| ParseRequest {
+            generation,
+            payload: ParsePayload::Alerts(r#"{"type":"FeatureCollection","features":[]}"#.into()),
+            submitted_at: Instant::now(),
+        };
+        workers.try_submit_parse(valid_request(7)).ok().unwrap();
+        let result = receive(&runtime, &mut workers).unwrap();
+        assert_eq!(result.generation, 7);
+        assert!(result.result.is_ok());
+        assert!(receive(&runtime, &mut workers).is_none());
+        assert!(
+            runtime
+                .block_on(&mut workers.parse_join)
+                .unwrap_err()
+                .is_panic()
+        );
+        let mut supervisor = ParseSupervisor::default();
+        let now = Instant::now();
+        assert!(supervisor.on_disconnected(now).is_some());
+        assert_eq!(
+            supervisor.try_restart(&mut workers, now),
+            RecoveryAction::Restarted
+        );
+        workers.try_submit_parse(valid_request(8)).ok().unwrap();
+        let result = receive(&runtime, &mut workers).unwrap();
+        assert_eq!(result.generation, 8);
+        assert!(result.result.is_ok());
     }
 
     #[test]
