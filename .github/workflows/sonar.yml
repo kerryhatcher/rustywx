@@ -7,8 +7,8 @@ on:
     branches: [main]
   workflow_dispatch:
 
-# Least privilege: jobs read the repository only. A job that needs more
-# must declare it at job level.
+# Default token access is read-only. Jobs needing additional permissions
+# declare them at job level.
 permissions:
   contents: read
 

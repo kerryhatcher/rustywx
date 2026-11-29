@@ -7,8 +7,8 @@ on:
     branches: [main]
   workflow_dispatch:
 
-# Least privilege: jobs read the repository only. A job that needs more
-# must declare it at job level.
+# Default token access is read-only. Jobs needing additional permissions
+# declare them at job level.
 permissions:
   contents: read
 
@@ -141,6 +141,7 @@ jobs:
       - uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e  # v3.0.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_ENABLE_COMMENTS: "false"
 
   # ── Vulnerability scanning (trivy) ─────────────────────────
   trivy:
@@ -252,8 +253,8 @@ jobs:
           if-no-files-found: warn
 
   # ── Workflow security lint (zizmor, advisory) ───────────────
-  # Pinned release, offline: no network, no GitHub token. Advisory for now
-  # (continue-on-error); see .github/zizmor.yml and docs/ci-security.md.
+  # The pinned scan runs offline without a GitHub token; setup may use the network.
+  # Advisory for now (continue-on-error); see docs/ci-security.md.
   # Run through uvx so no new action is needed under the selected-actions policy.
   zizmor:
     name: zizmor
