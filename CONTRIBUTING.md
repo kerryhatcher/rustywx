@@ -7,8 +7,8 @@ how to extend it. For what the app *does* from a user's perspective, see
 
 ## Prerequisites
 
-- Rust with **edition 2024** support (rustc 1.85+; this project was built
-  and tested against 1.94).
+- Stable Rust for development. The minimum supported Rust version (MSRV) is
+  **1.88.0**, declared in the workspace manifest and checked in CI.
 - Network access for the live-network test and for actually running the app
   — no credentials needed, the NEXRAD archive bucket is public.
 
@@ -16,22 +16,26 @@ how to extend it. For what the app *does* from a user's perspective, see
 
 ```
 cd app
-cargo build                    # debug build
-cargo run --release            # run the app; release mode matters, see below
-just run                       # alias for `cargo run --release`
+cargo build --locked                    # debug build
+cargo run --locked --release            # run the app; release mode matters, see below
+just run                       # alias for `cargo run --locked --release`
 ```
 
 Debug builds are fine for `cargo check`/`cargo test`, but running the actual
 app in debug mode makes rasterizing a sweep (see [`src/scope.rs`](app/src/scope.rs))
 noticeably slow. Always use `--release` when running the app interactively.
 
+Dependency updates must keep the MSRV CI jobs green. Raising the MSRV is a
+deliberate, reviewed change. Use the committed lockfile for builds and tests;
+run `just msrv` with the baseline toolchain installed to test it locally.
+
 ## Testing
 
 ```
 cd app
-cargo test                                         # unit tests — no network required
-cargo test --test network -- --ignored             # live NEXRAD fetch/decode
-cargo test --test borders_network -- --ignored     # live TIGERweb state-border fetch
+cargo test --locked                                         # unit tests — no network required
+cargo test --locked --test network -- --ignored             # live NEXRAD fetch/decode
+cargo test --locked --test borders_network -- --ignored     # live TIGERweb state-border fetch
 ```
 
 The unit test suite (`src/*.rs`, inline `#[cfg(test)]` modules) covers
@@ -49,12 +53,10 @@ bumping the `nexrad-data`/`nexrad-model` dependency versions.
 ```
 cd app
 cargo fmt
-cargo clippy
+cargo clippy --locked
 ```
 
-Run both before committing. There's no CI enforcing this yet, so it's on the
-honor system — `cargo fmt` in particular should be run right before a commit
-(see the `style: cargo fmt` commit in the project history for the pattern).
+Run both before committing; CI enforces formatting and clippy.
 
 ## Architecture
 

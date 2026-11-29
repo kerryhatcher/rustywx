@@ -12,6 +12,59 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  # The manifest is the source of truth for the minimum toolchain.
+  msrv-version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+      - id: version
+        shell: bash
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "rustywx") | .rust_version | select(. != null and . != "")')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  # Release Please bumps app/Cargo.toml and, via extra-files, the root
+  # Cargo.lock. Fail early if they ever drift (e.g. a stale release PR).
+  release-lock:
+    name: release lock consistency
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9  # v1
+        with:
+          toolchain: stable
+      - run: scripts/check-release-lock.sh
+
+  msrv:
+    name: msrv ${{ matrix.target }}
+    needs: msrv-version
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-22.04, target: x86_64-unknown-linux-gnu, test: true }
+          - { runner: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
+          - { runner: macos-15, target: aarch64-apple-darwin }
+          - { runner: windows-latest, target: x86_64-pc-windows-msvc }
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9  # v1
+        with:
+          toolchain: ${{ needs.msrv-version.outputs.version }}
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae  # v2
+        with:
+          key: msrv-${{ matrix.target }}
+      - run: cargo check --locked --all-targets --all-features --target ${{ matrix.target }}
+      - if: matrix.test == true
+        run: cargo test --locked --release --all-features --target ${{ matrix.target }}
+      - run: git diff --exit-code
+
   # ── Formatting ───────────────────────────────────────────────
   fmt:
     name: cargo fmt
@@ -35,7 +88,7 @@ jobs:
           toolchain: stable
           components: clippy
       - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae  # v2
-      - run: cargo clippy --all-targets --all-features -- -D warnings
+      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
   # ── Compilation check ───────────────────────────────────────
   check:
@@ -47,7 +100,7 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae  # v2
-      - run: cargo check --all-targets --all-features
+      - run: cargo check --locked --all-targets --all-features
 
   # ── Unit + integration tests ────────────────────────────────
   test:
@@ -59,7 +112,8 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae  # v2
-      - run: cargo test --all-features
+      - run: cargo test --locked --all-features
+      - run: git diff --exit-code
 
   # ── Documentation tests ─────────────────────────────────────
   doc-test:
@@ -71,7 +125,7 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae  # v2
-      - run: cargo test --doc
+      - run: cargo test --locked --doc
 
   # ── Security audit (cargo-audit) ────────────────────────────
   audit:
@@ -175,7 +229,8 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae  # v2
-      - run: cargo build --release
+      - run: cargo build --locked --release
+      - run: git diff --exit-code
 
   # ── Native Wayland runtime smoke test ────────────────────────
   wayland-smoke:

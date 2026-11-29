@@ -91,7 +91,7 @@ For Linux, macOS, or other architectures, build from source below.
 
 ### From source
 
-Requires a stable Rust toolchain (edition 2024, **Rust 1.88+**).
+Requires a stable Rust toolchain (edition 2024, **Rust 1.88.0+**).
 
 ```bash
 git clone https://github.com/kerryhatcher/rustywx
@@ -128,8 +128,8 @@ directory. For the downloaded Windows ZIP, run the extracted executable.
 Developing on rustywx? Run the tests from the repo:
 
 ```bash
-cargo test                                  # unit tests, no network
-cargo test --test network -- --ignored      # live end-to-end fetch/decode
+cargo test --locked                                  # unit tests, no network
+cargo test --locked --test network -- --ignored      # live end-to-end fetch/decode
 ```
 
 On launch, rustywx opens on your default site and begins polling. Switch
