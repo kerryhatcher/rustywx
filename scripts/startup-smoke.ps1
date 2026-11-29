@@ -46,9 +46,8 @@ $appdata = Join-Path $root 'appdata'
 New-Item -ItemType Directory -Force -Path $appdata | Out-Null
 $outFile = Join-Path $root 'stdout.log'
 $errFile = Join-Path $root 'stderr.log'
-$env:APPDATA = $appdata
-$env:LOCALAPPDATA = Join-Path $root 'localappdata'
-New-Item -ItemType Directory -Force -Path $env:LOCALAPPDATA | Out-Null
+$localappdata = Join-Path $root 'localappdata'
+New-Item -ItemType Directory -Force -Path $localappdata | Out-Null
 
 $psi = @{
   FilePath               = $Binary
@@ -58,7 +57,25 @@ $psi = @{
   NoNewWindow            = $true
 }
 if ($AppArgs.Count -gt 0) { $psi.ArgumentList = $AppArgs }
-$proc = Start-Process @psi
+# The child inherits the environment at launch, so the isolation only has to
+# hold while it starts. Restore the caller's values on every path, including a
+# failed launch, so a dot-sourced or in-process call never leaks them (an unset
+# variable is restored as unset).
+$savedAppData = $env:APPDATA
+$savedLocalAppData = $env:LOCALAPPDATA
+try {
+  $env:APPDATA = $appdata
+  $env:LOCALAPPDATA = $localappdata
+  $proc = Start-Process @psi
+}
+catch {
+  Remove-Item -Recurse -Force -LiteralPath $root -ErrorAction SilentlyContinue
+  throw
+}
+finally {
+  $env:APPDATA = $savedAppData
+  $env:LOCALAPPDATA = $savedLocalAppData
+}
 Write-Host "startup launch pid=$($proc.Id) deadline=${Deadline}s storage_root=$appdata"
 
 function Read-Err { if (Test-Path $errFile) { Get-Content -Raw -LiteralPath $errFile } else { '' } }
@@ -71,9 +88,12 @@ function Test-Phases {
 # Returns the diagnostic text when the stderr failure is a known terminal
 # graphics diagnostic, otherwise $null. Every panic message must match, and at
 # least one panic matches or (with no panics) the last non-empty line matches.
+# After the last panic only its own trailer (note:, backtrace) may follow; any
+# other later line is a separate failure and the advisory is withdrawn.
+$trailerRe = '^(note: |stack backtrace:|\s*\d+: |\s+at )'
 function Get-GraphicsDiagnostic {
   $lines = @((Read-Err) -split "`r?`n")
-  $good = @(); $unrelated = 0; $last = ''
+  $good = @(); $unrelated = 0; $last = ''; $late = $false
   for ($i = 0; $i -lt $lines.Count; $i++) {
     $l = $lines[$i]
     if ($l -match 'panicked(.*)$') {
@@ -81,9 +101,13 @@ function Get-GraphicsDiagnostic {
       if ($msg -match ':\s*$' -and ($i + 1) -lt $lines.Count) { $i++; $msg = $lines[$i] }
       $win = $AllowWindowsWglAdvisory -and ($loc -cmatch $winLocRe) -and ($msg -cmatch $winMsgRe)
       if ($win -or ($msg -cmatch $graphicsRe)) { $good += $msg } else { $unrelated++ }
-    } elseif ($l.Trim()) { $last = $l }
+      $late = $false
+    } elseif ($l.Trim()) {
+      $last = $l
+      if (($good.Count + $unrelated) -gt 0 -and $l -notmatch $trailerRe) { $late = $true }
+    }
   }
-  if ($unrelated -gt 0) { return $null }
+  if ($unrelated -gt 0 -or $late) { return $null }
   if ($good.Count -gt 0) { return $good[0] }
   if ($last -cmatch $graphicsRe) { return $last }
   return $null

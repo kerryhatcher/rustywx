@@ -161,7 +161,8 @@ has_phases() {
 }
 # Prints the diagnostic and returns 0 only when the stderr failure is a known
 # terminal graphics diagnostic: every panic message matches, and at least one
-# panic matches or (with no panics) the last non-empty line matches.
+# panic matches or (with no panics) the last non-empty line matches. Lines after
+# the last panic must be its own trailer (note:, backtrace), else it fails.
 graphics_diagnostic() {
   GFX_RE="$graphics_re" MAC_ON="$allow_macos_gl" MAC_LOC="$macos_loc_re" MAC_MSG="$macos_msg_re" WIN_ON="$allow_win_wgl" WIN_LOC="$win_loc_re" WIN_MSG="$win_msg_re" awk '
     /panicked/ {
@@ -170,11 +171,17 @@ graphics_diagnostic() {
       mac = (ENVIRON["MAC_ON"] == "1" && loc ~ ENVIRON["MAC_LOC"] && msg ~ ENVIRON["MAC_MSG"])
       win = (ENVIRON["WIN_ON"] == "1" && loc ~ ENVIRON["WIN_LOC"] && msg ~ ENVIRON["WIN_MSG"])
       if (mac || win || msg ~ ENVIRON["GFX_RE"]) { g++; if (diag == "") diag = msg } else u++
+      late = 0
       next
     }
-    NF { last = $0 }
+    NF {
+      last = $0
+      # After a panic only its own trailer (note:, backtrace) may follow; any
+      # other later line is a separate failure.
+      if (g + u > 0 && $0 !~ /^(note: |stack backtrace:|[[:space:]]*[0-9]+: |[[:space:]]+at )/) late = 1
+    }
     END {
-      if (u > 0) exit 1
+      if (u > 0 || late) exit 1
       if (g > 0) { print diag; exit 0 }
       if (last ~ ENVIRON["GFX_RE"]) { print last; exit 0 }
       exit 1
