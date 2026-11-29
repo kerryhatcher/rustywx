@@ -22,7 +22,8 @@ metadata.component is rustywx@VERSION with a bom-ref and a dependencies entry.
 Its metadata.tools contains the producing job's facts.jobs.<job>.sbom_tool
 (name + version), and its metadata.properties include rustywx:target (the
 target triple of the producing build job), rustywx:subject (the exact file
-the SBOM describes) and rustywx:subject-sha256 (that file's
+the SBOM describes), rustywx:source-sha and rustywx:cargo-lock-sha256
+(matching the checked evidence facts), and rustywx:subject-sha256 (that file's
 sha256). A swapped or mislabelled SBOM fails even when its own bytes are well
 formed.
 
@@ -205,8 +206,9 @@ def kind_of(name):
 
 
 # ── payload validation ─────────────────────────────────────────────────────
-def validate_payloads(rows, version, entries, jobs):
+def validate_payloads(rows, version, entries, facts):
     """Check names, types and contents of the 16 payloads in {name: path}."""
+    jobs = facts["jobs"]
     expected = {r["name"] for r in rows}
     missing = c_sorted(expected - set(entries))
     extra = c_sorted(set(entries) - expected)
@@ -227,7 +229,7 @@ def validate_payloads(rows, version, entries, jobs):
             want = f"{sha256_file(paths[app])}  {app}\n".encode("ascii")
             need(p.read_bytes() == want, f"{r['name']}: does not name and match {app} byte for byte")
         elif r["kind"] == "sbom":
-            check_sbom(p, r, version, jobs[r["job"]]["sbom_tool"], sha256_file(paths[r["sbom_of"]]))
+            check_sbom(p, r, version, jobs[r["job"]]["sbom_tool"], sha256_file(paths[r["sbom_of"]]), facts["source_sha"], facts["cargo_lock_sha256"])
     return paths
 
 
@@ -367,7 +369,7 @@ def check_cdx_dependencies(deps, refs, root_ref, name):
     need(root_ref in seen, f"{name}: dependencies has no entry for the root component")
 
 
-def check_sbom(path, row, version, sbom_tool, subject_sha):
+def check_sbom(path, row, version, sbom_tool, subject_sha, source_sha, lock_sha):
     """Structural checks of the contract below. NOT full CycloneDX schema validation:
     no official CycloneDX validator or JSON Schema is run here, so a pass does not
     claim the document conforms to the published schema."""
@@ -430,6 +432,8 @@ def check_sbom(path, row, version, sbom_tool, subject_sha):
     need(got.get("rustywx:subject") == row["sbom_of"], f"{name}: SBOM describes {got.get('rustywx:subject')!r}, not {row['sbom_of']}")
     need(got.get("rustywx:subject-sha256") == subject_sha,
          f"{name}: SBOM subject digest {got.get('rustywx:subject-sha256')!r} is not the sha256 of {row['sbom_of']}")
+    need(got.get("rustywx:source-sha") == source_sha, f"{name}: SBOM source SHA does not match evidence")
+    need(got.get("rustywx:cargo-lock-sha256") == lock_sha, f"{name}: SBOM Cargo.lock SHA-256 does not match evidence")
     comps = doc.get("components")
     need(isinstance(comps, list) and comps, f"{name}: no components")
     for i, c in enumerate(comps):
@@ -555,7 +559,7 @@ def cmd_build(a):
     rows = load_manifest(a.manifest, a.version)
     facts = check_facts(strict_json(pathlib.Path(a.facts), "facts"), a.version, rows)
     gate = strict_json(pathlib.Path(a.gate), "gate")
-    paths = validate_payloads(rows, a.version, list_dir(pathlib.Path(a.payload)), facts["jobs"])
+    paths = validate_payloads(rows, a.version, list_dir(pathlib.Path(a.payload)), facts)
     # Read every payload once; the bytes checked against the gate are the bytes written.
     data = {r["name"]: paths[r["name"]].read_bytes() for r in rows}
     check_gate(gate, facts, rows, data)
@@ -627,7 +631,7 @@ def cmd_verify(a):
         regular(entries[name], name)
         need(sha256_file(entries[name]) == sums[name], f"{name}: sha256 mismatch")
     facts = evidence_facts(d / EVIDENCE, a.version, rows)
-    paths = validate_payloads(rows, a.version, {r["name"]: entries[r["name"]] for r in rows}, facts["jobs"])
+    paths = validate_payloads(rows, a.version, {r["name"]: entries[r["name"]] for r in rows}, facts)
     check_evidence(d / EVIDENCE, facts, rows, paths, sums)
     if SUBJECTS in entries:
         regular(entries[SUBJECTS], SUBJECTS)

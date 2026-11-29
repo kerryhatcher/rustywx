@@ -19,6 +19,8 @@ root, never globally, from the official registry:
 What generate does, and what it does not claim:
   * refuses any tool other than cargo-cyclonedx at the pinned version, and any
     spec other than CycloneDX 1.5 (the newest 0.5.7 can emit);
+  * Git HEAD must equal the asserted source SHA, and working Cargo.lock bytes
+    must equal that commit’s Cargo.lock, before and after generation;
   * `cargo metadata --locked --filter-platform T` must succeed (a stale
     Cargo.lock fails), and Cargo.lock must have the same sha256 after the tool ran;
   * the SBOM's registry components must equal the normal+build dependency
@@ -30,7 +32,8 @@ What generate does, and what it does not claim:
     own check_sbom over the result.
 It does NOT run an official CycloneDX schema validator, so the output is not
 claimed to be schema-conformant. It binds the SBOM to Cargo.lock and the
-subject bytes; it does not authenticate either of them.
+subject bytes; it does not authenticate either of them or establish a clean
+checkout, dependency edges, linked dependencies, or packaged contents.
 """
 
 import argparse
@@ -130,11 +133,19 @@ def stamp(raw, *, root, lock, graph, target, version, subject, source_sha, out):
     out.write_bytes(RE.canonical(doc))
     row = {"name": out.name, "target": target, "sbom_of": subject.name}
     try:
-        RE.check_sbom(out, row, version, TOOL, subject_sha)
+        RE.check_sbom(out, row, version, TOOL, subject_sha, source_sha, lock_sha)
     except Fail:
         out.unlink()
         raise
     return bound
+
+
+def check_source(root, source_sha, lock_bytes):
+    head = run(["git", "rev-parse", "--verify", "HEAD"], root, "git HEAD").strip()
+    need(head == source_sha, "Git HEAD does not match --source-sha")
+    p = subprocess.run(["git", "show", f"{source_sha}:Cargo.lock"], cwd=root, capture_output=True)
+    need(p.returncode == 0, "cannot read Cargo.lock from source commit")
+    need(p.stdout == lock_bytes, "Cargo.lock bytes differ from source commit")
 
 
 def cmd_generate(a):
@@ -146,6 +157,7 @@ def cmd_generate(a):
     need(not out.exists(), f"refusing to overwrite {out}")
     lock_path = root / "Cargo.lock"
     before = lock_path.read_bytes()
+    check_source(root, a.source_sha, before)
     ver = run(["cargo", "cyclonedx", "-V"], root, "cargo cyclonedx -V").strip()
     need(ver.endswith(f" {TOOL['version']}") and "cyclonedx" in ver, f"cargo-cyclonedx is {ver!r}, need {TOOL['version']}")
     graph = locked_graph(root, a.target)
@@ -159,6 +171,7 @@ def cmd_generate(a):
     finally:
         tmp.unlink(missing_ok=True)
     need(lock_path.read_bytes() == before, "Cargo.lock changed while generating the SBOM")
+    check_source(root, a.source_sha, lock_path.read_bytes())
     bound = stamp(raw, root=root, lock=lock, graph=graph, target=a.target, version=a.version, subject=subject,
                   source_sha=a.source_sha, out=out)
     print(f"ok: {out.name} binds {subject.name} ({bound['rustywx:subject-sha256'][:12]}) with {len(graph)} locked components")

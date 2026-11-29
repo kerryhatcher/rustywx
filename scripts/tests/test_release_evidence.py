@@ -52,7 +52,9 @@ def sbom_doc(row, version=VERSION, target=None, subject=None, subject_sha="0" * 
                          "component": {"type": "application", "name": "rustywx", "version": version, "bom-ref": "root"},
                          "properties": [{"name": "rustywx:target", "value": target or row["target"]},
                                         {"name": "rustywx:subject", "value": subject or row["sbom_of"]},
-                                        {"name": "rustywx:subject-sha256", "value": subject_sha}]},
+                                        {"name": "rustywx:subject-sha256", "value": subject_sha},
+                                        {"name": "rustywx:source-sha", "value": SHA},
+                                        {"name": "rustywx:cargo-lock-sha256", "value": "d" * 64}]},
             "components": [{"type": "library", "name": "serde", "version": "1.0.0", "bom-ref": "serde"}],
             "dependencies": [{"ref": "root", "dependsOn": ["serde"]}, {"ref": "serde"}]}
 
@@ -545,6 +547,26 @@ class SbomShapeTests(Base):
         self.facts.write_text(json.dumps(doc))
         self.write_gate()
         self.assertFails(self.build(), "producer sbom_tool")
+
+    def test_sbom_source_and_lock_must_match_facts_on_build_and_verify(self):
+        for index, needle in ((3, "SBOM source SHA"), (4, "SBOM Cargo.lock SHA-256")):
+            with self.subTest(needle=needle):
+                r = next(r for r in self.rows if r["kind"] == "sbom")
+                doc = sbom_doc(r, subject_sha=subject_sha(self.payload, r))
+                doc["metadata"]["properties"][index]["value"] = "9" * (40 if index == 3 else 64)
+                path = self.payload / r["name"]
+                original = path.read_bytes()
+                path.write_text(json.dumps(doc))
+                self.write_gate()
+                self.assertFails(self.build(), needle)
+                path.write_bytes(original)
+                self.write_gate()
+                self.built()
+                (self.out / r["name"]).write_text(json.dumps(doc))
+                self.rewrite_sums()
+                self.assertFails(self.verify(), needle)
+                for item in self.out.iterdir():
+                    item.unlink()
 
     def test_verify_rejects_tool_mismatch_after_build(self):
         self.built()

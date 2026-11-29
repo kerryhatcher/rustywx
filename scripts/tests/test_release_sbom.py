@@ -8,6 +8,7 @@ import hashlib
 import importlib.util
 import json
 import pathlib
+import subprocess
 import tempfile
 import unittest
 
@@ -122,6 +123,23 @@ class StampTests(unittest.TestCase):
         raw = raw_doc()
         raw["dependencies"] = []
         self.fails("dependencies must be", raw=raw)
+
+
+class SourceTests(unittest.TestCase):
+    def test_head_and_committed_lock_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            (root / "Cargo.lock").write_bytes(b"lock\n")
+            subprocess.run(["git", "add", "Cargo.lock"], cwd=root, check=True)
+            subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                            "commit", "-qm", "fixture"], cwd=root, check=True)
+            sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+            rs.check_source(root, sha, b"lock\n")
+            with self.assertRaisesRegex(rs.Fail, "Git HEAD"):
+                rs.check_source(root, "a" * 40, b"lock\n")
+            with self.assertRaisesRegex(rs.Fail, "Cargo.lock bytes"):
+                rs.check_source(root, sha, b"different\n")
 
 
 if __name__ == "__main__":
