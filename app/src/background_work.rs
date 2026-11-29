@@ -11,9 +11,12 @@ use crate::nhc::{self, StormMeta};
 use crate::scope::{self, QcConfig, QcReport};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::io::Write;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
 pub const FRAME_BUDGET: Duration = Duration::from_millis(16);
 const BACKGROUND_WARN: Duration = Duration::from_millis(250);
@@ -23,6 +26,113 @@ const QUEUE_CAPACITY: usize = 4;
 pub enum SubmitError {
     Full,
     Closed,
+}
+
+/// Payload-preserving admission for the next consumer migration stage.
+pub enum ParseSubmitError {
+    Full(ParseRequest),
+    Closed(ParseRequest),
+}
+
+/// Results are drained before disconnection is reported.
+pub enum ParsePoll {
+    Ready(ParseResult),
+    Empty,
+    Disconnected,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParseWorkerHealth {
+    Healthy,
+    Waiting,
+    Failed,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParseAvailability {
+    Accepting,
+    Unavailable,
+    Terminal,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClosureEdge;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryAction {
+    Waiting,
+    Restarted,
+    Exhausted { first: bool },
+}
+
+const MAX_PARSE_RESTARTS: u32 = 3;
+const PARSE_RESTART_MIN_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Deterministic supervisor; call `on_disconnected` only after draining.
+pub struct ParseSupervisor {
+    health: ParseWorkerHealth,
+    restarts: u32,
+    last_restart_at: Option<Instant>,
+    episode_open: bool,
+}
+
+impl Default for ParseSupervisor {
+    fn default() -> Self {
+        Self {
+            health: ParseWorkerHealth::Healthy,
+            restarts: 0,
+            last_restart_at: None,
+            episode_open: false,
+        }
+    }
+}
+
+impl ParseSupervisor {
+    pub fn health(&self) -> ParseWorkerHealth {
+        self.health
+    }
+
+    pub fn on_disconnected(&mut self, _now: Instant) -> Option<ClosureEdge> {
+        if self.episode_open || self.health == ParseWorkerHealth::Failed {
+            return None;
+        }
+        self.episode_open = true;
+        self.health = ParseWorkerHealth::Waiting;
+        Some(ClosureEdge)
+    }
+
+    /// Restart only after the old result receiver has reported disconnection.
+    pub fn try_restart(&mut self, workers: &mut BackgroundWorkers, now: Instant) -> RecoveryAction {
+        if self.health == ParseWorkerHealth::Failed {
+            return RecoveryAction::Exhausted { first: false };
+        }
+        if self.health != ParseWorkerHealth::Waiting {
+            return RecoveryAction::Waiting;
+        }
+        if self.restarts >= MAX_PARSE_RESTARTS {
+            self.health = ParseWorkerHealth::Failed;
+            return RecoveryAction::Exhausted { first: true };
+        }
+        if self
+            .last_restart_at
+            .is_some_and(|t| now.saturating_duration_since(t) < PARSE_RESTART_MIN_INTERVAL)
+        {
+            return RecoveryAction::Waiting;
+        }
+        workers.restart_parse_worker();
+        self.restarts += 1;
+        self.last_restart_at = Some(now);
+        self.health = ParseWorkerHealth::Healthy;
+        self.episode_open = false;
+        RecoveryAction::Restarted
+    }
+
+    pub fn availability(&self, workers: &BackgroundWorkers) -> ParseAvailability {
+        match self.health {
+            ParseWorkerHealth::Failed => ParseAvailability::Terminal,
+            ParseWorkerHealth::Healthy if !workers.parse_admission_closed() => {
+                ParseAvailability::Accepting
+            }
+            _ => ParseAvailability::Unavailable,
+        }
+    }
 }
 
 pub enum ImageSubmitError {
@@ -219,42 +329,82 @@ pub struct ImageDecodeResult {
     pub elapsed: Duration,
 }
 
+pub(crate) type ParseFn = Arc<dyn Fn(ParsePayload) -> Result<ParsedData, String> + Send + Sync>;
+pub(crate) type ParseSink = Arc<Mutex<Box<dyn Write + Send>>>;
+
+struct ParseWorkerParts {
+    tx: mpsc::Sender<ParseRequest>,
+    rx: mpsc::Receiver<ParseResult>,
+    join: JoinHandle<()>,
+}
+
 pub struct BackgroundWorkers {
+    handle: Handle,
+    parse_fn: ParseFn,
+    parse_sink: ParseSink,
+    parse_join: JoinHandle<()>,
     parse_tx: mpsc::Sender<ParseRequest>,
     parse_rx: mpsc::Receiver<ParseResult>,
+    #[cfg(test)]
+    pre_submit_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     raster_tx: mpsc::Sender<RasterRequest>,
     raster_rx: mpsc::Receiver<RasterResult>,
     image_tx: mpsc::Sender<ImageDecodeRequest>,
     image_rx: mpsc::Receiver<ImageDecodeResult>,
 }
 
+fn spawn_parse_worker(handle: &Handle, parse_fn: ParseFn, sink: ParseSink) -> ParseWorkerParts {
+    let (parse_tx, mut parse_requests) = mpsc::channel::<ParseRequest>(QUEUE_CAPACITY);
+    let (parse_results, parse_rx) = mpsc::channel(QUEUE_CAPACITY);
+    let join = handle.spawn(async move {
+        while let Some(request) = parse_requests.recv().await {
+            let started = Instant::now();
+            let generation = request.generation;
+            let submitted_at = request.submitted_at;
+            let phase = request.payload.phase();
+            let payload_bytes = request.payload.payload_size();
+            let parse_fn = Arc::clone(&parse_fn);
+            let result = tokio::task::spawn_blocking(move || parse_fn(request.payload))
+                .await
+                .map_err(|e| format!("parse worker join: {e}"))
+                .and_then(|r| r);
+            let elapsed = started.elapsed();
+            let _ = parse_results
+                .send(ParseResult {
+                    generation,
+                    result,
+                    submitted_at,
+                    elapsed,
+                })
+                .await;
+            if let Ok(mut sink) = sink.lock() {
+                log_background(&mut *sink, phase, generation, elapsed, Some(payload_bytes));
+            }
+        }
+    });
+
+    ParseWorkerParts {
+        tx: parse_tx,
+        rx: parse_rx,
+        join,
+    }
+}
+
 impl BackgroundWorkers {
     pub fn new(handle: &Handle) -> Self {
-        let (parse_tx, mut parse_requests) = mpsc::channel::<ParseRequest>(QUEUE_CAPACITY);
-        let (parse_results, parse_rx) = mpsc::channel(QUEUE_CAPACITY);
-        handle.spawn(async move {
-            while let Some(request) = parse_requests.recv().await {
-                let started = Instant::now();
-                let generation = request.generation;
-                let submitted_at = request.submitted_at;
-                let phase = request.payload.phase();
-                let payload_bytes = request.payload.payload_size();
-                let result = tokio::task::spawn_blocking(move || parse(request.payload))
-                    .await
-                    .map_err(|e| format!("parse worker join: {e}"))
-                    .and_then(|r| r);
-                let elapsed = started.elapsed();
-                log_background(phase, generation, elapsed, Some(payload_bytes));
-                let _ = parse_results
-                    .send(ParseResult {
-                        generation,
-                        result,
-                        submitted_at,
-                        elapsed,
-                    })
-                    .await;
-            }
-        });
+        Self::with_parse_fn(
+            handle,
+            Arc::new(parse),
+            Arc::new(Mutex::new(Box::new(std::io::stderr()))),
+        )
+    }
+
+    pub(crate) fn with_parse_fn(handle: &Handle, parse_fn: ParseFn, parse_sink: ParseSink) -> Self {
+        let ParseWorkerParts {
+            tx: parse_tx,
+            rx: parse_rx,
+            join: parse_join,
+        } = spawn_parse_worker(handle, Arc::clone(&parse_fn), Arc::clone(&parse_sink));
 
         let (raster_tx, mut raster_requests) = mpsc::channel::<RasterRequest>(QUEUE_CAPACITY);
         let (raster_results, raster_rx) = mpsc::channel(QUEUE_CAPACITY);
@@ -265,7 +415,7 @@ impl BackgroundWorkers {
                 let submitted_at = request.submitted_at;
                 let site = request.site.clone();
                 let product = request.product;
-                eprintln!("startup phase=radar_raster_start generation={generation} site={site} product={product:?}");
+                let _ = writeln!(std::io::stderr(), "startup phase=radar_raster_start generation={generation} site={site} product={product:?}");
                 let result = tokio::task::spawn_blocking(move || {
                     Ok(scope::rasterize_with_report(
                         &request.sweep,
@@ -279,7 +429,7 @@ impl BackgroundWorkers {
                 .map_err(|e| format!("raster worker join: {e}"))
                 .and_then(|r: Result<_, String>| r);
                 let elapsed = started.elapsed();
-                log_background("radar_raster_finish", generation, elapsed, None);
+                log_background(&mut std::io::stderr(), "radar_raster_finish", generation, elapsed, None);
                 let _ = raster_results.send(RasterResult {
                     generation, site, product, result, submitted_at, elapsed,
                 }).await;
@@ -300,7 +450,13 @@ impl BackgroundWorkers {
                     .map_err(|e| format!("image worker join: {e}"))
                     .and_then(|r| r);
                 let elapsed = started.elapsed();
-                log_background("nhc_image_decode", generation, elapsed, None);
+                log_background(
+                    &mut std::io::stderr(),
+                    "nhc_image_decode",
+                    generation,
+                    elapsed,
+                    None,
+                );
                 let _ = image_results
                     .send(ImageDecodeResult {
                         generation,
@@ -315,13 +471,74 @@ impl BackgroundWorkers {
         });
 
         Self {
+            handle: handle.clone(),
+            parse_fn,
+            parse_sink,
+            parse_join,
             parse_tx,
             parse_rx,
+            #[cfg(test)]
+            pre_submit_hook: Mutex::new(None),
             raster_tx,
             raster_rx,
             image_tx,
             image_rx,
         }
+    }
+
+    fn restart_parse_worker(&mut self) {
+        let parts = spawn_parse_worker(
+            &self.handle,
+            Arc::clone(&self.parse_fn),
+            Arc::clone(&self.parse_sink),
+        );
+        self.parse_tx = parts.tx;
+        self.parse_rx = parts.rx;
+        self.parse_join = parts.join;
+    }
+
+    /// Run `hook` once, right before the next `try_send` (after callers'
+    /// availability checks have passed).
+    #[cfg(test)]
+    pub(crate) fn set_pre_submit_hook(&self, hook: Box<dyn FnOnce() + Send>) {
+        *self.pre_submit_hook.lock().unwrap() = Some(hook);
+    }
+
+    /// Take the parse loop's join handle so a hook can abort and await it.
+    #[cfg(test)]
+    pub(crate) fn take_parse_join_for_test(&mut self) -> JoinHandle<()> {
+        std::mem::replace(&mut self.parse_join, self.handle.spawn(async {}))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn kill_parse_worker_for_test(&mut self) {
+        self.parse_join.abort();
+        let join = std::mem::replace(&mut self.parse_join, self.handle.spawn(async {}));
+        assert!(self.handle.block_on(join).unwrap_err().is_cancelled());
+    }
+
+    /// Next-stage admission API; returns the original request on failure.
+    #[allow(clippy::result_large_err)]
+    pub fn try_submit_parse(&self, request: ParseRequest) -> Result<(), ParseSubmitError> {
+        #[cfg(test)]
+        if let Some(hook) = self.pre_submit_hook.lock().unwrap().take() {
+            hook();
+        }
+        self.parse_tx.try_send(request).map_err(|e| match e {
+            mpsc::error::TrySendError::Full(r) => ParseSubmitError::Full(r),
+            mpsc::error::TrySendError::Closed(r) => ParseSubmitError::Closed(r),
+        })
+    }
+    /// Next-stage drain API; `Disconnected` follows all buffered results.
+    pub fn poll_parse_status(&mut self) -> ParsePoll {
+        match self.parse_rx.try_recv() {
+            Ok(r) => ParsePoll::Ready(r),
+            Err(mpsc::error::TryRecvError::Empty) => ParsePoll::Empty,
+            Err(mpsc::error::TryRecvError::Disconnected) => ParsePoll::Disconnected,
+        }
+    }
+    pub fn parse_admission_closed(&self) -> bool {
+        self.parse_tx.is_closed()
     }
 
     pub fn submit_parse(&self, request: ParseRequest) -> Result<(), SubmitError> {
@@ -334,7 +551,7 @@ impl BackgroundWorkers {
     /// the only sender, so capacity can't vanish between this check and the
     /// send. Mirrors `image_queue_has_capacity`.
     pub fn parse_queue_has_capacity(&self) -> bool {
-        self.parse_tx.capacity() > 0
+        !self.parse_tx.is_closed() && self.parse_tx.capacity() > 0
     }
     pub fn submit_raster(&self, request: RasterRequest) -> Result<(), SubmitError> {
         self.raster_tx.try_send(request).map_err(map_submit)
@@ -429,8 +646,15 @@ fn background_log_line(
     }
 }
 
-fn log_background(phase: &str, generation: u64, elapsed: Duration, payload_bytes: Option<usize>) {
-    eprintln!(
+fn log_background(
+    sink: &mut impl Write,
+    phase: &str,
+    generation: u64,
+    elapsed: Duration,
+    payload_bytes: Option<usize>,
+) {
+    let _ = writeln!(
+        sink,
         "{}",
         background_log_line(phase, generation, elapsed, payload_bytes)
     );
@@ -474,6 +698,246 @@ impl OrderedImageResults {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn request(generation: u64) -> ParseRequest {
+        ParseRequest {
+            generation,
+            payload: ParsePayload::Alerts("body".into()),
+            submitted_at: Instant::now(),
+        }
+    }
+
+    fn test_workers(
+        runtime: &tokio::runtime::Runtime,
+        parse_fn: ParseFn,
+        sink: impl Write + Send + 'static,
+    ) -> BackgroundWorkers {
+        BackgroundWorkers::with_parse_fn(
+            runtime.handle(),
+            parse_fn,
+            Arc::new(Mutex::new(Box::new(sink))),
+        )
+    }
+
+    fn receive(
+        runtime: &tokio::runtime::Runtime,
+        workers: &mut BackgroundWorkers,
+    ) -> Option<ParseResult> {
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), workers.parse_rx.recv())
+                .await
+                .expect("worker timed out")
+        })
+    }
+
+    fn assert_request(request: ParseRequest, generation: u64, submitted_at: Instant) {
+        assert_eq!(request.generation, generation);
+        assert_eq!(request.submitted_at, submitted_at);
+        assert!(matches!(request.payload, ParsePayload::Alerts(body) if body == "body"));
+    }
+
+    #[test]
+    fn parse_admission_distinguishes_full_and_closed_and_returns_request() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_time()
+            .build()
+            .unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        let parse_fn: ParseFn = Arc::new(move |_| {
+            if entered_tx.try_send(()).is_ok() {
+                let _ = release_rx.lock().unwrap().recv();
+            }
+            Ok(ParsedData::Alerts(Vec::new()))
+        });
+        let mut workers = test_workers(&runtime, parse_fn, std::io::sink());
+        workers.try_submit_parse(request(0)).ok().unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        for n in 1..=QUEUE_CAPACITY {
+            workers.try_submit_parse(request(n as u64)).ok().unwrap();
+        }
+        let rejected = request(42);
+        let submitted_at = rejected.submitted_at;
+        match workers.try_submit_parse(rejected) {
+            Err(ParseSubmitError::Full(r)) => assert_request(r, 42, submitted_at),
+            _ => panic!("expected full"),
+        }
+        assert!(!workers.parse_admission_closed());
+        assert!(!workers.parse_queue_has_capacity());
+        assert!(matches!(workers.poll_parse_status(), ParsePoll::Empty));
+        drop(release_tx);
+        for generation in 0..=QUEUE_CAPACITY {
+            let result = receive(&runtime, &mut workers).unwrap();
+            assert_eq!(result.generation, generation as u64);
+            assert!(result.result.is_ok());
+        }
+        workers.kill_parse_worker_for_test();
+        assert!(workers.parse_admission_closed());
+        assert!(!workers.parse_queue_has_capacity());
+        assert!(matches!(
+            workers.poll_parse_status(),
+            ParsePoll::Disconnected
+        ));
+        let rejected = request(43);
+        let submitted_at = rejected.submitted_at;
+        match workers.try_submit_parse(rejected) {
+            Err(ParseSubmitError::Closed(r)) => assert_request(r, 43, submitted_at),
+            _ => panic!("expected closed"),
+        }
+    }
+
+    #[test]
+    fn parse_drain_delivers_buffered_results_before_disconnected() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let mut workers = BackgroundWorkers::new(runtime.handle());
+        let (tx, rx) = mpsc::channel(1);
+        tx.try_send(ParseResult {
+            generation: 5,
+            result: Err("test".into()),
+            submitted_at: Instant::now(),
+            elapsed: Duration::ZERO,
+        })
+        .ok()
+        .unwrap();
+        drop(tx);
+        workers.parse_rx = rx;
+        assert!(matches!(workers.poll_parse_status(), ParsePoll::Ready(r) if r.generation == 5));
+        assert!(matches!(
+            workers.poll_parse_status(),
+            ParsePoll::Disconnected
+        ));
+    }
+
+    #[test]
+    fn parse_worker_survives_failing_telemetry() {
+        struct Broken;
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("broken"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_time()
+            .build()
+            .unwrap();
+        let parse_fn: ParseFn = Arc::new(|_| Ok(ParsedData::Alerts(Vec::new())));
+        let mut workers = test_workers(&runtime, parse_fn, Broken);
+        for generation in 0..2 {
+            workers.try_submit_parse(request(generation)).ok().unwrap();
+            let result = receive(&runtime, &mut workers).unwrap();
+            assert_eq!(result.generation, generation);
+            assert!(result.result.is_ok());
+        }
+    }
+
+    #[test]
+    fn panicking_telemetry_delivers_result_before_disconnect_and_replacement_works() {
+        struct PanicOnce(bool);
+        impl Write for PanicOnce {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.0 {
+                    self.0 = false;
+                    panic!("sink panic");
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_time()
+            .build()
+            .unwrap();
+        let parse_fn: ParseFn = Arc::new(parse);
+        let mut workers = test_workers(&runtime, parse_fn, PanicOnce(true));
+        let valid_request = |generation| ParseRequest {
+            generation,
+            payload: ParsePayload::Alerts(r#"{"type":"FeatureCollection","features":[]}"#.into()),
+            submitted_at: Instant::now(),
+        };
+        workers.try_submit_parse(valid_request(7)).ok().unwrap();
+        let result = receive(&runtime, &mut workers).unwrap();
+        assert_eq!(result.generation, 7);
+        assert!(result.result.is_ok());
+        assert!(receive(&runtime, &mut workers).is_none());
+        assert!(
+            runtime
+                .block_on(&mut workers.parse_join)
+                .unwrap_err()
+                .is_panic()
+        );
+        let mut supervisor = ParseSupervisor::default();
+        let now = Instant::now();
+        assert!(supervisor.on_disconnected(now).is_some());
+        assert_eq!(
+            supervisor.try_restart(&mut workers, now),
+            RecoveryAction::Restarted
+        );
+        workers.try_submit_parse(valid_request(8)).ok().unwrap();
+        let result = receive(&runtime, &mut workers).unwrap();
+        assert_eq!(result.generation, 8);
+        assert!(result.result.is_ok());
+    }
+
+    #[test]
+    fn supervisor_restarts_with_persistent_cooldown_and_terminal_edge() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let mut workers = BackgroundWorkers::new(runtime.handle());
+        let mut supervisor = ParseSupervisor::default();
+        let now = Instant::now();
+        for n in 0..MAX_PARSE_RESTARTS {
+            workers.kill_parse_worker_for_test();
+            assert!(matches!(
+                workers.poll_parse_status(),
+                ParsePoll::Disconnected
+            ));
+            let at = now + PARSE_RESTART_MIN_INTERVAL * n;
+            assert!(supervisor.on_disconnected(at).is_some());
+            assert!(supervisor.on_disconnected(at).is_none());
+            if n > 0 {
+                assert_eq!(
+                    supervisor.try_restart(&mut workers, at - Duration::from_secs(1)),
+                    RecoveryAction::Waiting
+                );
+            }
+            assert_eq!(
+                supervisor.try_restart(&mut workers, at),
+                RecoveryAction::Restarted
+            );
+            assert_eq!(
+                supervisor.availability(&workers),
+                ParseAvailability::Accepting
+            );
+        }
+        workers.kill_parse_worker_for_test();
+        assert!(supervisor.on_disconnected(now).is_some());
+        assert_eq!(
+            supervisor.try_restart(&mut workers, now),
+            RecoveryAction::Exhausted { first: true }
+        );
+        assert_eq!(
+            supervisor.try_restart(&mut workers, now),
+            RecoveryAction::Exhausted { first: false }
+        );
+        assert_eq!(
+            supervisor.availability(&workers),
+            ParseAvailability::Terminal
+        );
+    }
 
     #[test]
     fn image_decode_propagates_errors() {

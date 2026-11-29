@@ -7,6 +7,7 @@
 //! a response arrives.
 
 use crate::geo;
+use crate::net_port::{NetPoll, NetPort, PlyNet};
 use anyhow::{Result, anyhow};
 use ply_engine::prelude::Storage;
 use serde_json::Value;
@@ -31,13 +32,17 @@ pub const NET_ID_COUNTRY: &str = "borders-country";
 /// Storage key for the merged cached borders.
 const STORAGE_KEY: &str = "state_borders_v8";
 
-/// Fire all three border-fetch requests via Ply `net`. Idempotent — won't
-/// re-fire if a request with the same ID already exists.
+/// Fire all three border-fetch requests via Ply `net`. Not idempotent: each
+/// request cancels any cached entry with the same ID and starts a fresh one,
+/// so callers gate it with their own `fired` flag.
 pub fn fire_fetch_all() {
-    use ply_engine::prelude::net;
-    net::get(NET_ID_STATES, STATES_URL, |c| c);
-    net::get(NET_ID_COAST, COAST_URL, |c| c);
-    net::get(NET_ID_COUNTRY, COUNTRY_LINES_URL, |c| c);
+    fire_fetch_all_with(&mut PlyNet);
+}
+
+pub fn fire_fetch_all_with(net: &mut impl NetPort) {
+    net.get(NET_ID_STATES, STATES_URL, &[]);
+    net.get(NET_ID_COAST, COAST_URL, &[]);
+    net.get(NET_ID_COUNTRY, COUNTRY_LINES_URL, &[]);
 }
 
 /// Check whether all three border requests have completed and, if so,
@@ -77,21 +82,88 @@ pub fn poll_and_merge() -> Option<Result<Vec<Ring>>> {
 /// Poll all border responses and return their owned bodies without parsing.
 /// Copying the response is short; JSON parsing belongs on the parse worker.
 pub fn poll_raw() -> Option<Result<(String, String, String)>> {
-    use ply_engine::prelude::net;
+    poll_raw_with(&mut PlyNet)
+}
 
-    let states = net::request(NET_ID_STATES)?.response()?;
-    let coast = net::request(NET_ID_COAST)?.response()?;
-    let country = net::request(NET_ID_COUNTRY)?.response()?;
+pub fn poll_raw_with(net: &mut impl NetPort) -> Option<Result<(String, String, String)>> {
+    let done = |poll| match poll {
+        NetPoll::Done(result) => Some(result),
+        NetPoll::Pending | NetPoll::Missing => None,
+    };
+    // Check every id first: `poll` copies a finished body, so polling the
+    // first while a peer is pending would re-copy it every frame.
+    if ![NET_ID_STATES, NET_ID_COAST, NET_ID_COUNTRY]
+        .into_iter()
+        .all(|id| net.is_done(id))
+    {
+        return None;
+    }
+    let states = done(net.poll(NET_ID_STATES))?;
+    let coast = done(net.poll(NET_ID_COAST))?;
+    let country = done(net.poll(NET_ID_COUNTRY))?;
     Some(match (states, coast, country) {
-        (Ok(states), Ok(coast), Ok(country)) => Ok((
-            states.text().to_owned(),
-            coast.text().to_owned(),
-            country.text().to_owned(),
-        )),
+        (Ok(states), Ok(coast), Ok(country)) => (|| {
+            Ok((
+                strict_utf8(states, "states")?,
+                strict_utf8(coast, "coastlines")?,
+                strict_utf8(country, "country lines")?,
+            ))
+        })(),
         (Err(e), _, _) => Err(anyhow!("fetching states: {e}")),
         (_, Err(e), _) => Err(anyhow!("fetching coastlines: {e}")),
         (_, _, Err(e)) => Err(anyhow!("fetching country lines: {e}")),
     })
+}
+
+/// Decode a response body strictly: malformed UTF-8 is an error, never lossy
+/// replacement, so a corrupt response cannot replace a valid overlay.
+fn strict_utf8(body: Vec<u8>, what: &str) -> Result<String> {
+    String::from_utf8(body).map_err(|e| anyhow!("{what} response is not valid UTF-8: {e}"))
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+    use crate::net_port::FakeNet;
+
+    #[test]
+    fn refetch_cancels_all_cached_responses() {
+        let mut net = FakeNet::default();
+        fire_fetch_all_with(&mut net);
+        for id in [NET_ID_STATES, NET_ID_COAST, NET_ID_COUNTRY] {
+            net.respond(id, NetPoll::Done(Ok(b"old".to_vec())));
+        }
+        fire_fetch_all_with(&mut net);
+        assert_eq!(net.cancelled, [NET_ID_STATES, NET_ID_COAST, NET_ID_COUNTRY]);
+        assert!(net.ignored.is_empty());
+        assert!(poll_raw_with(&mut net).is_none());
+    }
+
+    #[test]
+    fn pending_peers_never_copy_completed_bodies() {
+        let mut net = FakeNet::default();
+        fire_fetch_all_with(&mut net);
+        net.respond(NET_ID_STATES, NetPoll::Done(Ok(b"{}".to_vec())));
+        net.respond(NET_ID_COAST, NetPoll::Done(Ok(b"{}".to_vec())));
+        for _ in 0..100 {
+            assert!(poll_raw_with(&mut net).is_none());
+        }
+        assert_eq!(net.body_copies, 0);
+        net.respond(NET_ID_COUNTRY, NetPoll::Done(Ok(b"{}".to_vec())));
+        assert!(poll_raw_with(&mut net).unwrap().is_ok());
+        assert_eq!(net.body_copies, 3, "each body copied exactly once");
+    }
+
+    #[test]
+    fn invalid_utf8_body_is_an_error_not_lossy() {
+        let mut net = FakeNet::default();
+        fire_fetch_all_with(&mut net);
+        net.respond(NET_ID_STATES, NetPoll::Done(Ok(b"{}".to_vec())));
+        net.respond(NET_ID_COAST, NetPoll::Done(Ok(vec![b'{', 0xff, b'}'])));
+        net.respond(NET_ID_COUNTRY, NetPoll::Done(Ok(b"{}".to_vec())));
+        let err = poll_raw_with(&mut net).unwrap().unwrap_err().to_string();
+        assert!(err.contains("coastlines") && err.contains("UTF-8"), "{err}");
+    }
 }
 
 /// Parse and merge the three owned network payloads. Intended for the

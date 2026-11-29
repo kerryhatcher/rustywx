@@ -2478,6 +2478,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "webbrowser",
+ "xml",
  "zip",
 ]
 
