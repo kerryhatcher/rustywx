@@ -501,14 +501,16 @@ fn draw_radar_sweep(pan_km: (f32, f32), zoom: f32, angle_deg: f32, fade: f32) {
 
 /// Checked-state marker for toolbar toggles: a fixed 12px slot so the button
 /// width does not shift when the symbol-font glyph appears.
-fn toolbar_check_mark(ui: &mut Ui<'_, ChartWidget>) {
+fn toolbar_check_mark(ui: &mut Ui<'_, ChartWidget>, active: bool) {
     ui.element()
         .width(fixed!(12.0))
         .height(fit!())
         .children(|ui| {
-            ui.text(nf::CHECK, |t| {
-                t.font_size(10).font(&SYMBOL_FONT).color(0xE8E0DC)
-            });
+            if active {
+                ui.text(nf::CHECK, |t| {
+                    t.font_size(10).font(&SYMBOL_FONT).color(0xE8E0DC)
+                });
+            }
         });
 }
 
@@ -2079,9 +2081,7 @@ async fn main() {
                             .accessibility(|a| a.button(forecast_label).checked(forecast_active))
                             .children(|ui| {
                                 ui.text(forecast_label, |text| text.font_size(12).color(0xE8E0DC));
-                                    if forecast_active {
-                                        toolbar_check_mark(ui);
-                                    }
+                                toolbar_check_mark(ui, forecast_active);
                             });
 
                         // Map-layer toggles (Radar/Tropical/Borders/Watches/
@@ -2123,9 +2123,7 @@ async fn main() {
                                     ui.text(radar_data_label, |text| {
                                         text.font_size(12).color(0xE8E0DC)
                                     });
-                                    if state.show_radar_data {
-                                        toolbar_check_mark(ui);
-                                    }
+                                    toolbar_check_mark(ui, state.show_radar_data);
                                 });
 
                             // ── Tropical data toggle (Layers group) ──────────
@@ -2168,9 +2166,7 @@ async fn main() {
                                     ui.text(&format!("{tropical_data_label}{nhc_badge}"), |text| {
                                         text.font_size(12).color(0xE8E0DC)
                                     });
-                                    if state.show_nhc_data {
-                                        toolbar_check_mark(ui);
-                                    }
+                                    toolbar_check_mark(ui, state.show_nhc_data);
                                 });
 
                             // Zoom/Pan readout lives in the bottom status bar.
@@ -2193,9 +2189,7 @@ async fn main() {
                                     ui.text(borders_label, |text| {
                                         text.font_size(12).color(0xE8E0DC)
                                     });
-                                    if borders_active {
-                                        toolbar_check_mark(ui);
-                                    }
+                                    toolbar_check_mark(ui, borders_active);
                                 });
 
                             // Per-category counts for the Watches/Warnings buttons.
@@ -2245,9 +2239,7 @@ async fn main() {
                                         &format!("{watches_label}{}", count_suffix(watch_n)),
                                         |text| text.font_size(12).color(0xE8E0DC),
                                     );
-                                    if state.show_watches {
-                                        toolbar_check_mark(ui);
-                                    }
+                                    toolbar_check_mark(ui, state.show_watches);
                                 });
 
                             let warnings_bg = hover_tint(
@@ -2278,9 +2270,7 @@ async fn main() {
                                         &format!("{warnings_label}{}", count_suffix(warn_n)),
                                         |text| text.font_size(12).color(0xE8E0DC),
                                     );
-                                    if state.show_warnings {
-                                        toolbar_check_mark(ui);
-                                    }
+                                    toolbar_check_mark(ui, state.show_warnings);
                                 });
 
                             // ── Location toggle button (Task 9) ──────────────
@@ -2307,9 +2297,7 @@ async fn main() {
                                 .accessibility(|a| a.button(loc_label).checked(state.show_location))
                                 .children(|ui| {
                                     ui.text(loc_label, |text| text.font_size(12).color(0xE8E0DC));
-                                    if state.show_location {
-                                        toolbar_check_mark(ui);
-                                    }
+                                    toolbar_check_mark(ui, state.show_location);
                                 });
                         }
 
@@ -4753,6 +4741,84 @@ fn update_scan_status(state: &mut AppState, suffix: &str) {
 mod check_glyph_tests {
     use super::*;
     use ply_engine::math::Dimensions;
+
+    #[test]
+    fn toolbar_marker_reserves_width_in_both_states() {
+        let symbols = fontdue::Font::from_bytes(
+            include_bytes!("../assets/fonts/SymbolsNerdFontMono-Regular.ttf") as &[u8],
+            fontdue::FontSettings::default(),
+        )
+        .unwrap();
+        assert_ne!(symbols.lookup_glyph_index('\u{f00c}'), 0);
+        for body_bytes in [
+            include_bytes!("../assets/fonts/Inter-Regular.ttf") as &[u8],
+            include_bytes!("../assets/fonts/OpenDyslexicNerdFont-Regular.otf") as &[u8],
+        ] {
+            let mut widths = Vec::new();
+            for active in [false, true] {
+                let mut ply = Ply::<ChartWidget>::new_headless(Dimensions::new(300.0, 100.0));
+                let body = fontdue::Font::from_bytes(body_bytes, fontdue::FontSettings::default())
+                    .unwrap();
+                let symbols = symbols.clone();
+                ply.set_measure_text_function(move |text, config| {
+                    let font = if config
+                        .font_asset
+                        .is_some_and(|a| std::ptr::eq(a, &SYMBOL_FONT))
+                    {
+                        &symbols
+                    } else {
+                        &body
+                    };
+                    let size = f32::from(config.font_size);
+                    Dimensions::new(
+                        text.chars()
+                            .map(|c| font.metrics(c, size).advance_width)
+                            .sum(),
+                        size,
+                    )
+                });
+                let mut ui = ply.begin();
+                ui.element()
+                    .width(fit!())
+                    .height(fixed!(28.0))
+                    .background_color(0x1E1B1B)
+                    .layout(|layout| {
+                        layout
+                            .direction(LeftToRight)
+                            .gap(6)
+                            .padding((0, 8, 0, 8))
+                            .align(CenterX, CenterY)
+                    })
+                    .children(|ui| {
+                        ui.text("Radar", |text| text.font_size(12).color(0xE8E0DC));
+                        toolbar_check_mark(ui, active);
+                    });
+                let commands = ui.eval();
+                let parent = commands
+                    .iter()
+                    .find(|c| matches!(c.config, RenderCommandConfig::Rectangle(_)))
+                    .unwrap();
+                widths.push(parent.bounding_box.width);
+                let checks: Vec<_> = commands
+                    .iter()
+                    .filter_map(|c| match &c.config {
+                        RenderCommandConfig::Text(t) if t.text == nf::CHECK => Some(t),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(checks.len(), usize::from(active));
+                if let Some(glyph) = checks.first() {
+                    assert!(
+                        glyph
+                            .font_asset
+                            .is_some_and(|a| std::ptr::eq(a, &SYMBOL_FONT))
+                    );
+                    assert_eq!(glyph.font_size, 10);
+                }
+            }
+            assert_eq!(widths[0], widths[1]);
+        }
+    }
 
     #[test]
     fn nhc_marker_uses_symbol_font_and_keeps_label_aligned() {
