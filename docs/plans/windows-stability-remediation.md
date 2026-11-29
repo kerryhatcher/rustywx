@@ -554,7 +554,7 @@ Add to `mod tests` in `app/src/cache.rs` (extend its `use super::{...}` with `bo
     }
 ```
 
-- [ ] **Step 2: Run the tests to verify they fail.** Run `cargo test -p rustywx --lib rle:: cache::`. Expected: compile errors for `decompress_bounded` and `bounded_capacity`.
+- [ ] **Step 2: Run the tests to verify they fail.** Run `cargo test -p rustywx --lib rle:: && cargo test -p rustywx --lib cache::`. Expected: compile errors for `decompress_bounded` and `bounded_capacity`.
 
 - [ ] **Step 3: Implement.**
 
@@ -635,7 +635,7 @@ fn bounded_capacity(declared: u32, remaining: usize) -> usize {
 
 4. In `decode_sweeps`, replace the two `Vec::with_capacity(gate_count as usize)` with `Vec::with_capacity(bounded_capacity(gate_count, r.remaining()))`.
 
-- [ ] **Step 4: Run the tests to verify they pass.** Run `cargo test -p rustywx --lib rle:: cache::`. Expected: all pass, including the 4 new tests.
+- [ ] **Step 4: Run the tests to verify they pass.** Run `cargo test -p rustywx --lib rle:: && cargo test -p rustywx --lib cache::`. Expected: all pass, including the 4 new tests.
 
 - [ ] **Step 5: Commit.** `git commit -am "fix(cache): bound RLE output and pre-allocation on corrupt input"`
 
@@ -940,9 +940,13 @@ pub fn entries_to_evict(
 use crate::cache::{bytes_to_scan, scan_to_bytes};
 use crate::fsutil;
 use crate::model::ScanData;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+/// Upper bound on an on-disk compressed scan file before reading into memory,
+/// so a multi-GB corrupt file becomes a cache miss instead of OOMing.
+const MAX_COMPRESSED_BYTES: u64 = MAX_DECODED_BYTES as u64;
 
 #[derive(Clone, Debug)]
 pub struct ScanCache {
@@ -1006,17 +1010,26 @@ impl ScanCache {
     /// atime is off by default on NTFS).
     pub fn load_blocking(&self, site: &str) -> Option<ScanData> {
         let path = self.dir.as_ref()?.join(scan_file_name(site));
-        let compressed = match std::fs::read(&path) {
-            Ok(b) => b,
+        let file = match std::fs::File::open(&path) {
+            Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
             Err(e) => {
                 eprintln!("Warning: reading {}: {e}", path.display());
                 return None;
             }
         };
-        match crate::rle::decompress_bounded(&compressed, MAX_DECODED_BYTES)
-            .and_then(|raw| bytes_to_scan(&raw))
-        {
+        let mut compressed = Vec::new();
+        if let Err(e) = file.take(MAX_COMPRESSED_BYTES + 1).read_to_end(&mut compressed) {
+            eprintln!("Warning: reading {}: {e}", path.display());
+            return None;
+        }
+        let decoded = if compressed.len() as u64 > MAX_COMPRESSED_BYTES {
+            Err(format!("compressed file exceeds {MAX_COMPRESSED_BYTES} bytes"))
+        } else {
+            crate::rle::decompress_bounded(&compressed, MAX_DECODED_BYTES)
+                .and_then(|raw| bytes_to_scan(&raw))
+        };
+        match decoded {
             Ok(scan) => {
                 let _ = std::fs::File::options()
                     .write(true)
@@ -1656,7 +1669,7 @@ In `adeck_fetch.rs`, after its module doc, add `pub use crate::net_port::{NetPol
 
 - [ ] **Step 4: Run all tests.** Run `cargo test --all-features && cargo clippy --all-targets --all-features -- -D warnings`. Expected: everything passes, including every existing `adeck_fetch::` test unchanged.
 
-- [ ] **Step 5: Commit.** `git commit -am "refactor(net): move NetPort and PlyNet to a shared net_port module"`
+- [ ] **Step 5: Commit.** `git add app/src/net_port.rs && git commit -am "refactor(net): move NetPort and PlyNet to a shared net_port module"`
 
 ---
 
@@ -2645,9 +2658,34 @@ Replace the `// Poll geocode results.` block with the following. The timeout arm
         let mut net = FakeNet::default();
         st.start(0.0, &mut net);
         assert!(st.poll(PHASE1_TIMEOUT_SECS - 0.1, &mut net).is_none());
-        assert!(st.poll(PHASE1_TIMEOUT_SECS, &mut net).is_none());
-        assert!(matches!(st.poll(PHASE1_TIMEOUT_SECS + 0.1, &mut net), Some(Err(_))));
+        assert!(matches!(st.poll(PHASE1_TIMEOUT_SECS, &mut net), Some(Err(_))));
         assert!(net.live.is_empty(), "{:?}", net.live);
+        assert!(!st.is_fetching());
+    }
+
+    #[test]
+    fn nhc_phase1_failure_delivers_error_before_next_start_guard() {
+        let mut st = NhcFetchState::new();
+        let mut retry = crate::net_feed::RetryClock::new(RETRY, "nhc");
+        let mut net = FakeNet::default();
+        // Frame 1: start phase 1; server responds with an error.
+        assert!(retry.is_due(0.0));
+        st.start(0.0, &mut net);
+        net.respond(NET_ID_CURRENT_STORMS, NetPoll::Done(Err("offline".into())));
+        // Poll runs before the start guard and delivers Err immediately.
+        let mut failed_calls = 0;
+        if let Some(Err(_)) = st.poll(1.0, &mut net) {
+            retry.failed(1.0);
+            failed_calls += 1;
+        }
+        assert_eq!(failed_calls, 1);
+        assert!(!st.is_fetching());
+        // Frame 2 (and same-frame start guard): backoff prevents a new Phase1 cycle.
+        assert!(!retry.is_due(1.0));
+        assert!(!retry.is_due(2.0));
+        if !st.is_fetching() && retry.is_due(2.0) {
+            st.start(2.0, &mut net);
+        }
         assert!(!st.is_fetching());
     }
 
@@ -2774,10 +2812,9 @@ fn take_response(net: &mut impl NetPort, id: &str) -> Option<std::result::Result
             None if now - started_at >= PHASE1_TIMEOUT_SECS => {
                 net.cancel(NET_ID_CURRENT_STORMS);
                 cancel_gis(net);
-                self.phase = NhcFetchPhase::Error(format!(
+                Some(Err(anyhow!(
                     "CurrentStorms.json: timed out after {PHASE1_TIMEOUT_SECS} s"
-                ));
-                None
+                )))
             }
             None => {
                 self.phase = NhcFetchPhase::Phase1 { started_at, gis };
@@ -2785,8 +2822,7 @@ fn take_response(net: &mut impl NetPort, id: &str) -> Option<std::result::Result
             }
             Some(Err(e)) => {
                 cancel_gis(net);
-                self.phase = NhcFetchPhase::Error(format!("CurrentStorms.json: {e}"));
-                None
+                Some(Err(anyhow!("CurrentStorms.json: {e}")))
             }
             Some(Ok(body)) => {
                 let [gis_cone, gis_track, gis_points, gis_ww] = gis;
@@ -2864,15 +2900,11 @@ In the initializer: `nhc_retry: rustywx::net_feed::RetryClock::new(nhc::RETRY, "
 - [ ] **Step 2: Frame loop.** Replace the `// ── Fire NHC fetch` and `// ── Poll NHC fetch state machine` blocks with:
 
 ```rust
-        // ── NHC: start when due (refresh or backoff; review C2) ──────────
+        // ── NHC: poll before start so any pending Error (e.g. from
+        // reject_metadata) or immediate Phase1 Err reaches nhc_retry.failed
+        // before is_due(now) can start a new cycle (review C2) ────────────
         // M13: never refresh faster than once a minute, whatever the setting.
         let nhc_refresh = state.settings.nhc_refresh_secs.max(60) as f64;
-        if !state.nhc_fetch.is_fetching()
-            && nhc_parse_generation.is_none()
-            && state.nhc_retry.is_due(now)
-        {
-            state.nhc_fetch.start(now, &mut ply_net);
-        }
         if let Some(result) = state.nhc_fetch.poll(now, &mut ply_net) {
             match result {
                 Ok(nhc::NhcPoll::Metadata(bodies)) => {
@@ -2890,6 +2922,12 @@ In the initializer: `nhc_retry: rustywx::net_feed::RetryClock::new(nhc::RETRY, "
                     }
                 }
             }
+        }
+        if !state.nhc_fetch.is_fetching()
+            && nhc_parse_generation.is_none()
+            && state.nhc_retry.is_due(now)
+        {
+            state.nhc_fetch.start(now, &mut ply_net);
         }
 ```
 
@@ -3445,7 +3483,7 @@ The `windows` CI job from PR 0 (Task 24 Steps 1–3) compiles the `cfg(windows)`
 - A forced panic (temporarily add `panic!()` after the settings load in a scratch build) shows the message box and writes `crash.log` with a backtrace.
 - `rustywx.exe --version | Out-String` in pwsh still prints the version, because piped handles are inherited even by GUI-subsystem exes.
 
-- [ ] **Step 6: Commit.** `git commit -am "fix(windows): GUI subsystem, panic hook with crash log, stderr to app.log"`
+- [ ] **Step 6: Commit.** `git add app/src/crash_log.rs && git commit -am "fix(windows): GUI subsystem, panic hook with crash log, stderr to app.log"`
 
 ---
 
@@ -3529,7 +3567,7 @@ Add `pub mod text;` to `lib.rs`.
     }
 ```
 
-Run `cargo test -p rustywx --lib text:: nhc::`. Expected: `truncate_chars` doesn't compile; once it exists, the NHC tests **panic** with `byte index ... is out of range` or `is not a char boundary`.
+Run `cargo test -p rustywx --lib text:: && cargo test -p rustywx --lib nhc::`. Expected: `truncate_chars` doesn't compile; once it exists, the NHC tests **panic** with `byte index ... is out of range` or `is not a char boundary`.
 
 - [ ] **Step 3: Implement `truncate_chars`.** Insert above `#[cfg(test)]` in `text.rs`:
 
@@ -4521,7 +4559,7 @@ The format matches `sha256sum`, so `sha256sum -c` works on it.
 
 **Goal:** Replace ply `net` for every feed with `app/src/http.rs` on reqwest 0.13. reqwest is already in the build via nexrad-data. This gives real per-request timeouts (C3), the Windows certificate store (H1; reqwest's `rustls` feature uses `rustls-platform-verifier`), the system proxy (H1; the `system-proxy` feature reads the registry), true cancellation (`JoinHandle::abort()` frees the socket), and conditional GETs through response headers (M13, and spaghetti's ETag follow-up).
 
-**Why it's cheap after Phase 1b:** every feed already talks to `net_port::NetPort`. Phase 5 adds one implementation, `HttpNet`, and swaps `PlyNet` for it where `ply_net` is constructed in `main.rs` and in `handle_input`. `net_feed`, `nhc`, `adeck_fetch`, and the parsers don't change.
+**Why it's cheap after Phase 1b:** every periodic feed already talks to `net_port::NetPort`. Phase 5 adds one implementation, `HttpNet`, swaps `PlyNet` for it where `ply_net` is constructed in `main.rs` and in `handle_input`, and migrates the geocoder helpers (`fire_geo`, `poll_geo`, `cancel_geo` — left calling Ply directly in Task 11) onto `NetPort` / `HttpNet` so location search gets the same timeouts, TLS roots, and system proxy. `net_feed`, `nhc`, `adeck_fetch`, and the parsers don't change.
 
 **Design sketch** (research section A, "End state"):
 - Dependency: `reqwest = { version = "0.13", default-features = false, features = ["rustls", "system-proxy", "gzip"] }`.
@@ -4537,7 +4575,7 @@ The format matches `sha256sum`, so `sha256sum -c` works on it.
 - Keep `PlyNet` behind `cfg(target_arch = "wasm32")` only if a web build is still a goal (the research found no active one).
 - Remove the Task 14 `ureq` feature line and the `USER_GUIDE.md` proxy caveat about PAC once verified.
 
-**Tasks to detail when scheduled:** (1) `HttpNet` with tests against a local `tokio` TCP listener that never responds, proving abort and timeout; (2) swap the transport behind a setting or env var for a soak period; (3) conditional GET; (4) remove ureq's direct dependency; (5) **[verify on Windows]** behind TLS inspection (corporate CA in the Windows store) and behind a registry proxy.
+**Tasks to detail when scheduled:** (1) `HttpNet` with tests against a local `tokio` TCP listener that never responds, proving abort and timeout; (2) migrate geocoder (`fire_geo`, `poll_geo`, `cancel_geo`) behind `NetPort` / `HttpNet` and swap the transport behind a setting or env var for a soak period; (3) conditional GET; (4) remove ureq's direct dependency; (5) **[verify on Windows]** behind TLS inspection (corporate CA in the Windows store) and behind a registry proxy.
 
 ---
 
