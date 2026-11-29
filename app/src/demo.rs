@@ -163,7 +163,8 @@ mod tests {
 
     #[test]
     fn parse_args_existing_path_becomes_file_request() {
-        let path = std::env::temp_dir().join("KTLX20130520_201643_V06.gz");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("KTLX20130520_201643_V06.gz");
         std::fs::write(&path, b"stub").unwrap();
         let req = parse_args(["--demo".to_string(), path.display().to_string()].into_iter())
             .unwrap()
@@ -174,7 +175,6 @@ mod tests {
         }
         // Site is derived from the canonical volume filename.
         assert_eq!(req.site_id().unwrap(), "KTLX");
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

@@ -39,6 +39,7 @@ objc2 = "0.6"
 objc2-core-location = { version = "0.3", features = ["CLLocation", "CLLocationManager"] }
 
 [dev-dependencies]
+tempfile = "3"
 tokio = { version = "1", features = ["rt", "macros"] }
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 fontdue = "=0.9.3"

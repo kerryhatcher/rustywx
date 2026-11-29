@@ -25,6 +25,7 @@ async fn fetches_and_decodes_latest_kjgx_volume() {
         .iter()
         .flat_map(|r| r.gates.iter().flatten().copied())
         .collect();
+    assert!(!values.is_empty(), "sweep should contain populated gates");
     assert!(
         values.iter().all(|v| (-35.0..=95.0).contains(v)),
         "dBZ range check failed"

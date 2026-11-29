@@ -331,7 +331,8 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let path = std::env::temp_dir().join("not-a-volume.bin");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("not-a-volume.bin");
         std::fs::write(&path, b"junk").unwrap();
         let req = crate::demo::DemoRequest::File(path.clone());
         let err = match rt.block_on(fetch_demo_scan(&req, None)) {
@@ -339,7 +340,6 @@ mod tests {
             Ok(_) => panic!("expected an error for an unparsable volume name"),
         };
         assert!(err.to_string().contains("timestamp"), "got: {err:#}");
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
