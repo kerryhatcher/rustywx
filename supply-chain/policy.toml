@@ -1,0 +1,6 @@
+# Read by scripts/vet_policy.py, not by cargo-vet.
+# Ceiling for [[exemptions]] in config.toml: the baseline recorded on 2026-11-29
+# by `cargo vet init` on the locked graph. It may only shrink; raising it needs
+# an owner-reviewed commit that explains each new unaudited crate. CODEOWNERS
+# enforcement is prospective (issue #44).
+max-exemptions = 393

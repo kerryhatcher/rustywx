@@ -1,0 +1,26 @@
+name: Install cargo-vet
+description: >-
+  Install the official mozilla/cargo-vet release binary for x86_64 Linux,
+  pinned by version and SHA-256. cargo-vet 0.10.4 is not published to crates.io
+  and the pinned taiki-e/install-action only knows 0.10.0, so the release
+  asset is checked here. Keep VET_VERSION in step with scripts/vet_policy.py.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        VET_VERSION: "0.10.4"
+        VET_SHA256: e367f8ac156208711511274abab0c309e19ed0f11ef2bbe8a7b0294f824cb032
+      run: |
+        set -euo pipefail
+        asset=cargo-vet-x86_64-unknown-linux-gnu.tar.xz
+        dir="$RUNNER_TEMP/cargo-vet"
+        mkdir -p "$dir"
+        curl --proto '=https' --tlsv1.2 -fsSL --retry 3 \
+          -o "$dir/$asset" \
+          "https://github.com/mozilla/cargo-vet/releases/download/v${VET_VERSION}/${asset}"
+        echo "${VET_SHA256}  $dir/$asset" | sha256sum --check --strict -
+        tar -xJf "$dir/$asset" -C "$dir" --strip-components=1 \
+          cargo-vet-x86_64-unknown-linux-gnu/cargo-vet
+        echo "$dir" >> "$GITHUB_PATH"
+        "$dir/cargo-vet" vet --version

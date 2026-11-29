@@ -1,0 +1,3 @@
+# Cargo Audit prefers this project config over the user's cargo-home config.
+[yanked]
+enabled = true

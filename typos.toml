@@ -4,6 +4,7 @@
 [files]
 extend-exclude = [
     "Cargo.lock",
+    "supply-chain/config.toml",
     "target/",
     "app/target/",
     "docs/research/",

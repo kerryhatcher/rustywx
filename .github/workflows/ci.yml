@@ -128,32 +128,51 @@ jobs:
       - run: cargo test --locked --doc
 
   # ── Security audit (cargo-audit) ────────────────────────────
+  # Same command as `just audit`; exceptions come only from deny.toml.
   audit:
     name: cargo audit
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
-      - uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998  # v2.0.0
+      - uses: taiki-e/install-action@07b4745e0c39a41822af610387492e3e53aa222b  # v2
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          # RUSTSEC-2026-0192: ttf-parser 0.21.1 unmaintained, transitive via
-          # ply-engine -> macroquad-ply -> fontdue. No upstream fix available.
-          # RUSTSEC-2026-0370/0371/0372: zvariant/zbus_names/zvariant_derive
-          # unmaintained, transitive via ply-engine -> accesskit_unix -> zbus
-          # (Linux AT-SPI accessibility backend).
-          # RUSTSEC-2026-0543: chrono unmaintained (direct + nexrad crates).
-          # See deny.toml for the full rationale; kept in sync with it here.
-          ignore: RUSTSEC-2026-0192,RUSTSEC-2026-0370,RUSTSEC-2026-0371,RUSTSEC-2026-0372,RUSTSEC-2026-0543
+          tool: cargo-audit@0.22.2
+      - uses: ./.github/actions/setup-supply-chain-python
+      - run: python3 -I scripts/advisory_policy.py audit
 
   # ── License + advisory + source check (cargo-deny) ─────────
+  # Same checks as `just deny`.
   deny:
     name: cargo deny
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
-      - uses: EmbarkStudios/cargo-deny-action@c3bbe7e4e3f7baeee1a3dd9aec0a3b2aded580fb  # v2.1.1
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9  # v1
         with:
-          command: check
+          toolchain: stable
+      - uses: taiki-e/install-action@07b4745e0c39a41822af610387492e3e53aa222b  # v2
+        with:
+          tool: cargo-deny@0.20.2
+      - uses: ./.github/actions/setup-supply-chain-python
+      # Identical to supply-chain.yml and `just deny`.
+      - run: python3 -I -m unittest discover -s scripts/tests
+      - run: python3 -I scripts/advisory_policy.py deny
+      - run: python3 -I scripts/check_target_deps.py
+
+  # ── Dependency review debt (cargo-vet) ─────────────────────
+  # Same commands as `just vet`. Exemptions are documented review debt, not
+  # audits; see docs/supply-chain.md. Not a required check.
+  vet:
+    name: cargo vet
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9  # v1
+        with:
+          toolchain: stable
+      - uses: ./.github/actions/install-cargo-vet
+      - uses: ./.github/actions/setup-supply-chain-python
+      - run: python3 -I scripts/vet_policy.py run
 
   # ── Secrets detection (gitleaks) ────────────────────────────
   gitleaks:

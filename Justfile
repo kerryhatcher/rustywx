@@ -38,19 +38,41 @@ msrv:
     cargo +$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "rustywx") | .rust_version') test --locked --release --all-features
 
 # ── Security ────────────────────────────────────────────────────
+# deny.toml holds the only advisory exception list (owner, UTC review-by,
+# category). The wrapper judges `cargo audit` against it and fails closed.
+# CI and the scheduled scan run these same recipes' commands.
+# Pinned tools (same pins as ci.yml and supply-chain.yml): cargo-audit 0.22.2,
+# cargo-deny 0.20.2, cargo-vet 0.10.4, python3 >= 3.11 (tomllib) and the one
+# Python dependency, hash-pinned PyYAML 6.0.3 (scripts/requirements.txt).
+# `just supply-chain-tools` checks them. If PyYAML is missing, run
+# `just supply-chain-venv` and export SUPPLY_CHAIN_PYTHON=target/supply-chain-venv/bin/python
+py := env_var_or_default("SUPPLY_CHAIN_PYTHON", "python3")
+
+supply-chain-venv:
+    python3 -m venv target/supply-chain-venv
+    target/supply-chain-venv/bin/python -m pip install --disable-pip-version-check --quiet --require-hashes -r scripts/requirements.txt
+    @echo "export SUPPLY_CHAIN_PYTHON=$PWD/target/supply-chain-venv/bin/python"
+
+supply-chain-tools:
+    {{quote(py)}} -I scripts/advisory_policy.py tools
+    {{quote(py)}} -I scripts/vet_policy.py tools
+
 audit:
-    # RUSTSEC-2026-0192: ttf-parser 0.21.1 unmaintained, transitive via
-    # ply-engine -> macroquad-ply -> fontdue. No upstream fix available.
-    # RUSTSEC-2026-0370/0371/0372: zvariant/zbus_names/zvariant_derive
-    # unmaintained, transitive via ply-engine -> accesskit_unix -> zbus
-    # (Linux AT-SPI accessibility backend).
-    # RUSTSEC-2026-0543: chrono unmaintained (direct + nexrad crates).
-    # See deny.toml for the full rationale; kept in sync with it and CI's
-    # audit job here.
-    cargo audit --ignore RUSTSEC-2026-0192 --ignore RUSTSEC-2026-0370 --ignore RUSTSEC-2026-0371 --ignore RUSTSEC-2026-0372 --ignore RUSTSEC-2026-0543
+    {{quote(py)}} -I scripts/advisory_policy.py audit
+
+audit-offline:
+    {{quote(py)}} -I scripts/advisory_policy.py audit -- --no-fetch --stale
 
 deny:
-    cargo deny check
+    {{quote(py)}} -I scripts/advisory_policy.py deny
+    {{quote(py)}} -I scripts/check_target_deps.py
+
+# cargo-vet: exemption policy (owner, UTC review-by, ceiling), then `cargo vet --locked`.
+vet:
+    {{quote(py)}} -I scripts/vet_policy.py run
+
+supply-chain-test:
+    {{quote(py)}} -I -m unittest discover -s scripts/tests
 
 # ── Secrets detection ───────────────────────────────────────────
 gitleaks:
@@ -81,7 +103,7 @@ pre-commit-install:
     pre-commit install --hook-type pre-push
 
 # ── Full CI suite (all checks in order) ─────────────────────────
-ci: fmt lint check test audit deny gitleaks typos
+ci: fmt lint check test audit deny vet supply-chain-test gitleaks typos
     @echo ""
     @echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
     @echo "  All CI checks passed ✓"
