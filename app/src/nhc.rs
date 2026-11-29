@@ -101,33 +101,18 @@ pub struct StormGis {
     pub name: String,
     pub storm_type: String,
     pub basin: String,
-    /// NHC bin number (e.g. `"AT14"`), from each layer's `binnumber`
-    /// property. Empty when a layer doesn't carry it. Matches
-    /// `StormMeta::bin_number` exactly (confirmed live: `ep212026` / `EP1`
-    /// / MapServer `binnumber` "EP1") and is the primary key
-    /// `parse_gis_storms` merges the cone/track/points/watches layers on,
-    /// with the old name-substring rule as a fallback only when it's
-    /// empty on either side (review N2) — a name substring match merged
-    /// one storm's track onto a different, unrelated storm's entry
-    /// whenever one name was a substring of another ("Four" inside
-    /// "Fourteen-E"), silently corrupting the storm it landed on.
+    /// NHC bin number used to merge layers, compared after trimming and ignoring case.
     pub bin_number: String,
     pub advisory_num: String,
-    /// Local-time advisory date/time string as NHC writes it (e.g.
-    /// `"200 PM MST Mon Oct 19 2026"`) — kept for display only. Not
-    /// parseable as a reliable UTC instant (no fixed format, local
-    /// timezone abbreviation), so `idp_filedate_ms` below is what the
-    /// freshness gate actually uses (review R2-1).
+    /// Local-time display string; suppression uses the track identity's UTC timestamp.
     pub advisory_date: String,
-    /// This feature's `idp_filedate` MapServer property: an
-    /// `esriFieldTypeDate` field, epoch milliseconds UTC, read with
-    /// `prop_i64` (not `prop_str`, which would see the JSON number and
-    /// return `""`). `None` when a layer doesn't carry it. Used by
-    /// `adeck_style::gis_advisory_confirmed_fresh` to compare the
-    /// advisory's real issue time against the OFCL cycle it would
-    /// suppress — `advisory_date`'s local, non-fixed-format string can't
-    /// do that safely (review R2-1).
+    /// Cone timestamp, overwritten by the track timestamp when present, for display
+    /// and compatibility. Suppression uses `track_identity` instead.
     pub idp_filedate_ms: Option<i64>,
+    /// Identity and timestamp from the feature whose geometry is stored in `track`.
+    /// Bins recycle and GIS layers and CurrentStorms can lag each other (R2-5).
+    #[serde(default)]
+    pub track_identity: Option<GisTrackIdentity>,
     /// Forecast cone polygon rings.
     pub cone: Vec<Ring>,
     /// Forecast track line (single ring of points).
@@ -136,6 +121,14 @@ pub struct StormGis {
     pub points: Vec<(f64, f64, String)>,
     /// Watch/warning coastal segments: (lat, lon) pairs with a type label.
     pub watches_warnings: Vec<(Ring, String)>,
+}
+
+/// Identity of the forecast-track feature whose geometry is in `StormGis::track`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GisTrackIdentity {
+    pub basin: String,
+    pub storm_num: u32,
+    pub idp_filedate_ms: Option<i64>,
 }
 
 /// Complete NHC data bundle.
@@ -760,6 +753,61 @@ fn prop_i64(feature: &Value, key: &str) -> Option<i64> {
     feature.get("properties")?.get(key)?.as_i64()
 }
 
+/// Normalize supported basin codes; CurrentStorms uses AT for Atlantic, GIS uses AL.
+pub fn canonical_basin(code: &str) -> Option<&'static str> {
+    match code.trim().to_ascii_uppercase().as_str() {
+        "AL" | "AT" => Some("AL"),
+        "EP" => Some("EP"),
+        "CP" => Some("CP"),
+        _ => None,
+    }
+}
+
+/// Extract a basin and nonzero storm number from a CurrentStorms ID.
+pub fn storm_id_identity(id: &str) -> Option<(&'static str, u32)> {
+    let b = id.trim().as_bytes();
+    if b.len() < 4
+        || !b[..2].iter().all(u8::is_ascii_alphabetic)
+        || !b[2..4].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    let basin = canonical_basin(std::str::from_utf8(&b[..2]).ok()?)?;
+    let num = u32::from(b[2] - b'0') * 10 + u32::from(b[3] - b'0');
+    (num != 0).then_some((basin, num))
+}
+
+/// Compare nonempty bin numbers after trimming and ignoring ASCII case.
+pub fn bins_match(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim(), b.trim());
+    !a.is_empty() && !b.is_empty() && a.eq_ignore_ascii_case(b)
+}
+
+fn prop_storm_num(feature: &Value, key: &str) -> Option<u32> {
+    let value = feature.get("properties")?.get(key)?;
+    let num = if let Some(n) = value.as_f64() {
+        if !n.is_finite() || n.fract() != 0.0 || !(1.0..=99.0).contains(&n) {
+            return None;
+        }
+        n as u32
+    } else {
+        let text = value.as_str()?.trim();
+        if text.is_empty() || text.len() > 3 || !text.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        text.parse().ok()?
+    };
+    (1..=99).contains(&num).then_some(num)
+}
+
+fn parse_track_identity(feature: &Value) -> Option<GisTrackIdentity> {
+    Some(GisTrackIdentity {
+        basin: canonical_basin(&prop_str(feature, "basin"))?.to_string(),
+        storm_num: prop_storm_num(feature, "stormnum")?,
+        idp_filedate_ms: prop_i64(feature, "idp_filedate"),
+    })
+}
+
 /// Extract rings from a single GeoJSON feature.
 fn extract_rings_for_feature(feature: &Value) -> Vec<Ring> {
     let Some(geometry) = feature.get("geometry") else {
@@ -817,15 +865,15 @@ fn find_storm_mut<'a>(
     bin_number: &str,
     name: &str,
 ) -> Option<&'a mut StormGis> {
-    if !bin_number.is_empty() {
+    if !bin_number.trim().is_empty() {
         return storms
             .iter()
-            .position(|s| !s.bin_number.is_empty() && s.bin_number.eq_ignore_ascii_case(bin_number))
+            .position(|s| bins_match(&s.bin_number, bin_number))
             .and_then(|pos| storms.get_mut(pos));
     }
     storms
         .iter_mut()
-        .find(|s| s.bin_number.is_empty() && name.contains(&s.name))
+        .find(|s| s.bin_number.trim().is_empty() && name.contains(&s.name))
 }
 
 /// Parse all GIS storm data from four MapServer layer JSON responses.
@@ -854,6 +902,7 @@ pub fn parse_gis_storms(
                 advisory_num: prop_str(feature, "advisnum"),
                 advisory_date: prop_str(feature, "advdate"),
                 idp_filedate_ms: prop_i64(feature, "idp_filedate"),
+                track_identity: None,
                 cone: extract_rings_for_feature(feature),
                 track: Vec::new(),
                 points: Vec::new(),
@@ -862,10 +911,7 @@ pub fn parse_gis_storms(
         }
     }
 
-    // Merge track data. The track layer's own `idp_filedate` overwrites
-    // the cone's if present: it's the record for the track actually drawn
-    // and checked for staleness (review R2-1), so it takes precedence
-    // over the cone layer's possibly-older copy of the same field.
+    // Preserve the track timestamp for display; suppression uses the track identity.
     if let Some(track) = track_json
         && let Some(features) = track.get("features").and_then(Value::as_array)
     {
@@ -873,7 +919,13 @@ pub fn parse_gis_storms(
             let name = prop_str(feature, "stormname");
             let bin = prop_str(feature, "binnumber");
             if let Some(storm) = find_storm_mut(&mut storms, &bin, &name) {
-                storm.track = extract_rings_for_feature(feature);
+                let rings = extract_rings_for_feature(feature);
+                storm.track_identity = if rings.is_empty() {
+                    None
+                } else {
+                    parse_track_identity(feature)
+                };
+                storm.track = rings;
                 if let Some(ms) = prop_i64(feature, "idp_filedate") {
                     storm.idp_filedate_ms = Some(ms);
                 }
@@ -1449,6 +1501,108 @@ mod tests {
             w.finish().unwrap();
         }
         buf.into_inner()
+    }
+
+    #[test]
+    fn track_identity_helpers_validate_inputs() {
+        for (code, expected) in [
+            ("AT", Some("AL")),
+            (" al ", Some("AL")),
+            ("ep", Some("EP")),
+            ("CP", Some("CP")),
+            ("WP", None),
+            ("", None),
+        ] {
+            assert_eq!(canonical_basin(code), expected);
+        }
+        for (id, expected) in [
+            ("al152026", Some(("AL", 15))),
+            ("EP022026", Some(("EP", 2))),
+            ("cp012026", Some(("CP", 1))),
+            ("al1", None),
+            ("aé152026", None),
+            ("al1５2026", None),
+            ("al002026", None),
+            ("wp152026", None),
+        ] {
+            assert_eq!(storm_id_identity(id), expected);
+        }
+        assert!(bins_match("AT2", " at2 "));
+        assert!(!bins_match("", " "));
+        assert!(!bins_match("AT2", "AT12"));
+        for (v, expected) in [
+            (serde_json::json!(15.0), Some(15)),
+            (serde_json::json!(15), Some(15)),
+            (serde_json::json!("015"), Some(15)),
+            (serde_json::json!(" 2 "), Some(2)),
+            (serde_json::json!(0), None),
+            (serde_json::json!(100), None),
+            (serde_json::json!(15.5), None),
+            (serde_json::json!("x"), None),
+            (serde_json::json!(null), None),
+        ] {
+            assert_eq!(
+                prop_storm_num(
+                    &serde_json::json!({"properties":{"stormnum":v}}),
+                    "stormnum"
+                ),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn track_identity_follows_stored_geometry_and_its_own_properties() {
+        let cone = serde_json::json!({"features":[{"properties":{"stormname":"Nadine","basin":"AL","binnumber":"AT2","stormnum":12.0,"idp_filedate":1000},"geometry":null}]});
+        let mut track = serde_json::json!({"features":[{"properties":{"stormname":"Nadine","basin":"AL","binnumber":" at2 ","stormnum":15.0,"idp_filedate":2000},"geometry":{"type":"LineString","coordinates":[[-80,10],[-81,11]]}}]});
+        let parsed = parse_gis_storms(Some(&cone), Some(&track), None, None);
+        assert!(!parsed[0].track.is_empty());
+        assert_eq!(
+            parsed[0].track_identity,
+            Some(GisTrackIdentity {
+                basin: "AL".into(),
+                storm_num: 15,
+                idp_filedate_ms: Some(2000)
+            })
+        );
+        track["features"][0]["properties"]
+            .as_object_mut()
+            .unwrap()
+            .remove("idp_filedate");
+        let parsed = parse_gis_storms(Some(&cone), Some(&track), None, None);
+        assert_eq!(parsed[0].idp_filedate_ms, Some(1000));
+        assert_eq!(
+            parsed[0].track_identity.as_ref().unwrap().idp_filedate_ms,
+            None
+        );
+        track["features"][0]["properties"]
+            .as_object_mut()
+            .unwrap()
+            .remove("stormnum");
+        assert!(
+            parse_gis_storms(Some(&cone), Some(&track), None, None)[0]
+                .track_identity
+                .is_none()
+        );
+        track["features"][0]["properties"]["stormnum"] = serde_json::json!(15);
+        track["features"][0]["properties"]["basin"] = serde_json::json!("WP");
+        assert!(
+            parse_gis_storms(Some(&cone), Some(&track), None, None)[0]
+                .track_identity
+                .is_none()
+        );
+        track["features"][0]["properties"]["basin"] = serde_json::json!("AL");
+        let mut empty = track["features"][0].clone();
+        empty["geometry"] = serde_json::Value::Null;
+        track["features"].as_array_mut().unwrap().push(empty);
+        let parsed = parse_gis_storms(Some(&cone), Some(&track), None, None);
+        assert!(parsed[0].track.is_empty());
+        assert!(parsed[0].track_identity.is_none());
+        assert!(
+            parse_gis_storms(Some(&cone), None, None, None)[0]
+                .track_identity
+                .is_none()
+        );
     }
 
     #[test]

@@ -627,69 +627,8 @@ pub fn stale_suffix(line: &str, stale: bool) -> String {
 }
 
 /// Canonical two-letter ATCF basin code. `CurrentStorms.json`'s
-/// `binNumber` (`StormMeta::bin_number`, e.g. `"AT2"`) prefixes the
-/// Atlantic `"AT"`, but NHC's live ArcGIS MapServer (`StormGis::basin`)
-/// returns `"AL"` for the same basin — confirmed against the real feed and
-/// an archived Atlantic shapefile (`al142024`, Hurricane Milton) during
-/// review (fix-round 2, reopened Important 1). EP and CP agree between the
-/// two systems, so only the Atlantic pair needs aliasing; this normalizes
-/// `"AT"` to `"AL"` so both sides compare equal.
-fn canonical_basin(basin: &str) -> String {
-    let basin = basin.trim().to_ascii_uppercase();
-    if basin == "AT" {
-        "AL".to_string()
-    } else {
-        basin
-    }
-}
-
-/// True when `bin_number` (`StormMeta`, e.g. `"AT2"`) and `gis_basin`
-/// (`StormGis::basin`, e.g. `"AL"` for Atlantic, `"EP"`/`"CP"` otherwise)
-/// name the same ATCF basin, via `canonical_basin`. Required alongside the
-/// name match in `gis_track_shown_for`: NHC basin-numbers invests and
-/// short/common names from 1 within each basin, so a name match alone
-/// can't rule out two different-basin storms.
-///
-/// Round 1 of this fix compared `bin_number`'s *prefix* directly against
-/// `gis_basin` with no aliasing, which silently never matched any Atlantic
-/// storm (`"AT9".starts_with("AL")` is false) — the basin check, and so
-/// the whole OFCL-suppression fix, was dead code for the one basin this
-/// app's primary use case cares about most. This takes `bin_number`'s
-/// first two characters as its own basin code (rather than relying on
-/// `starts_with`, which only happened to work before because the two
-/// strings were being compared literally) and canonicalizes both sides
-/// before comparing.
-fn basin_matches(bin_number: &str, gis_basin: &str) -> bool {
-    let gis_basin = gis_basin.trim();
-    if gis_basin.is_empty() {
-        return false;
-    }
-    let bin_basin: String = bin_number.trim().chars().take(2).collect();
-    if bin_basin.is_empty() {
-        return false;
-    }
-    canonical_basin(&bin_basin) == canonical_basin(gis_basin)
-}
-
-/// True only when the GIS advisory's real issue time (`idp_filedate_ms`,
-/// `StormGis` — an `esriFieldTypeDate` epoch-ms field, the same on every
-/// MapServer layer) can be positively confirmed to be at least as new as
-/// the OFCL cycle it would suppress. The advisory for cycle T is issued
-/// about T+3h and the one before it about T-3h, so a plain `>=` comparison
-/// separates them cleanly once both sides are real UTC instants (review
-/// R2-1's fix).
-///
-/// Missing or unparsable input — no `idp_filedate_ms`, or no OFCL cycle to
-/// compare against — returns `false`, i.e. does **not** confirm freshness,
-/// so the caller does not suppress and both tracks are shown instead. This
-/// replaces an earlier version that parsed `StormGis::advisory_date` (a
-/// free-form **local-time** string like `"200 PM MST Mon Oct 19 2026"`,
-/// never a fixed `%Y-%m-%d`) and failed *open* on a parse failure — which
-/// is every real advisory, since the format assumption never matched live
-/// data. That made the gate a no-op that always suppressed, exactly the
-/// unsafe direction review R2-1 found: the newer a-deck OFCL silently
-/// hidden behind an older violet advisory track whenever the GIS feed
-/// lagged a cycle or more behind CurrentStorms/the a-deck.
+/// Confirm the stored track feature's UTC timestamp is at least the OFCL cycle.
+/// Missing timestamps leave the OFCL track eligible to draw.
 fn gis_advisory_confirmed_fresh(
     idp_filedate_ms: Option<i64>,
     ofcl_cycle_unix: Option<i64>,
@@ -701,43 +640,13 @@ fn gis_advisory_confirmed_fresh(
     adv_unix >= cycle_unix
 }
 
-/// True when `storm_id`'s a-deck OFCL track already has a matching, live,
-/// currently-drawn NHC advisory GIS track, so the OFCL track should be
-/// suppressed rather than drawn as a second, possibly-diverging "official"
-/// track (review S4: a-deck OFCL "can differ from official NHC products"
-/// per the ATCF README, and can lag the live advisory — see review S8).
-///
-/// **Matching (review N2/N3):** primarily on `meta.bin_number ==
-/// g.bin_number` (both sides' NHC bin number, e.g. `"AT14"`/`"EP1"`,
-/// confirmed to match exactly live) when both are non-empty — this is an
-/// unambiguous per-storm key, unlike a name. Name is used only as a
-/// fallback, for a layer that doesn't carry `binnumber`, and even then
-/// requires an **exact**, case-insensitive, trimmed match plus a basin
-/// match (`basin_matches`): depression names are often plain numbers
-/// (`"Four"` is a substring of `"Fourteen-E"`), so a plain substring rule —
-/// which is what `nhc.rs`'s own layer-to-layer merge used before review N2
-/// — produces real false positives, and a renamed storm (TD -> named
-/// storm) or an EP/CP crossover can break an exact name match outright
-/// (review N3). `storm_id` is looked up in `metas` (`StormMeta::id` is the
-/// same CurrentStorms id `GuidanceStore` keys on) to get its bin number,
-/// bare name, and basin.
-///
-/// **Freshness (review N7/R2-1):** also requires `gis_advisory_confirmed_fresh`
-/// against `ofcl_cycle_unix` (the candidate OFCL track's own selected
-/// cycle, `ProjectedTrack::cycle_unix` / `cycle_time_unix(StormGuidance::init)`),
-/// so a GIS feed that's stuck on an old advisory while the a-deck OFCL
-/// keeps advancing doesn't suppress the newer official forecast in favour
-/// of stale advisory data. Unlike `basin_matches`/the name fallback above,
-/// this check fails *closed*: unknown freshness data means no suppression,
-/// not "assume it's fine" (see `gis_advisory_confirmed_fresh`'s own doc).
-///
-/// `show_gis_track` should be the live `NhcOverlayState::show_track`
-/// toggle, and the match also requires the candidate `StormGis::track` to
-/// be non-empty: `draw_nhc_overlays` only actually draws the advisory track
-/// when both hold, so without this check turning the GIS track layer off
-/// (or a storm whose GIS track is still empty) would suppress OFCL while
-/// drawing nothing official at all — worse than the original bug (review
-/// fix-round finding).
+/// Check whether the GIS track toggle is enabled with parsed geometry and a
+/// matching, fresh track, making OFCL eligible for suppression. Bins recycle
+/// and feeds can lag (R2-5), so the identity must come from the track feature
+/// whose geometry is stored. When either bin is empty, exact trimmed names
+/// match and the basin comes from the storm ID, never the cone. Freshness uses
+/// the track's own timestamp, never the cone's. Missing inputs fail closed.
+/// `draw_nhc_overlays` can still cull every segment outside the viewport.
 pub fn gis_track_shown_for(
     storm_id: &str,
     metas: &[crate::nhc::StormMeta],
@@ -751,19 +660,25 @@ pub fn gis_track_shown_for(
     let Some(meta) = metas.iter().find(|m| m.id.eq_ignore_ascii_case(storm_id)) else {
         return false;
     };
+    let Some((basin, number)) = crate::nhc::storm_id_identity(&meta.id) else {
+        return false;
+    };
     gis_storms.iter().any(|g| {
-        if g.track.is_empty() {
+        let Some(identity) = &g.track_identity else {
             return false;
-        }
-        let same_storm = if !meta.bin_number.is_empty() && !g.bin_number.is_empty() {
-            meta.bin_number.eq_ignore_ascii_case(&g.bin_number)
-        } else {
-            let name = meta.name.trim();
-            !name.is_empty()
-                && g.name.trim().eq_ignore_ascii_case(name)
-                && basin_matches(&meta.bin_number, &g.basin)
         };
-        same_storm && gis_advisory_confirmed_fresh(g.idp_filedate_ms, ofcl_cycle_unix)
+        let same_bin_or_name =
+            if !meta.bin_number.trim().is_empty() && !g.bin_number.trim().is_empty() {
+                crate::nhc::bins_match(&meta.bin_number, &g.bin_number)
+            } else {
+                let name = meta.name.trim();
+                !name.is_empty() && g.name.trim().eq_ignore_ascii_case(name)
+            };
+        !g.track.is_empty()
+            && identity.basin == basin
+            && identity.storm_num == number
+            && same_bin_or_name
+            && gis_advisory_confirmed_fresh(identity.idp_filedate_ms, ofcl_cycle_unix)
     })
 }
 
@@ -1926,7 +1841,7 @@ mod tests {
 
     /// `has_track = false` models a GIS entry whose cone data arrived but
     /// whose track layer is still empty (review fix-round Important 2).
-    fn test_gis(name: &str, basin: &str, has_track: bool) -> crate::nhc::StormGis {
+    fn test_gis(name: &str, basin: &str, storm_num: u32, has_track: bool) -> crate::nhc::StormGis {
         crate::nhc::StormGis {
             name: name.to_string(),
             storm_type: String::new(),
@@ -1939,6 +1854,11 @@ mod tests {
             // ofcl_cycle_unix through gis_advisory_confirmed_fresh — the
             // freshness-specific tests below override this explicitly.
             idp_filedate_ms: Some(i64::MAX),
+            track_identity: has_track.then(|| crate::nhc::GisTrackIdentity {
+                basin: crate::nhc::canonical_basin(basin).unwrap().to_string(),
+                storm_num,
+                idp_filedate_ms: Some(i64::MAX),
+            }),
             cone: Vec::new(),
             track: if has_track {
                 vec![vec![(10.0, -80.0), (11.0, -81.0)]]
@@ -1957,13 +1877,101 @@ mod tests {
         name: &str,
         basin: &str,
         bin_number: &str,
+        storm_num: u32,
         idp_filedate_ms: Option<i64>,
     ) -> crate::nhc::StormGis {
         crate::nhc::StormGis {
             bin_number: bin_number.to_string(),
             idp_filedate_ms,
-            ..test_gis(name, basin, true)
+            track_identity: Some(crate::nhc::GisTrackIdentity {
+                basin: crate::nhc::canonical_basin(basin).unwrap().to_string(),
+                storm_num,
+                idp_filedate_ms,
+            }),
+            ..test_gis(name, basin, storm_num, true)
         }
+    }
+
+    #[test]
+    fn gis_track_identity_prevents_recycled_bin_suppression() {
+        let metas = [test_meta("al152026", "Nadine", "AT2")];
+        let check = |g| gis_track_shown_for("al152026", &metas, &[g], true, Some(100));
+        assert!(!check(test_gis_ex("Kirk", "AL", "AT2", 12, Some(100_000))));
+        assert!(check(test_gis_ex(
+            "Fifteen",
+            "AT",
+            " at2 ",
+            15,
+            Some(100_000)
+        )));
+        assert!(!check(test_gis_ex(
+            "Nadine",
+            "EP",
+            "AT2",
+            15,
+            Some(100_000)
+        )));
+        assert!(!check(test_gis_ex(
+            "Nadine",
+            "AL",
+            "AT3",
+            15,
+            Some(100_000)
+        )));
+        let mut g = test_gis_ex("Nadine", "AL", "AT2", 15, Some(100_000));
+        g.track_identity = None;
+        assert!(!check(g));
+        assert!(!check(test_gis_ex("Nadine", "AL", "", 12, Some(100_000))));
+        assert!(check(test_gis_ex("Nadine", "AL", "", 15, Some(100_000))));
+        let empty_bins = [test_meta("al152026", "Nadine", "")];
+        assert!(gis_track_shown_for(
+            "al152026",
+            &empty_bins,
+            &[test_gis_ex("NADINE", "AL", "", 15, Some(100_000))],
+            true,
+            Some(100)
+        ));
+        assert!(!gis_track_shown_for(
+            "al152026",
+            &empty_bins,
+            &[test_gis_ex("Nadine Remnants", "AL", "", 15, Some(100_000))],
+            true,
+            Some(100)
+        ));
+        for id in ["al1", "", "aé152026", "alxx2026"] {
+            assert!(!gis_track_shown_for(
+                id,
+                &[test_meta(id, "Nadine", "AT2")],
+                &[test_gis_ex("Nadine", "AL", "AT2", 15, Some(100_000))],
+                true,
+                Some(100)
+            ));
+        }
+    }
+
+    #[test]
+    fn parsed_track_cannot_borrow_cone_timestamp() {
+        let cone = serde_json::json!({"features":[{"properties":{"stormname":"Nadine","basin":"AL","binnumber":"AT2","idp_filedate":100000},"geometry":null}]});
+        let mut track = serde_json::json!({"features":[{"properties":{"stormname":"Nadine","basin":"AL","binnumber":"AT2","stormnum":15.0},"geometry":{"type":"LineString","coordinates":[[-80,10],[-81,11]]}}]});
+        let metas = [test_meta("al152026", "Nadine", "AT2")];
+        let parsed = crate::nhc::parse_gis_storms(Some(&cone), Some(&track), None, None);
+        assert_eq!(parsed[0].idp_filedate_ms, Some(100_000));
+        assert!(!gis_track_shown_for(
+            "al152026",
+            &metas,
+            &parsed,
+            true,
+            Some(100)
+        ));
+        track["features"][0]["properties"]["idp_filedate"] = serde_json::json!(100000);
+        let parsed = crate::nhc::parse_gis_storms(Some(&cone), Some(&track), None, None);
+        assert!(gis_track_shown_for(
+            "al152026",
+            &metas,
+            &parsed,
+            true,
+            Some(100)
+        ));
     }
 
     #[test]
@@ -1976,7 +1984,7 @@ mod tests {
         // doesn't need the Atlantic AL/AT alias — that gets its own test
         // below.
         let metas = [test_meta("ep092026", "Fausto", "EP9")];
-        let gis = [test_gis("FAUSTO", "EP", true)];
+        let gis = [test_gis("FAUSTO", "EP", 9, true)];
         assert!(gis_track_shown_for("ep092026", &metas, &gis, true, Some(0)));
         // Storm id is matched case-insensitively too.
         assert!(gis_track_shown_for("EP092026", &metas, &gis, true, Some(0)));
@@ -1993,7 +2001,7 @@ mod tests {
         // matched a single real Atlantic storm; this is the regression
         // test that would have caught that.
         let metas = [test_meta("al142026", "Milton", "AT14")];
-        let gis = [test_gis("Milton", "AL", true)];
+        let gis = [test_gis("Milton", "AL", 14, true)];
         assert!(gis_track_shown_for("al142026", &metas, &gis, true, Some(0)));
     }
 
@@ -2005,7 +2013,7 @@ mod tests {
         // Realistic Atlantic basin codes on both sides (see the AL/AT test
         // above): "AT4" from CurrentStorms, "AL" from the live GIS feed.
         let metas = [test_meta("al042026", "Four", "AT4")];
-        let gis = [test_gis("Fourteen-E", "AL", true)];
+        let gis = [test_gis("Fourteen-E", "AL", 14, true)];
         assert!(!gis_track_shown_for(
             "al042026",
             &metas,
@@ -2022,7 +2030,7 @@ mod tests {
         // "EP" isn't aliased to anything, so this stays a real mismatch
         // even after the AL/AT fix.
         let metas = [test_meta("al142026", "Milton", "AT14")];
-        let gis = [test_gis("Milton", "EP", true)];
+        let gis = [test_gis("Milton", "EP", 14, true)];
         assert!(!gis_track_shown_for(
             "al142026",
             &metas,
@@ -2035,7 +2043,7 @@ mod tests {
     #[test]
     fn gis_track_shown_for_false_when_storm_unknown() {
         let metas = [test_meta("al142026", "Milton", "AT14")];
-        let gis = [test_gis("Milton", "AL", true)];
+        let gis = [test_gis("Milton", "AL", 14, true)];
         assert!(!gis_track_shown_for(
             "ep092026",
             &metas,
@@ -2048,7 +2056,7 @@ mod tests {
     #[test]
     fn gis_track_shown_for_false_when_no_gis_match() {
         let metas = [test_meta("al142026", "Milton", "AT14")];
-        let gis = [test_gis("Helene", "AL", true)];
+        let gis = [test_gis("Helene", "AL", 14, true)];
         assert!(!gis_track_shown_for(
             "al142026",
             &metas,
@@ -2070,7 +2078,7 @@ mod tests {
         // `draw_nhc_overlays` draws nothing for the track; suppressing
         // OFCL here would leave nothing official on screen at all.
         let metas = [test_meta("al142026", "Milton", "AT14")];
-        let gis = [test_gis("Milton", "AL", false)];
+        let gis = [test_gis("Milton", "AL", 14, false)];
         assert!(!gis_track_shown_for(
             "al142026",
             &metas,
@@ -2085,7 +2093,7 @@ mod tests {
         // Review fix-round Important 2: `draw_nhc_overlays` only draws the
         // track when `overlays.show_track` is on.
         let metas = [test_meta("al142026", "Milton", "AT14")];
-        let gis = [test_gis("Milton", "AL", true)];
+        let gis = [test_gis("Milton", "AL", 14, true)];
         assert!(!gis_track_shown_for(
             "al142026",
             &metas,
@@ -2106,7 +2114,7 @@ mod tests {
             test_meta("al142026", "Milton", "AT14"),
             test_meta("ep082026", "Hector", "EP8"),
         ];
-        let gis = [test_gis("Milton", "AL", true)];
+        let gis = [test_gis("Milton", "AL", 14, true)];
         assert!(gis_track_shown_for("al142026", &metas, &gis, true, Some(0)));
         assert!(!gis_track_shown_for(
             "ep082026",
@@ -2124,7 +2132,7 @@ mod tests {
         // carries the pre-rename "TD Fifteen" must still match, because
         // the bin number is primary once both sides carry one.
         let metas = [test_meta("al152026", "Nadine", "AT15")];
-        let gis = [test_gis_ex("TD Fifteen", "AL", "AT15", Some(i64::MAX))];
+        let gis = [test_gis_ex("TD Fifteen", "AL", "AT15", 15, Some(i64::MAX))];
         assert!(gis_track_shown_for("al152026", &metas, &gis, true, Some(0)));
     }
 
@@ -2135,7 +2143,7 @@ mod tests {
         // name), and the bin-number path must reject it too once both
         // entries carry a (different) bin number.
         let metas = [test_meta("al042026", "Four", "AT4")];
-        let gis = [test_gis_ex("Fourteen-E", "AL", "AT14", Some(i64::MAX))];
+        let gis = [test_gis_ex("Fourteen-E", "AL", "AT14", 4, Some(i64::MAX))];
         assert!(!gis_track_shown_for(
             "al042026",
             &metas,
@@ -2157,6 +2165,7 @@ mod tests {
             "Milton",
             "AL",
             "AT14",
+            14,
             Some(advisory_3h_before_cycle),
         )];
         assert!(!gis_track_shown_for(
@@ -2172,8 +2181,14 @@ mod tests {
     fn gis_track_shown_for_true_when_the_advisory_is_at_or_after_the_ofcl_cycle() {
         let metas = [test_meta("al142026", "Milton", "AT14")];
         let ofcl_cycle = crate::adeck::cycle_time_unix(2026100912).unwrap();
-        let exactly_at_cycle = test_gis_ex("Milton", "AL", "AT14", Some(ofcl_cycle * 1000));
-        let after_cycle = test_gis_ex("Milton", "AL", "AT14", Some((ofcl_cycle + 3 * 3600) * 1000));
+        let exactly_at_cycle = test_gis_ex("Milton", "AL", "AT14", 14, Some(ofcl_cycle * 1000));
+        let after_cycle = test_gis_ex(
+            "Milton",
+            "AL",
+            "AT14",
+            14,
+            Some((ofcl_cycle + 3 * 3600) * 1000),
+        );
         assert!(gis_track_shown_for(
             "al142026",
             &metas,
@@ -2199,7 +2214,7 @@ mod tests {
         // live data's local-time format.
         let metas = [test_meta("al142026", "Milton", "AT14")];
         let ofcl_cycle = crate::adeck::cycle_time_unix(2026100912).unwrap();
-        let no_idp_filedate = test_gis_ex("Milton", "AL", "AT14", None);
+        let no_idp_filedate = test_gis_ex("Milton", "AL", "AT14", 14, None);
         assert!(!gis_track_shown_for(
             "al142026",
             &metas,
@@ -2207,7 +2222,7 @@ mod tests {
             true,
             Some(ofcl_cycle)
         ));
-        let with_idp_filedate = test_gis_ex("Milton", "AL", "AT14", Some(ofcl_cycle * 1000));
+        let with_idp_filedate = test_gis_ex("Milton", "AL", "AT14", 14, Some(ofcl_cycle * 1000));
         assert!(!gis_track_shown_for(
             "al142026",
             &metas,
@@ -2233,7 +2248,7 @@ mod tests {
     fn any_official_track_shown_false_when_the_only_ofcl_is_gis_suppressed() {
         let store = fixture_store(); // al092026
         let metas = [test_meta("al092026", "Jerry", "AT9")];
-        let gis = [test_gis("Jerry", "AL", true)];
+        let gis = [test_gis("Jerry", "AL", 9, true)];
         assert!(!any_official_track_shown(&store, &metas, &gis, true));
     }
 
@@ -2254,7 +2269,7 @@ mod tests {
         // not just "not drawn" (review fix-round 2, reopened Important 4).
         let store = fixture_store(); // al092026
         let metas = [test_meta("al092026", "Jerry", "AT9")];
-        let gis = [test_gis("Jerry", "AL", true)];
+        let gis = [test_gis("Jerry", "AL", 9, true)];
         assert!(any_official_suppressed_by_gis(&store, &metas, &gis, true));
     }
 
@@ -2295,7 +2310,7 @@ mod tests {
         let store = fixture_store();
         let g = store.get("al092026").unwrap();
         let metas = [test_meta("al092026", "Jerry", "AT9")];
-        let gis = [test_gis("Jerry", "AL", true)];
+        let gis = [test_gis("Jerry", "AL", 9, true)];
         assert_eq!(
             storm_official_legend_state(g, &metas, &gis, true),
             OfficialLegendState::SuppressedForGis
@@ -2311,21 +2326,6 @@ mod tests {
             storm_official_legend_state(&g, &[], &[], true),
             OfficialLegendState::NotIssued
         );
-    }
-
-    #[test]
-    fn basin_matches_aliases_atlantic_at_and_al() {
-        assert!(basin_matches("AT9", "AL"));
-        assert!(basin_matches("AT9", "at")); // case-insensitive
-        assert!(!basin_matches("AT9", "EP"));
-        assert!(!basin_matches("EP5", "AL"));
-    }
-
-    #[test]
-    fn basin_matches_ep_and_cp_need_no_alias() {
-        assert!(basin_matches("EP5", "EP"));
-        assert!(basin_matches("CP1", "CP"));
-        assert!(!basin_matches("EP5", "CP"));
     }
 
     #[test]
