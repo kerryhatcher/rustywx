@@ -1,0 +1,44 @@
+# Ownership and review policy for #44. This file is the one place for it.
+#
+# Verified state (read-only, 2026-11-28): the repo is user-owned with one
+# collaborator, kerryhatcher (admin). There are no teams and no org roles.
+# kerryhatcher is the maintainer, release owner and security owner. Report
+# vulnerabilities through the channels in SECURITY.md.
+#
+# Review limit: GitHub never counts an author's own approval, so a sole
+# maintainer cannot approve their own PR. Proposed policy: zero required
+# approvals, PRs required, conversations resolved, required checks passing.
+# These lines request review. They do not enforce it, because "Require review
+# from Code Owners" stays off until a second maintainer exists. When one does,
+# add them here first, then raise approvals to 1 and enable code-owner review.
+#
+# Enforcement status: PROPOSED ONLY. Today the "Main" ruleset blocks deletion
+# and force pushes. It does not require PRs or checks, and there is no tag
+# ruleset. Nothing in this file changes any setting.
+#
+# Workflow approvals: release-please opens PRs with GITHUB_TOKEN, so the
+# release PR may show approval-required workflow runs. The maintainer uses
+# the "Approve workflows to run" button in the release PR merge box, as the
+# official GitHub docs describe, and does it only after reading the diff.
+# Proposed policy: changes under .github/workflows/ need review by the
+# workflow owner (the maintainer).
+#
+# Emergency process (proposed): for a CI outage, a stale required check or a
+# security hotfix, the admin may bypass through the PR path only, never by a
+# direct push. Record the reason and a follow-up as a PR comment or linked
+# issue, and review bypass use each month.
+
+*                               @kerryhatcher
+
+/.github/                       @kerryhatcher
+/.github/workflows/             @kerryhatcher
+/.github/CODEOWNERS             @kerryhatcher
+/release-please-config.json     @kerryhatcher
+/.release-please-manifest.json  @kerryhatcher
+/Cargo.toml                     @kerryhatcher
+/Cargo.lock                     @kerryhatcher
+/app/Cargo.toml                 @kerryhatcher
+/deny.toml                      @kerryhatcher
+/SECURITY.md                    @kerryhatcher
+/packaging/                     @kerryhatcher
+/scripts/                       @kerryhatcher
