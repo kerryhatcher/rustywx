@@ -401,7 +401,8 @@ impl ParseFrame {
                 Admit::Rejected { .. } => unreachable!("payload kind is preserved"),
             }
         }
-        // After an ordinary error the 30 s pace replaces the poll interval.
+        // After an ordinary error the 30 s minimum applies on top of the
+        // loaded poll interval (an unloaded overlay has no interval).
         let error_due = self.alerts_error_retry_at.map(|t| mono >= t);
         if !*fired
             && self.alerts_owner.is_none()
@@ -409,9 +410,7 @@ impl ParseFrame {
             && avail == ParseAvailability::Accepting
             && mono >= self.alerts_retry_at
             && error_due != Some(false)
-            && (!loaded
-                || error_due == Some(true)
-                || mono - *last_poll > alerts::POLL_INTERVAL.as_secs() as f64)
+            && (!loaded || mono - *last_poll > alerts::POLL_INTERVAL.as_secs() as f64)
             && self.accepting_now(bg)
         {
             self.alerts_error_retry_at = None;
@@ -1817,7 +1816,7 @@ mod tests {
     }
 
     #[test]
-    fn alerts_fetch_error_retries_at_thirty_seconds_initial_and_persistent() {
+    fn alerts_fetch_error_retries_30s_unloaded_but_loaded_keeps_120s_cadence() {
         for loaded in [false, true] {
             let mut r = rig(false);
             let now = r.t0;
@@ -1843,14 +1842,21 @@ mod tests {
             let fx = step(&mut r, start + 1.0);
             assert!(logs(&fx).contains("alert fetch failed"));
             assert!(fx.contains(&FrameEffect::Toast));
+            // Unloaded retries at +31 s; loaded waits the full interval
+            // (measured from the failed fetch's start).
+            let wait = if loaded {
+                alerts::POLL_INTERVAL.as_secs_f64() + 0.001
+            } else {
+                31.0
+            };
             for _ in 0..100 {
-                step(&mut r, start + 30.999);
+                step(&mut r, start + wait - 0.002);
             }
             assert_eq!(r.fired(), 1, "loaded={loaded}: paced");
             for _ in 0..100 {
-                step(&mut r, start + 31.0);
+                step(&mut r, start + wait);
             }
-            assert_eq!(r.fired(), 2, "loaded={loaded}: one retry at +30 s");
+            assert_eq!(r.fired(), 2, "loaded={loaded}: exactly one retry");
         }
     }
 
