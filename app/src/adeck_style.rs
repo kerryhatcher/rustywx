@@ -753,10 +753,10 @@ fn matching_gis_tracks<'a>(
         let Some(track_identity) = &g.track_identity else {
             return false;
         };
-        let same = if !bin.trim().is_empty() && !g.bin_number.trim().is_empty() {
-            crate::nhc::bins_match(&bin, &g.bin_number)
+        let same = if !bin.trim().is_empty() && !track_identity.bin_number.trim().is_empty() {
+            crate::nhc::bins_match(&bin, &track_identity.bin_number)
         } else {
-            !name.trim().is_empty() && g.name.trim().eq_ignore_ascii_case(name.trim())
+            !name.trim().is_empty() && track_identity.name.trim().eq_ignore_ascii_case(name.trim())
         };
         show_gis_track
             && !g.track.is_empty()
@@ -2011,6 +2011,8 @@ mod tests {
                 basin: crate::nhc::canonical_basin(basin).unwrap().to_string(),
                 storm_num,
                 idp_filedate_ms: Some(i64::MAX),
+                bin_number: String::new(),
+                name: name.to_string(),
             }),
             cone: Vec::new(),
             track: if has_track {
@@ -2040,6 +2042,8 @@ mod tests {
                 basin: crate::nhc::canonical_basin(basin).unwrap().to_string(),
                 storm_num,
                 idp_filedate_ms,
+                bin_number: bin_number.to_string(),
+                name: name.to_string(),
             }),
             ..test_gis(name, basin, storm_num, true)
         }
@@ -2104,7 +2108,7 @@ mod tests {
 
     #[test]
     fn parsed_track_cannot_borrow_cone_timestamp() {
-        let cone = serde_json::json!({"features":[{"properties":{"stormname":"Nadine","basin":"AL","binnumber":"AT2","idp_filedate":100000},"geometry":null}]});
+        let cone = serde_json::json!({"features":[{"properties":{"stormname":"Nadine","basin":"AL","binnumber":"AT2","idp_filedate":100000},"geometry":{"type":"Polygon","coordinates":[[[-80,10],[-81,11],[-80,10]]]}}]});
         let mut track = serde_json::json!({"features":[{"properties":{"stormname":"Nadine","basin":"AL","binnumber":"AT2","stormnum":15.0},"geometry":{"type":"LineString","coordinates":[[-80,10],[-81,11]]}}]});
         let metas = [test_meta("al152026", "Nadine", "AT2")];
         let parsed = crate::nhc::parse_gis_storms(Some(&cone), Some(&track), None, None);
@@ -2482,6 +2486,88 @@ mod tests {
     }
 
     #[test]
+    fn parsed_track_uses_its_own_name_and_bin_in_both_legend_paths() {
+        let store = fixture_store();
+        let guidance = store.get("al092026").unwrap();
+        let mut no_official = guidance.clone();
+        no_official
+            .tracks
+            .retain(|t| t.group != ModelGroup::Official);
+        no_official.has_official = false;
+        let cone = serde_json::json!({"features":[{"properties":{"stormname":"Jerry","basin":"AL","stormnum":9,"binnumber":"AT3"},"geometry":{"type":"Polygon","coordinates":[[[-80,10],[-81,11],[-80,10]]]}}]});
+        let mut track = serde_json::json!({"features":[{"properties":{"stormname":"TD Nine","basin":"AL","stormnum":9,"idp_filedate":9223372036854775807_i64},"geometry":{"type":"LineString","coordinates":[[-80,10],[-81,11]]}}]});
+        let metas = [test_meta("al092026", "Jerry", "AT3")];
+        let parsed = crate::nhc::parse_gis_storms(Some(&cone), Some(&track), None, None);
+        assert!(!gis_track_shown_for(
+            "al092026",
+            &metas,
+            &parsed,
+            true,
+            Some(0)
+        ));
+        assert_eq!(
+            storm_official_legend_state(&no_official, &metas, &parsed, true),
+            OfficialLegendState::NotIssued
+        );
+        assert_eq!(
+            storm_official_legend_state(guidance, &metas, &parsed, true),
+            OfficialLegendState::Drawn
+        );
+        track["features"][0]["properties"]["binnumber"] = serde_json::json!("AT3");
+        let parsed = crate::nhc::parse_gis_storms(Some(&cone), Some(&track), None, None);
+        assert!(gis_track_shown_for(
+            "al092026",
+            &metas,
+            &parsed,
+            true,
+            Some(0)
+        ));
+        assert_eq!(
+            storm_official_legend_state(&no_official, &metas, &parsed, true),
+            OfficialLegendState::AdvisoryTrackOnly
+        );
+        assert_eq!(
+            storm_official_legend_state(guidance, &metas, &parsed, true),
+            OfficialLegendState::SuppressedForGis
+        );
+        let metas = [test_meta("al092026", "Jerry", "")];
+        track["features"][0]["properties"]["binnumber"] = serde_json::json!("");
+        let parsed = crate::nhc::parse_gis_storms(Some(&cone), Some(&track), None, None);
+        assert!(!gis_track_shown_for(
+            "al092026",
+            &metas,
+            &parsed,
+            true,
+            Some(0)
+        ));
+        assert_eq!(
+            storm_official_legend_state(&no_official, &metas, &parsed, true),
+            OfficialLegendState::NotIssued
+        );
+        assert_eq!(
+            storm_official_legend_state(guidance, &metas, &parsed, true),
+            OfficialLegendState::Drawn
+        );
+        track["features"][0]["properties"]["stormname"] = serde_json::json!("Jerry");
+        let parsed = crate::nhc::parse_gis_storms(Some(&cone), Some(&track), None, None);
+        assert!(gis_track_shown_for(
+            "al092026",
+            &metas,
+            &parsed,
+            true,
+            Some(0)
+        ));
+        assert_eq!(
+            storm_official_legend_state(&no_official, &metas, &parsed, true),
+            OfficialLegendState::AdvisoryTrackOnly
+        );
+        assert_eq!(
+            storm_official_legend_state(guidance, &metas, &parsed, true),
+            OfficialLegendState::SuppressedForGis
+        );
+    }
+
+    #[test]
     fn advisory_only_requires_absent_rows_and_matching_enabled_track() {
         let store = fixture_store();
         let mut g = store.get("al092026").unwrap().clone();
@@ -2794,5 +2880,80 @@ mod tests {
             assert_eq!(pair[0].1, pair[1].0, "no gaps between categories");
         }
         assert_eq!(bands[2], (64, 83, WindCategory::Cat1.rgb()));
+    }
+    #[test]
+    fn parsed_cone_less_track_freshness_and_conflicts_control_both_gates() {
+        let store = fixture_store();
+        let guidance = store.get("al092026").unwrap();
+        let mut no_official = guidance.clone();
+        no_official
+            .tracks
+            .retain(|t| t.group != ModelGroup::Official);
+        no_official.has_official = false;
+        let metas = [test_meta("al092026", "Jerry", "AT3")];
+        let mut track = serde_json::json!({"features":[{"properties":{"stormname":"Jerry","basin":"AL","stormnum":9,"binnumber":"AT3","idp_filedate":i64::MAX},"geometry":{"type":"LineString","coordinates":[[-80,10],[-81,11]]}}]});
+        let points = serde_json::json!({"features":[{"properties":{"stormname":"Jerry","binnumber":"AT3","idp_filedate":i64::MAX},"geometry":{"type":"Point","coordinates":[-80,10]}}]});
+        let parsed = crate::nhc::parse_gis_storms(None, Some(&track), Some(&points), None);
+        assert!(gis_track_shown_for(
+            "al092026",
+            &metas,
+            &parsed,
+            true,
+            Some(0)
+        ));
+        assert_eq!(
+            storm_official_legend_state(guidance, &metas, &parsed, true),
+            OfficialLegendState::SuppressedForGis
+        );
+        for timestamp in [Some(-1), None] {
+            if let Some(date) = timestamp {
+                track["features"][0]["properties"]["idp_filedate"] = serde_json::json!(date);
+            } else {
+                track["features"][0]["properties"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("idp_filedate");
+            }
+            let parsed = crate::nhc::parse_gis_storms(None, Some(&track), Some(&points), None);
+            assert!(!gis_track_shown_for(
+                "al092026",
+                &metas,
+                &parsed,
+                true,
+                Some(0)
+            ));
+            assert_eq!(
+                storm_official_legend_state(guidance, &metas, &parsed, true),
+                OfficialLegendState::Drawn
+            );
+            assert_eq!(
+                storm_official_legend_state(&no_official, &metas, &parsed, true),
+                OfficialLegendState::AdvisoryTrackOnly
+            );
+        }
+        track["features"][0]["properties"]["idp_filedate"] = serde_json::json!(i64::MAX);
+        let mut weak = track["features"][0].clone();
+        weak["properties"]
+            .as_object_mut()
+            .unwrap()
+            .remove("stormnum");
+        track["features"].as_array_mut().unwrap().push(weak);
+        let parsed = crate::nhc::parse_gis_storms(None, Some(&track), Some(&points), None);
+        assert!(parsed[0].track.is_empty() && parsed[0].track_identity.is_none());
+        assert!(!gis_track_shown_for(
+            "al092026",
+            &metas,
+            &parsed,
+            true,
+            Some(0)
+        ));
+        assert_eq!(
+            storm_official_legend_state(guidance, &metas, &parsed, true),
+            OfficialLegendState::Drawn
+        );
+        assert_eq!(
+            storm_official_legend_state(&no_official, &metas, &parsed, true),
+            OfficialLegendState::NotIssued
+        );
     }
 }
