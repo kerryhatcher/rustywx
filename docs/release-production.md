@@ -23,15 +23,15 @@ the owner decisions below.
 | Piece | Role | Writes? |
 |---|---|---|
 | `release-rehearsal.yml`, `release-gate.sh`, `fetch-artifact.sh` | Native rehearsal build and the gate | no |
-
-When rerunning a rehearsal, rerun all jobs. The gate requires every build
-artifact to belong to the current attempt; rerunning only failed jobs leaves
-older artifacts and the gate rejects them.
 | `release-inspect.yml` | Dispatch-only, main-only, `contents: read`: `guard`, `preflight`, `resolve` | no |
 | `release-preflight.sh` | Reads environments, reviewers, branch policy and the `APPIMAGE_GPG_FINGERPRINT` variable; fails closed; optional gate record check | no (GET only) |
 | `release-resolve.sh` | Binds one immutable draft candidate (release ID, lightweight tag, SHAs, versions) | no (GET only) |
 | `crates-index-check.sh` | Exact-version sparse-index check; only `skip`/`publish`, never publishes | no |
 | `.github/release/manifest.production.txt` | The strict 10-asset production set | n/a |
+
+When rerunning a rehearsal, rerun all jobs. The gate requires every build
+artifact to belong to the current attempt; rerunning only failed jobs leaves
+older artifacts and the gate rejects them.
 
 `scripts/test-release-readonly.sh` (fixtures, stub `gh`/`curl` that fails the run
 on any non-GET request) and `scripts/test-release-contract.sh` (static checks
