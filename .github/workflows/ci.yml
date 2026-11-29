@@ -25,6 +25,18 @@ jobs:
           version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "rustywx") | .rust_version | select(. != null and . != "")')
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
+  # Release Please bumps app/Cargo.toml and, via extra-files, the root
+  # Cargo.lock. Fail early if they ever drift (e.g. a stale release PR).
+  release-lock:
+    name: release lock consistency
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9  # v1
+        with:
+          toolchain: stable
+      - run: scripts/check-release-lock.sh
+
   msrv:
     name: msrv ${{ matrix.target }}
     needs: msrv-version

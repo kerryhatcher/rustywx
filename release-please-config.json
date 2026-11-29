@@ -6,7 +6,14 @@
   "packages": {
     "app": {
       "release-type": "rust",
-      "package-name": "rustywx"
+      "package-name": "rustywx",
+      "extra-files": [
+        {
+          "type": "toml",
+          "path": "/Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value=='rustywx')].version"
+        }
+      ]
     }
   }
 }
