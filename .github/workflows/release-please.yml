@@ -284,6 +284,10 @@ jobs:
     needs: [release-please, recovery, build]
     if: ${{ always() && needs.build.result == 'success' && (needs.release-please.outputs.releases_created == 'true' || needs.recovery.outputs.releases_created == 'true') }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    environment: release
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
         with:
@@ -314,7 +318,11 @@ jobs:
       - name: Sync workspace lockfile to bumped version
         run: cargo update --workspace
 
+      - name: Authenticate to crates.io
+        id: crates-auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
       - name: Publish to crates.io
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-auth.outputs.token }}
         run: cargo publish -p rustywx --locked
